@@ -36,3 +36,34 @@ jobs:
 
       - name: Test
         run: dotnet test --solution Gravenward.slnx --no-build --configuration Release
+
+  samples-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build sample images
+        run: |
+          docker build -f samples/LegacyPermits/Dockerfile -t legacy-permits .
+          docker build -f samples/LegacyRecords/Dockerfile -t legacy-records .
+
+      - name: Run the samples and check they answer
+        run: |
+          docker run -d --name legacy-permits -p 8081:8080 legacy-permits
+          docker run -d --name legacy-records -p 8082:8080 legacy-records
+          curl="curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 60"
+          $curl http://localhost:8082/api/records/health | grep -q '"status":"ok"'
+          $curl http://localhost:8082/api/records/R-2001 | grep -q 'R-2001'
+          $curl http://localhost:8081/PermitService.asmx \
+            -H 'Content-Type: text/xml; charset=utf-8' \
+            -d '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetPermit xmlns="urn:gravenward:samples:legacy-permits"><PermitId>P-1001</PermitId></GetPermit></soap:Body></soap:Envelope>' \
+            | grep -q 'P-1001'
+
+      - name: Show container logs
+        if: always()
+        run: |
+          docker logs legacy-permits || true
+          docker logs legacy-records || true
