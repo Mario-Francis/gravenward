@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Gravenward.Audit/Gravenward.Audit.csproj" />
+    <Project Path="src/Gravenward.Cli/Gravenward.Cli.csproj" />
+    <Project Path="src/Gravenward.Core/Gravenward.Core.csproj" />
+    <Project Path="src/Gravenward.Gateway/Gravenward.Gateway.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/unit/">
+    <Project Path="tests/unit/Gravenward.Core.Tests/Gravenward.Core.Tests.csproj" />
+  </Folder>
+</Solution>
