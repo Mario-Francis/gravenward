@@ -1,4 +1,8 @@
 <Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/LegacyPermits/LegacyPermits.csproj" />
+    <Project Path="samples/LegacyRecords/LegacyRecords.csproj" />
+  </Folder>
   <Folder Name="/src/">
     <Project Path="src/Gravenward.Audit/Gravenward.Audit.csproj" />
     <Project Path="src/Gravenward.Cli/Gravenward.Cli.csproj" />
@@ -6,6 +10,10 @@
     <Project Path="src/Gravenward.Gateway/Gravenward.Gateway.csproj" />
   </Folder>
   <Folder Name="/tests/" />
+  <Folder Name="/tests/integration/">
+    <Project Path="tests/integration/LegacyPermits.Tests/LegacyPermits.Tests.csproj" />
+    <Project Path="tests/integration/LegacyRecords.Tests/LegacyRecords.Tests.csproj" />
+  </Folder>
   <Folder Name="/tests/unit/">
     <Project Path="tests/unit/Gravenward.Core.Tests/Gravenward.Core.Tests.csproj" />
   </Folder>
