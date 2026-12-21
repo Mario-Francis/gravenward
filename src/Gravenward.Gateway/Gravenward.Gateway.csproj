@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- ASP.NET Core host, YARP setup, middleware. -->
+  <PropertyGroup>
+    <RootNamespace>Gravenward.Gateway</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Gravenward.Core\Gravenward.Core.csproj" />
+    <ProjectReference Include="..\Gravenward.Audit\Gravenward.Audit.csproj" />
+  </ItemGroup>
+</Project>
