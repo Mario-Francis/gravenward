@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Sample REST service that plays an older member-records system. Fake data only. -->
+  <PropertyGroup>
+    <RootNamespace>LegacyRecords</RootNamespace>
+  </PropertyGroup>
+</Project>
