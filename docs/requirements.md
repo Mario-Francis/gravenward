@@ -1,0 +1,492 @@
+# Gravenward requirements, version 1
+
+| | |
+|---|---|
+| Document | Software requirements for v1 |
+| Status | Draft 2, December 2026 |
+| Owner | Mario-Francis Ezeobele |
+| Project name | Gravenward. Called "the gateway" below. |
+| License | Apache 2.0 (pending owner confirmation) |
+
+How to read this: "Must" = required for v1. "Should" = wanted, but v1 can ship without it. Items marked **(v1.1)** are deliberately postponed to keep v1 realistic.
+
+---
+
+## 1. Purpose
+
+### 1.1 What this document is for
+It says what v1 must do, how to test each part, and what is left out.
+
+### 1.2 The problem in plain terms
+Small local governments and credit unions run older software (a permit system, a member records system) that they cannot replace. These systems often:
+- let any caller with a shared password do anything, including delete records;
+- keep their logs on the same server, where an administrator or attacker can edit them;
+- cannot be changed to add modern sign-in or access rules.
+
+### 1.3 What the gateway does
+The gateway sits in front of the older system. Every request goes through it first. For each request it:
+1. checks who the caller is, using a standard sign-in token;
+2. checks whether that caller may perform that specific operation, and blocks anything not allowed;
+3. writes the decision to a log in which each entry is linked to the one before it, so changes can be detected (limits in section 10);
+4. sends the request on only if it is allowed.
+
+The older system itself is not changed.
+
+### 1.4 Who uses it
+| Role | What they do with it |
+|---|---|
+| IT generalist at a small institution | Deploys it from the template, edits the policy file, reads the logs |
+| IT service provider | Deploys it for several client institutions |
+| Auditor or examiner | Runs the log verification tool and reads the control mapping file |
+| Callers | Apps, vendor systems and staff tools that call the older system through the gateway |
+
+---
+
+## 3. Scope
+
+### 3.1 In scope for v1
+- Reverse proxy for HTTP-based older systems: REST/JSON, plain HTTP, and SOAP 1.1 and 1.2 over HTTP.
+- Token checks using OpenID Connect (OIDC) discovery and JWT bearer tokens. Tested with Microsoft Entra ID and Keycloak.
+- Per-operation access rules in a YAML policy file, deny by default.
+- Hash-linked audit log, a verify tool, and periodic anchoring to a separate monitoring system.
+- OpenTelemetry traces, metrics and logs (OTLP).
+- Container image, Azure deployment template (Bicep), and a NIST SP 800-53 control mapping file.
+- Sample older systems and a demo script.
+
+### 3.2 Out of scope for v1 (not built, not claimed)
+- Sign-in pages for people (login screens, cookies). v1 only checks tokens callers already have.
+- SAML, LDAP, Kerberos, API keys, mutual TLS client certificates.
+- Non-HTTP protocols (raw TCP, database connections, FTP, mainframe terminals).
+- WebSockets and other HTTP upgrades (refused with 400), gRPC.
+- CORS handling. A browser preflight (OPTIONS) without a token gets 401.
+- Inspecting or changing bodies, except reading the SOAP operation name (POL-6). Responses are streamed, not buffered.
+- Admin web interface, multi-tenancy, rate limiting beyond the platform.
+- Log retention and deletion. That is the operator's job; the docs must say so.
+- Templates for clouds other than Azure. The container itself runs anywhere (NFR-7).
+- **(v1.1)** Policy hot reload, OSCAL output, daily log rotation, the gateway terminating TLS itself, `**` in the middle of a path.
+
+---
+
+## 4. How a request flows
+
+```
+Caller --HTTPS--> [platform ingress] --> Gateway --HTTP(S)--> Older system
+
+Inside the gateway, in this order:
+ 1. Match the route (host and path prefix)
+ 2. Check the path (POL-7) and work out the operation (method + path, or SOAP operation)
+ 3. If a public rule matches, skip to step 5; otherwise validate the token
+ 4. Evaluate the policy (deny by default)
+ 5. Hand the decision entry to the audit writer (must succeed before forwarding)
+ 6. Forward if allowed, else return an error
+ 7. Write a completion entry with the result
+```
+
+---
+
+## 5. Functional requirements
+
+### 5.1 Routing (RTE)
+
+| ID | Requirement | Test |
+|---|---|---|
+| RTE-1 | Must route requests to one or more older systems by host and path prefix, as set in the policy file. | Two routes to two sample services; each request reaches the right one. |
+| RTE-2 | Requests that match no route: HTTP 404, standard error body (RTE-11), deny entry with reason `no_route`. | Unknown path. |
+| RTE-3 | Allowed requests are forwarded with the same method, the same path that was matched (POL-7), the same query string and body, and all headers except: hop-by-hop headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`, `Proxy-Authenticate`), and headers removed by RTE-4 and RTE-5. | Echo service shows the values. |
+| RTE-4 | Must remove the `Authorization` header before forwarding, unless the route sets `forward_token: true`. | Echo service does not see it by default. |
+| RTE-5 | Must remove any incoming header starting with `X-Gravenward-`, then add `X-Gravenward-Subject`, `X-Gravenward-Client` and `X-Gravenward-Request-Id`. | A caller-supplied `X-Gravenward-Subject` never reaches the older system. |
+| RTE-6 | `X-Forwarded-For`, `-Proto` and `-Host`: if the connecting peer is in the trusted proxy list (`GRAVENWARD_TRUSTED_PROXIES`), append to them; otherwise overwrite them. `source_ip` in the log follows the same rule. | Spoofed `X-Forwarded-For` from an untrusted peer is replaced. |
+| RTE-7 | Must support HTTPS to the older system, with an option to trust a specific CA file. There must be no setting that turns off certificate checking. | Self-signed upstream works only with its CA configured. |
+| RTE-8 | Upstream timeout per route (default 30 s); on timeout return 504 and record `upstream_timeout`. | Slow sample endpoint. |
+| RTE-9 | Body size limit per route (default 10 MB). With `Content-Length` over the limit: 413 before forwarding. Chunked requests: aborted when the limit is passed, completion entry records `body_too_large`. SOAP routes always buffer the request body (needed for POL-6). | Both cases. |
+| RTE-10 | A caller-supplied `X-Request-Id` is ignored. The gateway always creates its own (ULID) and returns it in `X-Request-Id`. | Check. |
+| RTE-11 | All gateway errors use one JSON shape: `{"error": "<reason_code>", "request_id": "<id>"}`. No rule details or internal messages. Status codes per section 7.4. | Check each error type. |
+
+### 5.2 Identity checks (IDN)
+
+| ID | Requirement | Test |
+|---|---|---|
+| IDN-1 | Every request not covered by a public rule needs a bearer token. Missing token: 401 with `WWW-Authenticate: Bearer`, reason `missing_token`. | No token. |
+| IDN-2 | Must validate the signature with keys from the issuer's OIDC discovery document and JWKS, using the library's caching and refresh (automatic refresh and refresh on an unknown key ID, rate-limited). Keys must be fetched at startup (not only on the first request); OPS-2 readiness depends on it. | Rotate the key on Keycloak; new tokens work after refresh. |
+| IDN-3 | Must check issuer, audience, `exp` and `nbf`, with clock skew of at most 2 minutes (configurable down to 0). Tokens without `exp` and encrypted tokens (JWE) are rejected. | Expired, not-yet-valid, wrong audience, wrong issuer, no `exp`: each rejected with its reason. |
+| IDN-4 | Only asymmetric algorithms are accepted (RS256/384/512, PS256, ES256/384). `none` and all HS* are rejected. | `none` and HS256-with-public-key tokens rejected. |
+| IDN-5 | Must support more than one trusted issuer, each with its own audience and claim settings, using one authentication scheme per issuer. | Entra and Keycloak tokens both work on one route. |
+| IDN-6 | Must read identity from configurable claims: subject (`sub`), client (`azp`, then `appid`, then `client_id`), roles (`roles`), scopes (`scp`, then `scope`, split on spaces). The library's inbound claim renaming must be off (`MapInboundClaims = false`). | User tokens and client-credentials (app) tokens from both providers map correctly. |
+| IDN-7 | A rule may be marked `public: true` (no token needed). A token sent to a public rule is ignored, not validated. Public requests are logged with caller `anonymous`. | Public rule works without a token. |
+| IDN-8 | Tokens, or any part of them, must never appear in the audit log, telemetry or console output. | Search all test-run outputs for the token text. |
+| IDN-9 | Docs must show working Entra settings for both token versions: v2.0 (issuer `https://login.microsoftonline.com/<tenant>/v2.0`, audience usually the app's client ID) and v1.0 (issuer `https://sts.windows.net/<tenant>/`, audience often `api://...`). | Entra test (TST-3) follows the docs. |
+
+### 5.3 Access policy (POL)
+
+| ID | Requirement | Test |
+|---|---|---|
+| POL-1 | Access rules come from one YAML file (section 6). | Sample policy loads. |
+| POL-2 | Deny anything no rule allows. Reason `no_matching_rule`. | Unlisted operation: 403. |
+| POL-3 | Rules are `allow` or `deny`. If any matching deny rule applies, deny wins. | Overlapping rules. |
+| POL-4 | A rule can match on HTTP method(s), path (exact, `*` for one segment, `**` only at the end for any number of segments including zero), and SOAP operation (POL-6). A trailing slash is ignored when matching (`/a/` equals `/a`). | Unit tests for each. |
+| POL-5 | A rule can require any of: roles (any of the list), scopes (any of the list), a client ID, an issuer. All listed condition types must be met. A deny rule may have no `require`, meaning it applies to everyone. | Unit tests. |
+| POL-6 | **SOAP operation.** On SOAP routes the gateway must always read the local name of the first child element of the SOAP Body, using a forward-only XML reader with: no DTDs, no external entities, nesting depth at most 64, and the route's body limit. If a `SOAPAction` header (SOAP 1.1) or `action` parameter in `Content-Type` (SOAP 1.2) is present and not empty, its last segment (after the last `/` or `#`, quotes removed) must equal that name, or the request is denied with `soap_action_mismatch`. Non-POST requests, multipart and MTOM requests on SOAP routes are denied. Bad XML: 400 `invalid_xml`. | Header says `GetPermit`, body says `DeletePermit`: denied. DTD and external entity payloads rejected. SOAP 1.1 and 1.2 both work. |
+| POL-7 | **Paths.** Matching uses the path as already decoded by the web server; the gateway must not decode it again. Must deny with 400 `path_rejected` any path that, after that decoding, contains `%`, `\`, `;`, `//`, a `.` or `..` segment, a control character, or invalid UTF-8. The path forwarded must be the same path that was matched. | `/a/../admin`, `/a/%2e%2e/admin`, `/a/%252e%252e/admin`, `/a;x=1/admin`, `/a\..\admin`, `/a//admin` all rejected. |
+| POL-8 | Paths match case-insensitively by default (many older Windows/IIS systems ignore case). A route may set `case_sensitive_paths: true`. | Deny on `/admin` also blocks `/Admin`. |
+| POL-9 | The policy file is checked at startup. Any error (bad YAML, unknown field, duplicate ID, rule with no match field, `soap_operation` on a non-SOAP route, `public` combined with `require`) stops startup with the file name, the problem, and the line where available. | Broken files each stop startup. |
+| POL-10 | Must provide `gravenward policy test`: given a policy file and a sample request (method, path, SOAP operation, claims), print the decision and deciding rule without running the gateway. | Used in CI on the sample policy. |
+| POL-11 | **(v1.1)** Reload the policy file on change without restart. | Postponed. |
+
+### 5.4 Audit log (AUD)
+
+| ID | Requirement | Test |
+|---|---|---|
+| AUD-1 | One entry for every decision, every completion, and every gateway event: `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated`. Format in section 7. | Counts match the test run. |
+| AUD-2 | Entries are JSON Lines (UTF-8), written to files opened in append mode. The gateway never rewrites a written line, except removing a partly written last line during recovery (AUD-12). | Files parse line by line. |
+| AUD-3 | Each entry has `prev_hash` (the previous entry's `hash`) and its own `hash`, computed as in section 7.3. | Recompute all hashes; all match. |
+| AUD-4 | `seq` increases by exactly 1 per entry within an instance's chain, starting at 0. | Verify tool catches gaps and repeats. |
+| AUD-5 | The first entry ever written by an instance is `chain_start` at `seq` 0 with `prev_hash` of 64 zeros, recording the instance ID. Every start (including the first) then writes `gateway_start`, recording gateway version, commit, and the SHA-256 of the policy file. | New log, then restart. |
+| AUD-6 | Each instance has its own chain, identified by `instance_id` (a random UUID created on first start and stored in the audit folder). The chain continues across restarts. | Two instances: two separate valid chains. |
+| AUD-7 | Rotate files at a set size (default 100 MB). The chain continues: the first entry of the new file links to the last entry of the old one. A `file_rotated` entry records the old file name and its last hash. | Forced rotation verifies. |
+| AUD-8 | One writer, fed by a queue, writes all entries, so they are never interleaved or out of order. | 200 concurrent callers; chain verifies. |
+| AUD-9 | **Fail closed.** For an allowed request, the decision entry must be accepted by the writer and written to the open file before the request is forwarded. If the writer cannot write (disk full, permission error, queue full), the request is denied with 503 `audit_unavailable` and the gateway reports not ready. There is no setting to fail open. | Make the folder read-only: 503. |
+| AUD-10 | Entries are forced to disk (fsync) in batches at least every 1 second, and at shutdown and rotation. A crash can lose up to about 1 second of entries, including for requests already forwarded. The threat model must say so. | Kill with SIGKILL; chain up to the last synced entry verifies. |
+| AUD-11 | Never logged: request or response bodies, query string values, tokens, cookies, passwords. The path is logged without the query string. | Inspect a request with sensitive query values. |
+| AUD-12 | On restart after a crash, continue from the last complete entry. A partly written last line is moved to a `.partial` file and a `chain_recovered` entry records it. | Cut the last line mid-write; restart; verifies. |
+| AUD-13 | At startup the gateway must take an exclusive lock file in the audit folder and stay not ready until it holds it, so two processes never write one chain (for example during a platform update). | Start two gateways on one folder: the second never becomes ready. |
+| AUD-14 | Timestamps come from the host's UTC clock. The verify tool warns (does not fail) when `ts` goes backwards. The docs must say to keep host time synced. | Check. |
+
+### 5.5 Verification tool (VER)
+
+| ID | Requirement | Test |
+|---|---|---|
+| VER-1 | `gravenward verify` checks one file, a folder of rotated files, or an instance's whole chain. | Runs on test logs. |
+| VER-2 | Reports OK, or the first problem with file, line, `seq`, and type: changed entry, missing entry, reordered entry, bad JSON, or break between files. | Each tamper case in TST-5. |
+| VER-3 | Compares the chain with anchors from an export file (JSON Lines, as produced by the documented `az monitor log-analytics query` command or any OTLP backend export). Reports: matching anchors; anchors whose hash differs from the chain; anchored `seq` numbers missing from the chain (log cut short or replaced); and anchors for an instance ID with no chain present (log missing). | Delete the last 100 entries after an anchor: truncation reported. |
+| VER-4 | Exit codes: 0 OK, 1 problem found, 2 usage or input error. `--json` output available. | CI checks. |
+| VER-5 | Works without the gateway running and never changes the files it checks. | File hashes unchanged. |
+
+### 5.6 Anchoring (ANC)
+
+An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To hide an edit made before that checkpoint, someone would also need access to that separate system.
+
+| ID | Requirement | Test |
+|---|---|---|
+| ANC-1 | Emit an anchor at least every 5 minutes (configurable), at startup, and at clean shutdown. **Should** also emit every 10,000 entries. | Anchors arrive on schedule. |
+| ANC-2 | An anchor contains: instance ID, `seq`, `hash`, entry timestamp, gateway version. | Field check. |
+| ANC-3 | Anchors are emitted as OpenTelemetry log records with event name `gravenward.audit.anchor`, sent over OTLP. The Azure template must route them to Log Analytics (DEP-1). | Anchors visible with the documented query. |
+| ANC-4 | Each anchor emitted is also written to the audit log as `anchor_emitted`. (The gateway cannot confirm delivery; that is why it is "emitted", not "sent".) | Field check. |
+| ANC-5 | If no anchor has been emitted since the last entry, each interval emits the newest one again. A later anchor covers all earlier entries. Export failures raise a metric and never block traffic. | Block the collector; traffic continues; anchors resume. |
+| ANC-6 | Must anchor only entries already forced to disk (AUD-10), so a crash cannot make a real anchor look like tampering. | Crash test with VER-3. |
+| ANC-7 | Anchors are not signed in v1. Their protection is the separate access control of the monitoring system. The docs must say so, and that anchoring does not protect entries written after the last anchor. | Docs check. |
+
+### 5.7 Telemetry (TEL)
+
+| ID | Requirement | Test |
+|---|---|---|
+| TEL-1 | OpenTelemetry traces per request, continuing an incoming W3C `traceparent` and passing it on to the older system. | Trace spans both. |
+| TEL-2 | Metrics: requests by route, decision and reason; request duration; upstream duration; audit write duration; audit write failures; audit queue length; free disk space in the audit folder; anchor export failures. | Visible in the collector. |
+| TEL-3 | Operating logs (separate from the audit log) as structured JSON on the console. | Container logs parse. |
+| TEL-4 | All telemetry export can be turned off; the gateway works without a collector. | Run without one. |
+
+### 5.8 Operations (OPS)
+
+| ID | Requirement | Test |
+|---|---|---|
+| OPS-1 | Gateway settings come from environment variables only (section 8). Routes, issuers and rules come from the policy file. | Each setting works. |
+| OPS-2 | `/healthz/live` and `/healthz/ready` on a separate port not reachable through routes. Ready means: policy loaded, audit lock held and folder writable, and keys loaded for every issuer. | Read-only folder makes ready false. |
+| OPS-3 | On SIGTERM: stop new requests, finish in-flight ones (up to 30 s), write `gateway_stop`, emit a final anchor, fsync. | Last entry is `gateway_stop`. |
+| OPS-4 | No secrets in the policy file. v1 needs no secrets for token checks. | Review. |
+| OPS-5 | `gravenward --version` prints version, commit and build date; the same values go in `gateway_start`. | Check. |
+| OPS-6 | If an issuer's discovery endpoint is unreachable at startup, the gateway starts, reports not ready, retries, and denies affected requests with 503 `issuer_unavailable`. | Block the issuer. |
+
+### 5.9 Deployment template and control mapping (DEP)
+
+| ID | Requirement | Test |
+|---|---|---|
+| DEP-1 | Bicep template deploying into one resource group: Container Apps environment and gateway app; user-assigned managed identity; Key Vault (for future use, accessed by managed identity); Log Analytics workspace with a workspace-based Application Insights resource, and the OpenTelemetry route to it (the Container Apps managed OpenTelemetry agent or the in-app Azure Monitor exporter; pick one and document which signals reach Log Analytics); Azure Files share mounted as the audit folder, with mount options that let the non-root user write. | Deploys to a clean subscription. |
+| DEP-2 | Single revision mode, minimum and maximum replicas 1, termination grace period 60 s. The docs explain why (AUD-6, AUD-13). | Template check. |
+| DEP-3 | Secure defaults: HTTPS ingress only, TLS 1.2 minimum, diagnostic logs on, `GRAVENWARD_TRUSTED_PROXIES` set to the environment's ingress range. Documented exceptions: the file share mount uses a storage account key; private endpoints are not included in v1. | `bicep lint` plus a written checklist. |
+| DEP-4 | A parameter for the older system's URL, including one on a private network. | Example given. |
+| DEP-5 | `controls.json` listing each NIST SP 800-53 Rev. 5 control the gateway helps with: ID, name, `status` (`supports` or `partial`), a plain statement of how, the requirement IDs that implement it, and evidence an auditor can check. List: AC-3 Access Enforcement (supports); AC-6 Least Privilege (supports); AU-2 Event Logging (supports); AU-3 Content of Audit Records (supports); AU-5 Response to Audit Logging Process Failures (supports, AUD-9); AU-8 Time Stamps (partial, host clock); AU-9 Protection of Audit Information (partial); AU-9(3) Cryptographic Protection (partial, unkeyed hash chain); AU-12 Audit Record Generation (supports); IA-2 Identification and Authentication (partial: the identity provider authenticates, the gateway verifies); IA-9 Service Identification and Authentication (partial); SC-7 Boundary Protection (partial); SC-8 Transmission Confidentiality and Integrity (partial: platform TLS; upstream may be plain HTTP); SC-13 Cryptographic Protection (partial; no FIPS 140 validation claimed); SI-4 System Monitoring (partial: supplies data only); SI-10 Information Input Validation (partial, POL-6 and POL-7). | Validates against `schema/controls.schema.json`; every requirement ID exists. |
+| DEP-6 | `controls.json` and the docs state that the mapping helps an institution with its own assessment, and that using the gateway does not by itself make a system compliant. | Wording check. |
+| DEP-7 | **(v1.1)** OSCAL component definition. | Postponed. |
+
+### 5.10 Demo (DEMO)
+
+| ID | Requirement | Test |
+|---|---|---|
+| DEMO-1 | A script (`scripts/demo.sh`) using the Docker Compose stack shows: an allowed request; a request denied for a missing role; a request denied for the wrong operation (including the SOAP mismatch case); and the verify tool failing after a log line is edited. | Runs end to end. |
+| DEMO-2 | A short screen recording of DEMO-1 is saved with the release. | File exists. |
+
+---
+
+## 6. Policy file format
+
+### 6.1 Example
+```yaml
+version: 1
+
+issuers:
+  - name: entra
+    # v2.0 tokens; see IDN-9 for v1.0 settings
+    authority: https://login.microsoftonline.com/<tenant-id>/v2.0
+    audiences: [<gateway-app-client-id>]
+  - name: keycloak
+    authority: https://keycloak.example.local/realms/county
+    audiences: [permits-gateway]
+
+routes:
+  - id: permits-soap
+    match:
+      host: permits.example.local
+      path_prefix: /PermitService.asmx
+    upstream: https://legacy-permits.internal:8443
+    protocol: soap            # soap | http
+    timeout_seconds: 30
+    max_body_mb: 10
+    rules:
+      - id: portal-submit
+        effect: allow
+        soap_operation: [SubmitPermit, GetPermitStatus]
+        require: { roles: [ContractorPortal] }
+      - id: vendor-read
+        effect: allow
+        soap_operation: [GetPermit, ListPermits]
+        require: { roles: [VendorSupport] }
+      - id: staff-delete
+        effect: allow
+        soap_operation: [DeletePermit]
+        require: { roles: [PermitsSupervisor], issuer: entra }
+      - id: no-delete-for-apps
+        effect: deny
+        soap_operation: [DeletePermit]
+        require: { roles: [ContractorPortal, VendorSupport] }
+
+  - id: records-rest
+    match:
+      path_prefix: /api/records
+    upstream: http://legacy-records:8080
+    protocol: http
+    rules:
+      - id: health
+        effect: allow
+        methods: [GET]
+        path: /api/records/health
+        public: true
+      - id: read-records
+        effect: allow
+        methods: [GET]
+        path: /api/records/**
+        require: { scopes: [records.read] }
+```
+
+### 6.2 Rules for the file (POL-9 enforces these)
+- `version` must be `1`.
+- Route and rule IDs are unique across the file and use only letters, numbers, `-` and `_`.
+- A rule needs at least one of `methods`, `path`, `soap_operation`.
+- An `allow` rule needs either `require` or `public: true`, not both. A `deny` rule may have `require` or nothing.
+- `soap_operation` only on `protocol: soap` routes; compared case-sensitively with the Body element's local name.
+- Paths are case-insensitive unless the route sets `case_sensitive_paths: true` (POL-8).
+- Unknown fields are errors (YamlDotNet strict mode). A JSON Schema (`schema/policy.v1.json`) is published for editors.
+
+### 6.3 How a decision is made
+1. Find the route: matching host, then longest path prefix. None: 404 `no_route`.
+2. Check the path (POL-7). Work out the operation: method and path, plus the SOAP operation on SOAP routes (POL-6).
+3. If an allow rule with `public: true` matches the operation and no deny rule without `require` matches: allow as `anonymous` (go to step 7).
+4. Validate the token (IDN). Failure: 401 with the specific reason.
+5. Collect rules whose match fields fit and whose `require` the caller meets (a deny with no `require` always qualifies).
+6. Any deny: 403 `explicit_deny`. Else any allow: allow (record the first allow rule in file order). Else: 403 `no_matching_rule`.
+7. Write the decision entry (AUD-9), then forward or return the error.
+
+---
+
+## 7. Audit log format
+
+### 7.1 Decision entry example
+```json
+{"v":1,"seq":1042,"ts":"2026-12-20T18:04:11.512Z","instance_id":"7c3e...","type":"decision",
+ "request_id":"01JF...","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736",
+ "route_id":"permits-soap","method":"POST","path":"/PermitService.asmx","operation":"DeletePermit",
+ "caller":{"issuer":"entra","sub":"a1b2...","client":"c3d4...","roles":["VendorSupport"]},
+ "source_ip":"10.0.4.17","decision":"deny","reason":"explicit_deny","rule_id":"no-delete-for-apps",
+ "policy_hash":"9f86d0...","prev_hash":"5e884898...","hash":"2c26b46b..."}
+```
+
+### 7.2 Fields
+| Field | Meaning |
+|---|---|
+| `v` | Format version, `1` |
+| `seq`, `ts`, `instance_id` | Position, UTC time (RFC 3339, milliseconds), instance |
+| `type` | `decision`, `completion`, `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated` |
+| `request_id`, `trace_id` | Gateway request ID (RTE-10); OpenTelemetry trace ID if any |
+| `route_id`, `method`, `path`, `operation` | What was asked for (path without query string) |
+| `caller` | Issuer name, subject, client ID, roles and scopes used; `anonymous` for public rules |
+| `source_ip` | Per RTE-6 |
+| `decision`, `reason`, `rule_id` | Outcome and why |
+| `policy_hash` | SHA-256 of the policy file in force |
+| `upstream_status`, `duration_ms` | Completion entries only |
+| `prev_hash`, `hash` | Chain links, lowercase hex SHA-256 |
+
+### 7.3 How the hash is computed
+1. Take the entry as a JSON object without the `hash` field (`prev_hash` is included).
+2. Convert it to canonical JSON per RFC 8785 (JSON Canonicalization Scheme).
+3. `hash` = lowercase hex SHA-256 of the UTF-8 bytes of that text.
+
+Entries must only use strings, integers, booleans, arrays and objects (no floating-point numbers), so canonical form is simple and the verify tool can rebuild it exactly from the written line.
+
+### 7.4 Reason codes and HTTP status
+| Code | Status |
+|---|---|
+| `allowed` | (forwarded) |
+| `no_route` | 404 |
+| `path_rejected`, `invalid_xml`, `upgrade_not_supported` | 400 |
+| `missing_token`, `invalid_token`, `expired_token`, `not_yet_valid`, `wrong_issuer`, `wrong_audience`, `unsupported_algorithm` | 401 |
+| `no_matching_rule`, `explicit_deny`, `soap_action_mismatch`, `soap_operation_unknown` | 403 |
+| `body_too_large` | 413 |
+| `upstream_error` | 502 |
+| `audit_unavailable`, `issuer_unavailable`, `internal_error` | 503 |
+| `upstream_timeout` | 504 |
+
+---
+
+## 8. Configuration (environment variables)
+
+| Setting | Variable | Default |
+|---|---|---|
+| Policy file | `GRAVENWARD_POLICY_PATH` | `/etc/gravenward/policy.yaml` |
+| Audit folder | `GRAVENWARD_AUDIT_DIR` | `/var/lib/gravenward/audit` |
+| Rotation size (MB) | `GRAVENWARD_AUDIT_ROTATE_MB` | `100` |
+| Anchor interval (s) | `GRAVENWARD_ANCHOR_INTERVAL_S` | `300` |
+| Clock skew (s) | `GRAVENWARD_CLOCK_SKEW_S` | `120` |
+| Trusted proxies (CIDR list) | `GRAVENWARD_TRUSTED_PROXIES` | none |
+| Listen address | `GRAVENWARD_LISTEN` | `0.0.0.0:8080` |
+| Health listen address | `GRAVENWARD_HEALTH_LISTEN` | `0.0.0.0:8081` |
+| OTLP endpoint | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (export off) |
+
+Incoming TLS is handled by the platform ingress in v1.
+
+---
+
+## 9. Non-functional requirements
+
+| ID | Requirement | How checked |
+|---|---|---|
+| NFR-1 | Added latency at 200 requests per second on 2 vCPU / 4 GB must be **measured and reported** (target: 95th percentile under 10 ms). | Load test results in `docs/performance.md`. |
+| NFR-2 | Any internal error in token checks, policy evaluation or audit writing ends in a deny, never an allow. | Fault injection tests. |
+| NFR-3 | Memory at the NFR-1 load is measured and reported (target under 256 MB). | Load test. |
+| NFR-4 | Starts in under 5 s with reachable issuers (OPS-6 covers unreachable ones). | Measured. |
+| NFR-5 | Container runs as a non-root user and works with a read-only root filesystem except the audit folder. | `docker run --read-only` test. |
+| NFR-6 | No known high or critical vulnerabilities at release. | `dotnet list package --vulnerable` and a container image scan (Trivy or Grype) in CI. |
+| NFR-7 | Runs on any Linux container host, not only Azure. | Docker Compose demo. |
+| NFR-8 | An IT generalist can follow the README to run the local demo. | One outside tester tries it; time recorded. |
+
+---
+
+## 10. Threat model (summary; full version in `docs/threat-model.md`)
+
+### 10.1 What it protects against
+| Threat | Protection |
+|---|---|
+| A caller with a stolen shared password calls any operation | Each caller has its own token; per-operation rules (IDN, POL) |
+| Forged or altered token | Signature, issuer, audience, time and algorithm checks (IDN-2 to IDN-4) |
+| Path tricks to reach blocked operations | POL-7, POL-8 |
+| Fake identity or forwarding headers | RTE-5, RTE-6, RTE-10 |
+| SOAP header saying one operation, body doing another | POL-6 |
+| Malicious XML | POL-6 limits |
+| Edits, deletions or reordering of log entries | Hash chain and verify tool, **unless** the editor recomputes all later hashes. That case is detected only for entries at or before the last anchor (ANC, VER-3). |
+| Log cut short or replaced | Anchors in a separate system (VER-3) |
+| Gateway keeps serving with no log | Fail closed (AUD-9) |
+
+### 10.2 What it does not protect against (stated plainly in the docs)
+- Misuse of operations a caller is allowed to perform.
+- Weaknesses in the older system, or traffic that bypasses the gateway. Network rules must make the gateway the only way in; the docs explain how.
+- Someone with write access to the log who edits entries written after the last anchor.
+- Someone with control of both the gateway host and the monitoring system.
+- Loss of up to about 1 second of entries in a crash (AUD-10).
+- A compromised identity provider or stolen valid tokens (limited only by token lifetime).
+- Denial-of-service attacks.
+
+---
+
+## 11. Testing
+
+| ID | Type | Covers |
+|---|---|---|
+| TST-1 | Unit | Policy matching and decisions, path checks, SOAP extraction, claim mapping, canonical JSON and hashing. Target 80% line coverage on core libraries. |
+| TST-2 | Integration | Docker Compose with gateway, sample SOAP and REST services, Keycloak and an OpenTelemetry collector; every automatable test in section 5. |
+| TST-3 | Entra | Run manually once per release with a free Entra ID tenant, following IDN-9 docs; results recorded. |
+| TST-4 | Load | NFR-1, NFR-3, and chain verification after the run (AUD-8). |
+| TST-5 | Tamper | Script that changes a field, deletes a line, swaps lines, cuts off the end, and replaces a file; each caught by VER-2 or VER-3. Part of the demo. |
+| TST-6 | Security | Token attack cases (alg `none`, HS256 with the public key, expired, wrong audience, no `exp`); header spoofing; every POL-6 and POL-7 bypass case. **Should:** fuzz the path and SOAP parsers. |
+| TST-7 | Template | Deploy the Bicep template to a test subscription, run the demo, tear down. |
+
+---
+
+## 12. Release and project security
+
+| ID | Requirement |
+|---|---|
+| REL-1 | CI (GitHub Actions) on every pull request: build, tests (except TST-3, TST-7), CodeQL, NFR-6 scans. Repository settings: Dependabot alerts and updates, secret scanning with push protection. |
+| REL-2 | Container image in GitHub Container Registry, signed with Sigstore cosign keyless signing from GitHub Actions. |
+| REL-3 | CycloneDX SBOM attached to each release and attested to the image (`cosign attest --type cyclonedx`). |
+| REL-4 | `SECURITY.md` with GitHub private vulnerability reporting and a target to acknowledge within 7 days. |
+| REL-5 | OpenSSF Scorecard workflow and badge. |
+| REL-6 | Semantic versioning; `CHANGELOG.md` per release; first public release v0.1.0. |
+| REL-7 | `SUPPORT.md`: security fixes for the latest v0 minor release; monthly dependency updates. |
+| REL-8 | `README.md` (problem, quick start, architecture diagram, policy example, demo), `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`. |
+| REL-9 | Branch protection on `main`: pull requests only, CI must pass. |
+
+---
+
+## 15. Repository layout
+
+```
+/src
+  Gravenward.Gateway/ ASP.NET Core host, YARP setup, middleware
+  Gravenward.Core/    Policy model, matching, decisions, claim mapping (no web dependencies)
+  Gravenward.Audit/   Writer, canonical JSON, rotation, recovery, lock, anchoring
+  Gravenward.Cli/     "gravenward" command: verify, policy test, version
+/samples
+  LegacyPermits/    Sample SOAP service
+  LegacyRecords/    Sample REST service
+  policies/         Example policy files
+/deploy
+  azure/            Bicep template and parameters
+  compose/          Docker Compose: gateway, samples, Keycloak, OTel collector
+/schema             policy.v1.json, controls.schema.json
+/controls           controls.json
+/docs               architecture.md, threat-model.md, performance.md, deploy guides
+/tests              unit, integration, load, tamper
+/scripts            demo.sh, tamper-test.sh
+```
+
+---
+
+## 16. Technology
+
+| Area | Choice |
+|---|---|
+| Runtime | .NET 10 (LTS), C# |
+| Proxy | YARP (Yarp.ReverseProxy) |
+| Tokens | Microsoft.AspNetCore.Authentication.JwtBearer, one scheme per issuer, `MapInboundClaims = false` |
+| YAML | YamlDotNet in strict mode; JSON Schema published for editors |
+| Canonical JSON | Small, well-tested RFC 8785 implementation in Gravenward.Audit (simple because entries have no floats) |
+| XML | `XmlReader` with `DtdProcessing.Prohibit`, `XmlResolver = null`, depth limit |
+| Telemetry | OpenTelemetry .NET SDK, OTLP exporter |
+| CLI | System.CommandLine |
+| Tests | xUnit, Testcontainers, k6 |
+| Deployment | Bicep: Container Apps, Key Vault, Log Analytics, Application Insights, Azure Files |
+
+---
+
+## 17. Milestones
+
+| Milestone | Contents | Done when |
+|---|---|---|
+| M1 Core | Routing, token checks, policy engine, `policy test` | All RTE, IDN, POL tests pass |
+| M2 Audit | Writer, lock, rotation, recovery, verify, anchoring, telemetry | All AUD, VER, ANC, TEL tests pass; TST-5 passes |
+| M3 Package | Compose demo, Bicep template, controls.json, docs, threat model | DEMO-1 runs; template deploys; one outside tester completes the demo |
+| M4 Release | CI, signing, SBOM, security files, v0.1.0, recording | Signed v0.1.0 with SBOM; metrics log started |
+
+v1 is done when M1 to M4 are complete and every "must" passes its test.
+
+**Time estimate:** with the (v1.1) items postponed, plan for about **8 to 10 weeks** of nights and weekends. If time runs short, cut "should" items and NFR targets first. Never cut: POL-6, POL-7, POL-8, AUD-9, AUD-13, the rest of AUD, VER, ANC, and TST-5.
+
+---
+
