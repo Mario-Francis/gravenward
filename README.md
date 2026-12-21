@@ -1,0 +1,24 @@
+# Gravenward
+
+Gravenward is a gateway that sits in front of older HTTP and SOAP systems. For each request it checks the caller's sign-in token, applies per-operation access rules from a YAML policy file (deny by default), and writes the decision to a hash-linked audit log before forwarding.
+
+**Status:** early development toward v0.1.0. Nothing here is ready to use yet.
+
+## Documents
+
+- [Requirements](docs/requirements.md) (source of truth)
+- [Build plan](docs/build-plan.md)
+- [Agent rules](AGENTS.md)
+
+## Building
+
+Requires the .NET 10 SDK.
+
+```sh
+dotnet build Gravenward.slnx
+dotnet test --solution Gravenward.slnx
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

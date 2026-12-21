@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Policy model, matching, decisions, claim mapping. No web dependencies. -->
+  <PropertyGroup>
+    <RootNamespace>Gravenward.Core</RootNamespace>
+  </PropertyGroup>
+</Project>

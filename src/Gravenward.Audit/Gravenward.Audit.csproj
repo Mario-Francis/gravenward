@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Audit writer, canonical JSON, rotation, recovery, lock, anchoring. -->
+  <PropertyGroup>
+    <RootNamespace>Gravenward.Audit</RootNamespace>
+  </PropertyGroup>
+</Project>

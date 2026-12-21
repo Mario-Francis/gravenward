@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The "gravenward" command: verify, policy test, version. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>gravenward</AssemblyName>
+    <RootNamespace>Gravenward.Cli</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Gravenward.Core\Gravenward.Core.csproj" />
+    <ProjectReference Include="..\Gravenward.Audit\Gravenward.Audit.csproj" />
+  </ItemGroup>
+</Project>

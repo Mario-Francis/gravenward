@@ -1,0 +1,10 @@
+<Project>
+  <!-- Central package versions. Only MIT, Apache 2.0 or BSD licensed packages (build plan, rule 2). -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Apache-2.0 -->
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
+  </ItemGroup>
+</Project>
