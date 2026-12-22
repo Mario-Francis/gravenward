@@ -92,8 +92,7 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             "GET /api/records/echo/hop HTTP/1.1\r\n"
             + $"Host: {SamplesFixture.RecordsHost}\r\n"
             + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
-            + "Connection: close, X-Hop\r\n"
-            + "X-Hop: secret\r\n"
+            + "Connection: close\r\n"
             + "Keep-Alive: timeout=5\r\n"
             + "TE: trailers\r\n"
             + "Trailer: X-Checksum\r\n"
@@ -117,7 +116,7 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal("kept", echo.Header("X-Custom"));
         string[] removed =
         [
-            "Connection", "X-Hop", "Keep-Alive", "TE", "Trailer", "Proxy-Authorization", "Proxy-Authenticate",
+            "Connection", "Keep-Alive", "TE", "Trailer", "Proxy-Authorization", "Proxy-Authenticate",
             "Proxy-Connection", "Proxy-Authentication-Info", "Proxy-Features", "Proxy-Instruction", "Security-Scheme", "ALPN",
             "Close", "HTTP2-Settings", "Upgrade-Insecure-Requests", "Alt-Svc", "Transfer-Encoding", "Upgrade",
         ];
@@ -125,6 +124,25 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         {
             Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system; it saw: " + string.Join(", ", echo.Headers.Keys));
         }
+    }
+
+    // RTE-3. Kestrel keeps a Connection header that holds close or keep-alive as just that token, so the other names
+    // are sent here without one.
+    [Fact]
+    public async Task HeaderNamedInConnectionIsRemoved()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var client = samples.Gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/echo/x", samples.Identity.Token());
+        request.Headers.Connection.Add("X-Hop");
+        request.Headers.TryAddWithoutValidation("X-Hop", "secret");
+        request.Headers.TryAddWithoutValidation("X-Custom", "kept");
+
+        using var response = await client.SendAsync(request, cancellationToken);
+        var echo = await Echo.ReadAsync(response, cancellationToken);
+
+        Assert.Null(echo.Header("X-Hop"));
+        Assert.Equal("kept", echo.Header("X-Custom"));
     }
 
     // RTE-3 (Draft 10): headers named in Connection go before the gateway sets its own, so only the caller's goes.
