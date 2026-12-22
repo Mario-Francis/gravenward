@@ -2,6 +2,12 @@ using Gravenward.Core.Policy;
 using Gravenward.Gateway;
 using Gravenward.Gateway.Tokens;
 
+// OPS-5, before anything is loaded.
+if (GatewayVersion.TryPrint(args, Console.Out))
+{
+    return 0;
+}
+
 // The policy file is checked before the host is built, so a broken file stops startup (POL-9).
 var policyPath = Environment.GetEnvironmentVariable("GRAVENWARD_POLICY_PATH");
 if (string.IsNullOrWhiteSpace(policyPath))
@@ -42,10 +48,7 @@ if (settings.AllowHttpIssuers)
     Console.Error.WriteLine($"gravenward: {IssuerSecurity.HttpIssuersWarning}");
 }
 
-var builder = WebApplication.CreateSlimBuilder(args);
-builder.Services.AddSingleton(policy);
-builder.Services.AddGravenwardTokens(policy, settings);
-var app = builder.Build();
+var app = GatewayHost.Build(policy, settings);
 await app.RunAsync().ConfigureAwait(false);
 
 // Set to 1 when startup work in the background stops the gateway (IDN-11).

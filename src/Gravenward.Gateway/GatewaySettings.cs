@@ -1,4 +1,8 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 
 namespace Gravenward.Gateway;
 
@@ -7,15 +11,51 @@ internal sealed class GatewaySettings
 {
     public const string ClockSkewVariable = "GRAVENWARD_CLOCK_SKEW_S";
     public const string AllowHttpIssuersVariable = "GRAVENWARD_ALLOW_HTTP_ISSUERS";
+    public const string ListenVariable = "GRAVENWARD_LISTEN";
+    public const string HealthListenVariable = "GRAVENWARD_HEALTH_LISTEN";
+    public const string TrustedProxiesVariable = "GRAVENWARD_TRUSTED_PROXIES";
     public const int DefaultClockSkewSeconds = 120;
     public const int MaxClockSkewSeconds = 120;
+    public const int DefaultListenPort = 8080;
+    public const int DefaultHealthListenPort = 8081;
+
+    private readonly IPNetwork[] _trustedProxies;
 
     public GatewaySettings(int clockSkewSeconds, bool allowHttpIssuers)
+        : this(
+            clockSkewSeconds,
+            allowHttpIssuers,
+            new IPEndPoint(IPAddress.Any, DefaultListenPort),
+            new IPEndPoint(IPAddress.Any, DefaultHealthListenPort),
+            [])
+    {
+    }
+
+    public GatewaySettings(
+        int clockSkewSeconds,
+        bool allowHttpIssuers,
+        IPEndPoint listen,
+        IPEndPoint healthListen,
+        IReadOnlyList<IPNetwork> trustedProxies)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(clockSkewSeconds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(clockSkewSeconds, MaxClockSkewSeconds);
+        ArgumentNullException.ThrowIfNull(listen);
+        ArgumentNullException.ThrowIfNull(healthListen);
+        ArgumentNullException.ThrowIfNull(trustedProxies);
+        ArgumentOutOfRangeException.ThrowIfZero(listen.Port);
+        ArgumentOutOfRangeException.ThrowIfZero(healthListen.Port);
+        if (listen.Port == healthListen.Port)
+        {
+            throw new ArgumentException("The health endpoint needs a port of its own.", nameof(healthListen));
+        }
+
         ClockSkewSeconds = clockSkewSeconds;
         AllowHttpIssuers = allowHttpIssuers;
+        Listen = new IPEndPoint(listen.Address, listen.Port);
+        HealthListen = new IPEndPoint(healthListen.Address, healthListen.Port);
+        _trustedProxies = [.. trustedProxies];
+        TrustedProxies = Array.AsReadOnly(_trustedProxies);
     }
 
     /// <summary>IDN-3.</summary>
@@ -26,11 +66,103 @@ internal sealed class GatewaySettings
     /// <summary>IDN-12. Recorded in <c>gateway_start</c>.</summary>
     public bool AllowHttpIssuers { get; }
 
+    /// <summary>The main endpoint, where routes are served.</summary>
+    public IPEndPoint Listen { get; }
+
+    /// <summary>
+    /// OPS-2. Its port always differs from <see cref="Listen"/>'s, because health requests are told apart by the local port.
+    /// </summary>
+    public IPEndPoint HealthListen { get; }
+
+    /// <summary>RTE-6.</summary>
+    public ReadOnlyCollection<IPNetwork> TrustedProxies { get; }
+
     /// <exception cref="GatewaySettingsException">A variable holds a value that is not allowed.</exception>
     public static GatewaySettings Read(Func<string, string?> getVariable)
     {
         ArgumentNullException.ThrowIfNull(getVariable);
-        return new GatewaySettings(ReadClockSkew(getVariable(ClockSkewVariable)), ReadAllowHttpIssuers(getVariable(AllowHttpIssuersVariable)));
+
+        var listen = ReadEndPoint(ListenVariable, getVariable(ListenVariable), DefaultListenPort);
+        var healthListen = ReadEndPoint(HealthListenVariable, getVariable(HealthListenVariable), DefaultHealthListenPort);
+        if (listen.Port == healthListen.Port)
+        {
+            throw new GatewaySettingsException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{ListenVariable} and {HealthListenVariable} must use different ports (both use {listen.Port})"));
+        }
+
+        return new GatewaySettings(
+            ReadClockSkew(getVariable(ClockSkewVariable)),
+            ReadAllowHttpIssuers(getVariable(AllowHttpIssuersVariable)),
+            listen,
+            healthListen,
+            ReadTrustedProxies(getVariable(TrustedProxiesVariable)));
+    }
+
+    /// <summary>RTE-6. An IPv4-mapped IPv6 peer counts as its IPv4 address.</summary>
+    public bool IsTrustedProxy(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+
+        var mapped = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        foreach (var network in _trustedProxies)
+        {
+            if (network.Contains(mapped) || network.Contains(address))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryParseEndPoint(string value, [NotNullWhen(true)] out IPEndPoint? endPoint)
+    {
+        endPoint = null;
+
+        // TryParse also accepts a missing port (as 0), unbracketed IPv6, and short or octal IPv4 forms such as 127.1.
+        if (!IPEndPoint.TryParse(value, out var parsed) || parsed.Port == 0)
+        {
+            return false;
+        }
+
+        var canonical = parsed.AddressFamily == AddressFamily.InterNetwork
+            ? string.Equals(value, parsed.ToString(), StringComparison.Ordinal)
+            : value.StartsWith('[')
+                && value.EndsWith(string.Create(CultureInfo.InvariantCulture, $"]:{parsed.Port}"), StringComparison.Ordinal);
+        if (!canonical)
+        {
+            return false;
+        }
+
+        endPoint = parsed;
+        return true;
+    }
+
+    internal static bool TryParseProxy(string entry, out IPNetwork network)
+    {
+        network = default;
+        var slash = entry.IndexOf('/', StringComparison.Ordinal);
+        var addressText = slash < 0 ? entry : entry[..slash];
+
+        // As for endpoints, short and octal IPv4 forms are refused rather than read as another address. A network cannot
+        // hold an IPv6 scope ID.
+        if (!IPAddress.TryParse(addressText, out var address)
+            || (address.AddressFamily == AddressFamily.InterNetwork
+                && !string.Equals(addressText, address.ToString(), StringComparison.Ordinal))
+            || (address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0))
+        {
+            return false;
+        }
+
+        if (slash < 0)
+        {
+            network = new IPNetwork(address, address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128);
+            return true;
+        }
+
+        // Refuses a prefix out of range and an address with bits set past the prefix.
+        return IPNetwork.TryParse(entry, out network);
     }
 
     private static int ReadClockSkew(string? value)
@@ -68,5 +200,49 @@ internal sealed class GatewaySettings
         }
 
         throw new GatewaySettingsException($"{AllowHttpIssuersVariable} must be true or false (got '{value}')");
+    }
+
+    private static IPEndPoint ReadEndPoint(string variable, string? value, int defaultPort)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return new IPEndPoint(IPAddress.Any, defaultPort);
+        }
+
+        if (!TryParseEndPoint(value, out var endPoint))
+        {
+            throw new GatewaySettingsException(
+                $"{variable} must be an IPv4 address and port (a.b.c.d:port) or an IPv6 address in brackets and port "
+                + $"([address]:port), with a port from 1 to 65535 (got '{value}')");
+        }
+
+        return endPoint;
+    }
+
+    private static IPNetwork[] ReadTrustedProxies(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return [];
+        }
+
+        var entries = value.Split(',');
+        var networks = new IPNetwork[entries.Length];
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var entry = entries[i].Trim();
+            if (entry.Length == 0)
+            {
+                throw new GatewaySettingsException($"{TrustedProxiesVariable} has an empty entry between commas (got '{value}')");
+            }
+
+            if (!TryParseProxy(entry, out networks[i]))
+            {
+                throw new GatewaySettingsException(
+                    $"{TrustedProxiesVariable} entries must be IP addresses or CIDR ranges such as 10.0.0.0/8 (got '{entry}')");
+            }
+        }
+
+        return networks;
     }
 }
