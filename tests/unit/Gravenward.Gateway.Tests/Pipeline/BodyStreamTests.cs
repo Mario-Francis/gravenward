@@ -64,7 +64,7 @@ public sealed class BodyStreamTests
         using var copy = new MemoryStream();
 
         await Assert.ThrowsAsync<BodyTooLargeException>(() => limited.CopyToAsync(copy, 1000, cancellationToken));
-        await Assert.ThrowsAsync<BodyTooLargeException>(async () => await limited.ReadAsync(new byte[10], cancellationToken));
+        await Assert.ThrowsAsync<BodyTooLargeException>(async () => await limited.ReadAtLeastAsync(new byte[10], 1, throwOnEndOfStream: false, cancellationToken));
 
         Assert.Equal(1, passed);
         Assert.Equal(5000, copy.Length);
