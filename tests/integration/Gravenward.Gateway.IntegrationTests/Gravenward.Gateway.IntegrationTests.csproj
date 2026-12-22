@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- T08: the real gateway, with real Kestrel on loopback ports, in front of the sample services. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Gravenward.Gateway.IntegrationTests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Gravenward.Gateway\Gravenward.Gateway.csproj" />
+    <ProjectReference Include="..\..\..\samples\LegacyRecords\LegacyRecords.csproj" />
+    <ProjectReference Include="..\..\..\samples\LegacyPermits\LegacyPermits.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\..\shared\LegacyPermitsServer.cs" Link="Shared/LegacyPermitsServer.cs" />
+    <Compile Include="..\..\shared\LegacyRecordsServer.cs" Link="Shared/LegacyRecordsServer.cs" />
+    <Compile Include="..\..\shared\TestCertificates.cs" Link="Shared/TestCertificates.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\FakeIdentityProvider.cs" Link="Shared/FakeIdentityProvider.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestKey.cs" Link="Shared/TestKey.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestTokens.cs" Link="Shared/TestTokens.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

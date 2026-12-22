@@ -11,6 +11,7 @@
   </Folder>
   <Folder Name="/tests/" />
   <Folder Name="/tests/integration/">
+    <Project Path="tests/integration/Gravenward.Gateway.IntegrationTests/Gravenward.Gateway.IntegrationTests.csproj" />
     <Project Path="tests/integration/Gravenward.Gateway.KeycloakTests/Gravenward.Gateway.KeycloakTests.csproj" />
     <Project Path="tests/integration/LegacyPermits.Tests/LegacyPermits.Tests.csproj" />
     <Project Path="tests/integration/LegacyRecords.Tests/LegacyRecords.Tests.csproj" />
