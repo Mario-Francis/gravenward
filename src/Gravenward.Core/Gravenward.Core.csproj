@@ -2,6 +2,8 @@
   <!-- Policy model, matching, decisions, claim mapping. No web dependencies. -->
   <PropertyGroup>
     <RootNamespace>Gravenward.Core</RootNamespace>
+    <!-- OPS-5: read by BuildInfo. A build can pass -p:Version, -p:GravenwardCommit and -p:GravenwardBuildDate. -->
+    <Version Condition="'$(Version)' == ''">0.1.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="YamlDotNet" />
@@ -9,4 +11,39 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Gravenward.Core.Tests" />
   </ItemGroup>
+
+  <!-- A target, so git runs before the assembly attributes are collected. -->
+  <Target Name="AddGravenwardBuildMetadata" BeforeTargets="GetAssemblyAttributes">
+    <PropertyGroup>
+      <_GravenwardNullDevice Condition="'$(OS)' == 'Windows_NT'">nul</_GravenwardNullDevice>
+      <_GravenwardNullDevice Condition="'$(OS)' != 'Windows_NT'">/dev/null</_GravenwardNullDevice>
+    </PropertyGroup>
+    <!-- No git, or no repository, gives "unknown" and never fails the build. Only stdout is kept, so the output holds no
+         quotes that would break the check below. -->
+    <Exec
+      Condition="'$(GravenwardCommit)' == ''"
+      Command="git rev-parse --short=12 HEAD 2&gt;$(_GravenwardNullDevice)"
+      WorkingDirectory="$(MSBuildProjectDirectory)"
+      ConsoleToMSBuild="true"
+      IgnoreExitCode="true"
+      IgnoreStandardErrorWarningFormat="true"
+      ContinueOnError="true"
+      EchoOff="true"
+      StandardOutputImportance="low"
+      StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_GravenwardGitOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="_GravenwardGitExitCode" />
+    </Exec>
+    <PropertyGroup>
+      <_GravenwardGitOutput>$(_GravenwardGitOutput.Trim())</_GravenwardGitOutput>
+      <GravenwardCommit Condition="'$(GravenwardCommit)' == '' and '$(_GravenwardGitExitCode)' == '0' and $([System.Text.RegularExpressions.Regex]::IsMatch('$(_GravenwardGitOutput)', '\A[0-9a-f]{12,40}\z'))">$(_GravenwardGitOutput)</GravenwardCommit>
+      <GravenwardCommit Condition="'$(GravenwardCommit)' == ''">unknown</GravenwardCommit>
+      <!-- "s" is culture-independent; with Z it reads yyyy-MM-ddTHH:mm:ssZ. -->
+      <GravenwardBuildDate Condition="'$(GravenwardBuildDate)' == ''">$([System.DateTime]::UtcNow.ToString('s'))Z</GravenwardBuildDate>
+    </PropertyGroup>
+    <ItemGroup>
+      <AssemblyMetadata Include="GravenwardCommit" Value="$(GravenwardCommit)" />
+      <AssemblyMetadata Include="GravenwardBuildDate" Value="$(GravenwardBuildDate)" />
+    </ItemGroup>
+  </Target>
 </Project>
