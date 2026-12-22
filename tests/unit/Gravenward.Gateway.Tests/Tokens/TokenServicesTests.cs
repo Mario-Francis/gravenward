@@ -1,0 +1,91 @@
+using Gravenward.Core.Policy;
+using Gravenward.Gateway.Tests.Support;
+using Gravenward.Gateway.Tokens;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+
+namespace Gravenward.Gateway.Tests.Tokens;
+
+// T07: IDN-5 one JwtBearer scheme per issuer, sharing the issuer's key cache, and the DI wiring.
+public sealed class TokenServicesTests
+{
+    private const string _policyYaml = """
+        version: 1
+        issuers:
+          - name: entra
+            authority: https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0
+            audiences: [gateway-api, gateway-client-id]
+          - name: keycloak
+            authority: http://keycloak.local:8080/realms/county
+            audiences: [permits-gateway]
+        routes:
+          - id: api
+            match:
+              path_prefix: /api
+            upstream: http://backend:8080
+            protocol: http
+            rules:
+              - id: read
+                effect: allow
+                methods: [GET]
+                require: { scopes: [api.read] }
+        """;
+
+    [Fact]
+    public async Task EachIssuerGetsItsOwnSchemeSharingTheKeyCache()
+    {
+        await using var provider = BuildServices(clockSkewSeconds: 30);
+        var registry = provider.GetRequiredService<IssuerRegistry>();
+        var options = provider.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>();
+
+        foreach (var issuer in registry.Issuers)
+        {
+            var scheme = options.Get("issuer:" + issuer.Name);
+            var https = issuer.Name == "entra";
+
+            Assert.False(scheme.MapInboundClaims);
+            Assert.False(scheme.RefreshOnIssuerKeyNotFound);
+            Assert.Equal(https, scheme.RequireHttpsMetadata);
+            Assert.Same(issuer.ConfigurationManager, scheme.ConfigurationManager);
+            Assert.Equal(issuer.Policy.Authority.AbsoluteUri, scheme.Authority);
+            Assert.Equal(TimeSpan.FromSeconds(30), scheme.TokenValidationParameters.ClockSkew);
+            Assert.True(scheme.TokenValidationParameters.RequireSignedTokens);
+            Assert.True(scheme.TokenValidationParameters.TryAllIssuerSigningKeys);
+            Assert.Equal("RS256,RS384,RS512,PS256,ES256,ES384", TokenAssert.Join(scheme.TokenValidationParameters.ValidAlgorithms));
+            Assert.Equal(TokenAssert.Join(issuer.Policy.Audiences), TokenAssert.Join(scheme.TokenValidationParameters.ValidAudiences));
+        }
+
+        var schemes = provider.GetRequiredService<IAuthenticationSchemeProvider>();
+        Assert.NotNull(await schemes.GetSchemeAsync("issuer:entra"));
+        Assert.NotNull(await schemes.GetSchemeAsync("issuer:keycloak"));
+    }
+
+    [Fact]
+    public async Task ValidatorLoaderAndSettingsAreRegistered()
+    {
+        await using var provider = BuildServices(clockSkewSeconds: 120);
+
+        Assert.NotNull(provider.GetRequiredService<BearerTokenValidator>());
+        Assert.True(provider.GetRequiredService<GatewaySettings>().AllowHttpIssuers);
+        Assert.Contains(provider.GetServices<IHostedService>(), service => service is IssuerKeyLoader);
+        Assert.Equal(
+            "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0/.well-known/openid-configuration",
+            provider.GetRequiredService<IssuerRegistry>().Get("entra").MetadataAddress);
+    }
+
+    private static ServiceProvider BuildServices(int clockSkewSeconds)
+    {
+        var policy = PolicyLoader.Parse(_policyYaml, "test-policy.yaml");
+        var settings = new GatewaySettings(clockSkewSeconds, allowHttpIssuers: true);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+        services.AddSingleton<IHostApplicationLifetime>(new FakeLifetime());
+        services.AddGravenwardTokens(policy, settings);
+        return services.BuildServiceProvider();
+    }
+}

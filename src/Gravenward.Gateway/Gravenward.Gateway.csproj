@@ -4,7 +4,14 @@
     <RootNamespace>Gravenward.Gateway</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Gravenward.Core\Gravenward.Core.csproj" />
     <ProjectReference Include="..\Gravenward.Audit\Gravenward.Audit.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />
+    <InternalsVisibleTo Include="Gravenward.Gateway.KeycloakTests" />
   </ItemGroup>
 </Project>

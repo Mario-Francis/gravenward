@@ -11,10 +11,12 @@
   </Folder>
   <Folder Name="/tests/" />
   <Folder Name="/tests/integration/">
+    <Project Path="tests/integration/Gravenward.Gateway.KeycloakTests/Gravenward.Gateway.KeycloakTests.csproj" />
     <Project Path="tests/integration/LegacyPermits.Tests/LegacyPermits.Tests.csproj" />
     <Project Path="tests/integration/LegacyRecords.Tests/LegacyRecords.Tests.csproj" />
   </Folder>
   <Folder Name="/tests/unit/">
     <Project Path="tests/unit/Gravenward.Core.Tests/Gravenward.Core.Tests.csproj" />
+    <Project Path="tests/unit/Gravenward.Gateway.Tests/Gravenward.Gateway.Tests.csproj" />
   </Folder>
 </Solution>

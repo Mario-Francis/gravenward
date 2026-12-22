@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 7, December 2026 |
+| Status | Draft 8, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -115,6 +115,9 @@ Inside the gateway, in this order:
 | IDN-7 | A rule may be marked `public: true` (no token needed). A token sent to a public rule is ignored, not validated. Public requests are logged with caller `anonymous`. | Public rule works without a token. |
 | IDN-8 | Tokens, or any part of them, must never appear in the audit log, telemetry or console output. | Search all test-run outputs for the token text. |
 | IDN-9 | Docs must show working Entra settings for both token versions: v2.0 (issuer `https://login.microsoftonline.com/<tenant>/v2.0`, audience usually the app's client ID) and v1.0 (issuer `https://sts.windows.net/<tenant>/`, audience often `api://...`). | Entra test (TST-3) follows the docs. |
+| IDN-10 | **Validation order and reasons.** Only a token in a single `Authorization: Bearer` header is read (the scheme name is case-insensitive); tokens in the query string or cookies are ignored, and more than one `Authorization` header gives `invalid_token`. Checks run in this order, and the first failure decides the reason: (1) a token that is not a well-formed signed JWT, including an encrypted token (JWE), gives `invalid_token`; (2) an `alg` of `none`, any `HS*`, or any algorithm not listed in IDN-4 gives `unsupported_algorithm`; (3) the issuer is chosen (IDN-11); (4) a bad signature, or a key ID still unknown after one key refresh (subject to the IDN-2 rate limit), gives `invalid_token`, and a token with no key ID is checked against all of that issuer's keys; (5) a missing `exp` gives `invalid_token`, an expired token `expired_token`, and a future `nbf` `not_yet_valid`; (6) an audience not in the issuer's `audiences` gives `wrong_audience`. All of these are 401. | One test per step, including a token that is both expired and badly signed, which gives `invalid_token`. |
+| IDN-11 | **Choosing the issuer.** The gateway reads `iss` from the token before verifying it and compares it, as an exact string, with the `issuer` value in each configured issuer's discovery document (not the authority URL; for Entra v1.0 tokens the two differ). Only the matching issuer's scheme validates the token. A missing `iss` gives 401 `invalid_token`. No match gives 401 `wrong_issuer`, unless an issuer's discovery document has not loaded yet, in which case the request gets 503 `issuer_unavailable`. Two issuers whose discovery documents give the same `issuer` value stop startup. | A token from issuer A is never checked with issuer B's keys; an unknown `iss` gives `wrong_issuer`; the same token while an issuer is still loading gives 503 `issuer_unavailable`. |
+| IDN-12 | **HTTP issuers.** An issuer `authority` must use `https://`. An `http://` authority is allowed only when `GRAVENWARD_ALLOW_HTTP_ISSUERS=true`, for local demos and tests; the gateway then prints a warning at startup and records the setting in the `gateway_start` entry. Without the setting, an `http://` authority stops startup. | Startup fails on an `http://` authority without the setting; with it, startup succeeds, the warning prints, and `gateway_start` records it. |
 
 ### 5.3 Access policy (POL)
 
@@ -180,7 +183,7 @@ An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To
 | ID | Requirement | Test |
 |---|---|---|
 | TEL-1 | OpenTelemetry traces per request, continuing an incoming W3C `traceparent` and passing it on to the older system. | Trace spans both. |
-| TEL-2 | Metrics: requests by route, decision and reason; request duration; upstream duration; audit write duration; audit write failures; audit queue length; free disk space in the audit folder; anchor export failures. | Visible in the collector. |
+| TEL-2 | Metrics: requests by route, decision and reason; request duration; upstream duration; audit write duration; audit write failures; audit queue length; free disk space in the audit folder; anchor export failures; issuer key refresh failures. | Visible in the collector. |
 | TEL-3 | Operating logs (separate from the audit log) as structured JSON on the console. | Container logs parse. |
 | TEL-4 | All telemetry export can be turned off; the gateway works without a collector. | Run without one. |
 
@@ -193,7 +196,7 @@ An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To
 | OPS-3 | On SIGTERM: stop new requests, finish in-flight ones (up to 30 s), write `gateway_stop`, emit a final anchor, fsync. | Last entry is `gateway_stop`. |
 | OPS-4 | No secrets in the policy file. v1 needs no secrets for token checks. | Review. |
 | OPS-5 | `gravenward --version` prints version, commit and build date; the same values go in `gateway_start`. | Check. |
-| OPS-6 | If an issuer's discovery endpoint is unreachable at startup, the gateway starts, reports not ready, retries, and denies affected requests with 503 `issuer_unavailable`. | Block the issuer. |
+| OPS-6 | If an issuer's discovery document or keys cannot be loaded at startup, the gateway still starts and retries that issuer with backoff starting at 1 second, doubling to at most 30 seconds, with jitter. Until that issuer has loaded once, only tokens that select it (IDN-11) get 503 `issuer_unavailable`; public rules and other issuers keep working. Readiness (OPS-2) stays false until every issuer has loaded once. After an issuer has loaded, a later refresh failure keeps its cached keys, does not change readiness, and raises a metric (TEL-2). | Block one issuer at startup: its tokens get 503, the other issuer's tokens work, and ready is false until it loads. Block it after it loaded: its tokens still validate with cached keys. |
 
 ### 5.9 Deployment template and control mapping (DEP)
 
@@ -201,7 +204,7 @@ An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To
 |---|---|---|
 | DEP-1 | Bicep template deploying into one resource group: Container Apps environment and gateway app; user-assigned managed identity; Key Vault (for future use, accessed by managed identity); Log Analytics workspace with a workspace-based Application Insights resource, and the OpenTelemetry route to it (the Container Apps managed OpenTelemetry agent or the in-app Azure Monitor exporter; pick one and document which signals reach Log Analytics); Azure Files share mounted as the audit folder, with mount options that let the non-root user write. | Deploys to a clean subscription. |
 | DEP-2 | Single revision mode, minimum and maximum replicas 1, termination grace period 60 s. The docs explain why (AUD-6, AUD-13). | Template check. |
-| DEP-3 | Secure defaults: HTTPS ingress only, TLS 1.2 minimum, diagnostic logs on, `GRAVENWARD_TRUSTED_PROXIES` set to the environment's ingress range. Documented exceptions: the file share mount uses a storage account key; private endpoints are not included in v1. | `bicep lint` plus a written checklist. |
+| DEP-3 | Secure defaults: HTTPS ingress only, TLS 1.2 minimum, diagnostic logs on, `GRAVENWARD_TRUSTED_PROXIES` set to the environment's ingress range. Documented exceptions: the file share mount uses a storage account key; private endpoints are not included in v1. The template never sets `GRAVENWARD_ALLOW_HTTP_ISSUERS`. | `bicep lint` plus a written checklist. |
 | DEP-4 | A parameter for the older system's URL, including one on a private network. | Example given. |
 | DEP-5 | `controls.json` listing each NIST SP 800-53 Rev. 5 control the gateway helps with: ID, name, `status` (`supports` or `partial`), a plain statement of how, the requirement IDs that implement it, and evidence an auditor can check. List: AC-3 Access Enforcement (supports); AC-6 Least Privilege (supports); AU-2 Event Logging (supports); AU-3 Content of Audit Records (supports); AU-5 Response to Audit Logging Process Failures (supports, AUD-9); AU-8 Time Stamps (partial, host clock); AU-9 Protection of Audit Information (partial); AU-9(3) Cryptographic Protection (partial, unkeyed hash chain); AU-12 Audit Record Generation (supports); IA-2 Identification and Authentication (partial: the identity provider authenticates, the gateway verifies); IA-9 Service Identification and Authentication (partial); SC-7 Boundary Protection (partial); SC-8 Transmission Confidentiality and Integrity (partial: platform TLS; upstream may be plain HTTP); SC-13 Cryptographic Protection (partial; no FIPS 140 validation claimed); SI-4 System Monitoring (partial: supplies data only); SI-10 Information Input Validation (partial, POL-6 and POL-7). | Validates against `schema/controls.schema.json`; every requirement ID exists. |
 | DEP-6 | `controls.json` and the docs state that the mapping helps an institution with its own assessment, and that using the gateway does not by itself make a system compliant. | Wording check. |
@@ -371,6 +374,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 | Trusted proxies (CIDR list) | `GRAVENWARD_TRUSTED_PROXIES` | none |
 | Listen address | `GRAVENWARD_LISTEN` | `0.0.0.0:8080` |
 | Health listen address | `GRAVENWARD_HEALTH_LISTEN` | `0.0.0.0:8081` |
+| Allow `http://` issuers (demo and tests only) | `GRAVENWARD_ALLOW_HTTP_ISSUERS` | `false` |
 | OTLP endpoint | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (export off) |
 
 Incoming TLS is handled by the platform ingress in v1.
