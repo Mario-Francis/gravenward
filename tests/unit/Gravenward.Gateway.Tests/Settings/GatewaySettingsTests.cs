@@ -1,8 +1,14 @@
+using System.Net;
+
 namespace Gravenward.Gateway.Tests.Settings;
 
-// T07: section 8 settings read by token validation (IDN-3, IDN-12).
+// T07: section 8 settings read by token validation (IDN-3, IDN-12). T08: listen addresses (OPS-2) and trusted proxies (RTE-6).
 public sealed class GatewaySettingsTests
 {
+    private const string _endPointRule =
+        "must be an IPv4 address and port (a.b.c.d:port) or an IPv6 address in brackets and port ([address]:port), "
+        + "with a port from 1 to 65535";
+
     [Fact]
     public void DefaultsApplyWhenNothingIsSet()
     {
@@ -11,6 +17,9 @@ public sealed class GatewaySettingsTests
         Assert.Equal(120, settings.ClockSkewSeconds);
         Assert.Equal(TimeSpan.FromMinutes(2), settings.ClockSkew);
         Assert.False(settings.AllowHttpIssuers);
+        Assert.Equal("0.0.0.0:8080", settings.Listen.ToString());
+        Assert.Equal("0.0.0.0:8081", settings.HealthListen.ToString());
+        Assert.Empty(settings.TrustedProxies);
     }
 
     [Theory]
@@ -22,6 +31,9 @@ public sealed class GatewaySettingsTests
 
         Assert.Equal(120, settings.ClockSkewSeconds);
         Assert.False(settings.AllowHttpIssuers);
+        Assert.Equal("0.0.0.0:8080", settings.Listen.ToString());
+        Assert.Equal("0.0.0.0:8081", settings.HealthListen.ToString());
+        Assert.Empty(settings.TrustedProxies);
     }
 
     [Theory]
@@ -77,6 +89,167 @@ public sealed class GatewaySettingsTests
         Assert.Equal($"GRAVENWARD_ALLOW_HTTP_ISSUERS must be true or false (got '{value}')", ex.Message);
     }
 
+    [Theory]
+    [InlineData("127.0.0.1:18080", "127.0.0.1:18080")]
+    [InlineData("0.0.0.0:1", "0.0.0.0:1")]
+    [InlineData("10.1.2.3:65535", "10.1.2.3:65535")]
+    [InlineData("[::1]:9000", "[::1]:9000")]
+    [InlineData("[::]:9000", "[::]:9000")]
+    [InlineData("[0:0:0:0:0:0:0:1]:9000", "[::1]:9000")]
+    public void ListenAddressesAreParsed(string value, string expected)
+    {
+        var listen = GatewaySettings.Read(Only(GatewaySettings.ListenVariable, value));
+        var health = GatewaySettings.Read(Only(GatewaySettings.HealthListenVariable, value));
+
+        Assert.Equal(expected, listen.Listen.ToString());
+        Assert.Equal(expected, health.HealthListen.ToString());
+    }
+
+    [Theory]
+    [InlineData("8080")]
+    [InlineData("127.0.0.1")]
+    [InlineData("127.0.0.1:")]
+    [InlineData("127.0.0.1:0")]
+    [InlineData("127.0.0.1:65536")]
+    [InlineData("127.0.0.1:-1")]
+    [InlineData("127.0.0.1:080")]
+    [InlineData("127.0.0.1:http")]
+    [InlineData("127.1:8080")]
+    [InlineData("010.0.0.1:8080")]
+    [InlineData(" 127.0.0.1:8080")]
+    [InlineData("localhost:8080")]
+    [InlineData("http://127.0.0.1:8080")]
+    [InlineData("::1:8080")]
+    [InlineData("[::1]")]
+    [InlineData("[::1]:0")]
+    [InlineData("[::1]:08080")]
+    public void OtherListenAddressesStopStartup(string value)
+    {
+        foreach (var variable in new[] { GatewaySettings.ListenVariable, GatewaySettings.HealthListenVariable })
+        {
+            var ex = Assert.Throws<GatewaySettingsException>(() => GatewaySettings.Read(Only(variable, value)));
+
+            Assert.Equal($"{variable} {_endPointRule} (got '{value}')", ex.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1:9000", "0.0.0.0:9000", "9000")]
+    [InlineData("127.0.0.1:9000", "127.0.0.1:9000", "9000")]
+    [InlineData(null, "127.0.0.1:8080", "8080")]
+    [InlineData("[::1]:8081", null, "8081")]
+    public void ListenAndHealthListenNeedDifferentPorts(string? listen, string? health, string port)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(() => GatewaySettings.Read(Vars(
+            (GatewaySettings.ListenVariable, listen),
+            (GatewaySettings.HealthListenVariable, health))));
+
+        Assert.Equal($"GRAVENWARD_LISTEN and GRAVENWARD_HEALTH_LISTEN must use different ports (both use {port})", ex.Message);
+    }
+
+    [Fact]
+    public void ListenAndHealthListenAreSetTogether()
+    {
+        var settings = GatewaySettings.Read(Vars(
+            (GatewaySettings.ListenVariable, "127.0.0.1:18080"),
+            (GatewaySettings.HealthListenVariable, "127.0.0.1:18081")));
+
+        Assert.Equal("127.0.0.1:18080", settings.Listen.ToString());
+        Assert.Equal("127.0.0.1:18081", settings.HealthListen.ToString());
+    }
+
+    [Fact]
+    public void ConstructorRefusesSharedOrZeroPorts()
+    {
+        var same = new IPEndPoint(IPAddress.Loopback, 9000);
+        var zero = new IPEndPoint(IPAddress.Loopback, 0);
+
+        Assert.Throws<ArgumentException>(() => new GatewaySettings(120, false, same, new IPEndPoint(IPAddress.Any, 9000), []));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GatewaySettings(120, false, zero, same, []));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new GatewaySettings(120, false, same, zero, []));
+    }
+
+    [Fact]
+    public void TrustedProxiesTakeRangesAndSingleAddresses()
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.TrustedProxiesVariable, "10.0.0.0/8, 192.168.1.5,fd00::/8 , 2001:db8::1"));
+
+        Assert.Equal("10.0.0.0/8,192.168.1.5/32,fd00::/8,2001:db8::1/128", string.Join(",", settings.TrustedProxies));
+    }
+
+    [Theory]
+    [InlineData("10.1.2.3", true)]
+    [InlineData("10.255.255.255", true)]
+    [InlineData("11.0.0.1", false)]
+    [InlineData("192.168.1.5", true)]
+    [InlineData("192.168.1.6", false)]
+    [InlineData("fd00::1", true)]
+    [InlineData("fe80::1", false)]
+    [InlineData("2001:db8::1", true)]
+    [InlineData("2001:db8::2", false)]
+    [InlineData("::ffff:10.0.0.7", true)]
+    [InlineData("::ffff:192.168.1.5", true)]
+    [InlineData("::ffff:192.168.1.6", false)]
+    public void TrustedProxyCheck(string peer, bool expected)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.TrustedProxiesVariable, "10.0.0.0/8, 192.168.1.5, fd00::/8, 2001:db8::1"));
+
+        Assert.Equal(expected, settings.IsTrustedProxy(IPAddress.Parse(peer)));
+    }
+
+    [Fact]
+    public void NoTrustedProxiesTrustsNoPeer()
+    {
+        var settings = GatewaySettings.Read(_ => null);
+
+        Assert.False(settings.IsTrustedProxy(IPAddress.Loopback));
+        Assert.False(settings.IsTrustedProxy(IPAddress.IPv6Loopback));
+    }
+
+    [Theory]
+    [InlineData("10.0.0.1/8")]
+    [InlineData("10.0.0.0/33")]
+    [InlineData("10.0.0.0/")]
+    [InlineData("10.0.0.0/8/8")]
+    [InlineData("/8")]
+    [InlineData("fd00::/129")]
+    [InlineData("fd00::1/8")]
+    [InlineData("127.1")]
+    [InlineData("010.0.0.1")]
+    [InlineData("proxy.example.test")]
+    [InlineData("fe80::1%2")]
+    public void OtherTrustedProxyEntriesStopStartup(string entry)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.TrustedProxiesVariable, "192.168.1.5, " + entry)));
+
+        Assert.Equal(
+            $"GRAVENWARD_TRUSTED_PROXIES entries must be IP addresses or CIDR ranges such as 10.0.0.0/8 (got '{entry}')", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("10.0.0.0/8,,192.168.1.5")]
+    [InlineData("10.0.0.0/8, ,192.168.1.5")]
+    [InlineData("10.0.0.0/8,")]
+    [InlineData(",10.0.0.0/8")]
+    public void BlankTrustedProxyEntriesStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(() => GatewaySettings.Read(Only(GatewaySettings.TrustedProxiesVariable, value)));
+
+        Assert.Equal($"GRAVENWARD_TRUSTED_PROXIES has an empty entry between commas (got '{value}')", ex.Message);
+    }
+
     private static Func<string, string?> Only(string variable, string value) =>
         name => string.Equals(name, variable, StringComparison.Ordinal) ? value : null;
+
+    private static Func<string, string?> Vars(params ReadOnlySpan<(string Name, string? Value)> values)
+    {
+        var map = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (name, value) in values)
+        {
+            map[name] = value;
+        }
+
+        return name => map.GetValueOrDefault(name);
+    }
 }
