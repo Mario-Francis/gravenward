@@ -121,7 +121,7 @@ public sealed class TokenSecrecyTests
 
         public bool IsEnabled(EventLogLevel eventLogLevel) => true;
 
-        public void Log(LogEntry entry) => _messages.Enqueue(entry.Message);
+        public void Log(LogEntry entry) => _messages.Enqueue(entry.Message ?? string.Empty);
     }
 
     private sealed class CapturingEventListener : EventListener
