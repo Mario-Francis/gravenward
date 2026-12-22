@@ -1,0 +1,231 @@
+using System.Net;
+using Gravenward.Core.Decisions;
+using Gravenward.Core.Policy;
+using Gravenward.Gateway.Forwarding;
+using Gravenward.Gateway.Pipeline;
+using Microsoft.AspNetCore.Http;
+
+namespace Gravenward.Gateway.Tests.Pipeline;
+
+// T08: the header rules on an outgoing request, RTE-3 to RTE-6, RTE-12, RTE-13 and RTE-19.
+public sealed class GatewayTransformerTests
+{
+    private const string _requestId = "01JFZ8Q6Y3S5V7X9A1C3E5G7J9";
+
+    private static readonly GatewayPolicy _policy = PolicyLoader.Parse(
+        """
+        version: 1
+        routes:
+          - id: plain
+            match: { path_prefix: /plain }
+            upstream: http://upstream.internal:8080
+            protocol: http
+            rules:
+              - id: read
+                effect: allow
+                path: /plain/**
+                require: { roles: [reader] }
+              - id: open
+                effect: allow
+                path: /plain/public
+                public: true
+          - id: token
+            match: { path_prefix: /token }
+            upstream: http://upstream.internal:8080
+            protocol: http
+            forward_token: true
+            rules:
+              - id: token-read
+                effect: allow
+                path: /token/**
+                require: { roles: [reader] }
+        """,
+        "test-policy.yaml");
+
+    [Fact]
+    public async Task HopByHopHeadersAndHeadersNamedInConnectionAreRemoved()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        var headers = context.Request.Headers;
+        headers.Connection = "keep-alive, X-Hop";
+        headers.KeepAlive = "timeout=5";
+        headers["X-Hop"] = "secret";
+        headers.TE = "trailers";
+        headers.Trailer = "X-Checksum";
+        headers.ProxyAuthorization = "Basic dXNlcjpwYXNz";
+        headers["Proxy-Connection"] = "keep-alive";
+        headers["X-Custom"] = "kept";
+
+        var proxyRequest = await TransformAsync(context);
+
+        foreach (var name in new[] { "Connection", "Keep-Alive", "X-Hop", "TE", "Trailer", "Proxy-Authorization", "Proxy-Connection" })
+        {
+            Assert.False(Has(proxyRequest, name), name);
+        }
+
+        Assert.Equal("kept", Value(proxyRequest, "X-Custom"));
+    }
+
+    [Fact]
+    public async Task HostIsTheUpstreamsAndTheCallersGoesToForwardedHost()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Null(proxyRequest.Headers.Host);
+        Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
+    }
+
+    [Fact]
+    public async Task AuthorizationIsRemovedByDefault()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        context.Request.Headers.Authorization = "Bearer abc.def.ghi";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Null(proxyRequest.Headers.Authorization);
+        Assert.False(Has(proxyRequest, "Authorization"));
+    }
+
+    [Fact]
+    public async Task AuthorizationIsKeptWithForwardToken()
+    {
+        var context = await AllowedContextAsync("/token/x", Signed("user-1", "client-1"));
+        context.Request.Headers.Authorization = "Bearer abc.def.ghi";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Equal("Bearer abc.def.ghi", Value(proxyRequest, "Authorization"));
+    }
+
+    [Fact]
+    public async Task CallerGravenwardHeadersAreReplacedByTheGatewaysOwn()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user 1", "client-1"));
+        context.Request.Headers["X-Gravenward-Subject"] = "admin";
+        context.Request.Headers["x-gravenward-client"] = "trusted-app";
+        context.Request.Headers["X-GRAVENWARD-Role"] = "superuser";
+        context.Request.Headers["X-Gravenward-Request-Id"] = "forged";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Equal("user%201", Value(proxyRequest, "X-Gravenward-Subject"));
+        Assert.Equal("client-1", Value(proxyRequest, "X-Gravenward-Client"));
+        Assert.Equal(_requestId, Value(proxyRequest, "X-Gravenward-Request-Id"));
+        Assert.False(Has(proxyRequest, "X-Gravenward-Role"));
+    }
+
+    [Fact]
+    public async Task MissingOrEmptyIdentityValuesSendNoHeader()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed(subject: null, client: ""));
+        context.Request.Headers["X-Gravenward-Subject"] = "admin";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.False(Has(proxyRequest, "X-Gravenward-Subject"));
+        Assert.False(Has(proxyRequest, "X-Gravenward-Client"));
+        Assert.Equal(_requestId, Value(proxyRequest, "X-Gravenward-Request-Id"));
+    }
+
+    [Fact]
+    public async Task PublicRequestGetsOnlyTheRequestId()
+    {
+        var context = await AllowedContextAsync("/plain/public", Signed("user-1", "client-1"));
+        context.Request.Headers["X-Gravenward-Subject"] = "admin";
+        context.Request.Headers["X-Gravenward-Client"] = "trusted-app";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.True(context.Features.Get<GatewayRequest>()!.Decision!.Caller!.IsAnonymous);
+        Assert.False(Has(proxyRequest, "X-Gravenward-Subject"));
+        Assert.False(Has(proxyRequest, "X-Gravenward-Client"));
+        Assert.Equal(_requestId, Value(proxyRequest, "X-Gravenward-Request-Id"));
+    }
+
+    [Fact]
+    public async Task ForwardedHeadersAreTheComputedOnesAndForwardedIsRemoved()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        context.Request.Headers["Forwarded"] = "for=1.2.3.4;proto=https";
+        context.Request.Headers["X-Forwarded-For"] = "1.2.3.4";
+        context.Request.Headers["X-Forwarded-Proto"] = "https";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.False(Has(proxyRequest, "Forwarded"));
+        Assert.Equal("10.0.0.5", Value(proxyRequest, "X-Forwarded-For"));
+        Assert.Equal("http", Value(proxyRequest, "X-Forwarded-Proto"));
+        Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
+    }
+
+    [Fact]
+    public async Task OtherHeadersPassUnchanged()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        context.Request.Headers["X-Request-Id"] = "caller-chosen";
+        context.Request.Headers["traceparent"] = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        context.Request.Headers.Accept = "application/json";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Equal("caller-chosen", Value(proxyRequest, "X-Request-Id"));
+        Assert.Equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Value(proxyRequest, "traceparent"));
+        Assert.Equal("application/json", Value(proxyRequest, "Accept"));
+    }
+
+    [Fact]
+    public async Task TheRequestStateTravelsWithTheOutgoingRequest()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.True(proxyRequest.Options.TryGetValue(GatewayRequest.OptionsKey, out var state));
+        Assert.Same(context.Features.Get<GatewayRequest>(), state);
+    }
+
+    private static Caller Signed(string? subject, string? client) => new("idp", subject, client, ["reader"], []);
+
+    private static async Task<DefaultHttpContext> AllowedContextAsync(string path, Caller caller)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Method = "GET";
+        context.Request.Scheme = "http";
+        context.Request.Path = path;
+        context.Request.Headers.Host = "portal.example.test";
+        context.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.5");
+
+        var decision = await new DecisionEngine(_policy).DecideAsync(
+            new DecisionRequest { Host = "portal.example.test", Method = "GET", Path = path },
+            new FixedAuthenticator(caller),
+            TestContext.Current.CancellationToken);
+        Assert.True(decision.IsAllowed);
+
+        var forwarded = ForwardedHeaders.Compute(context.Connection.RemoteIpAddress, false, default, default, default, "http", "portal.example.test");
+        context.Features.Set(new GatewayRequest(_requestId, forwarded) { Decision = decision });
+        return context;
+    }
+
+    private static async Task<HttpRequestMessage> TransformAsync(DefaultHttpContext context)
+    {
+        var proxyRequest = new HttpRequestMessage(HttpMethod.Get, new Uri("http://upstream.internal:8080" + context.Request.Path));
+        await new GatewayTransformer().TransformRequestAsync(
+            context, proxyRequest, "http://upstream.internal:8080/", TestContext.Current.CancellationToken);
+        return proxyRequest;
+    }
+
+    private static bool Has(HttpRequestMessage request, string name) =>
+        request.Headers.NonValidated.Contains(name) || (request.Content?.Headers.NonValidated.Contains(name) ?? false);
+
+    private static string? Value(HttpRequestMessage request, string name) =>
+        request.Headers.NonValidated.TryGetValues(name, out var values) ? values.ToString() : null;
+
+    private sealed class FixedAuthenticator(Caller caller) : ICallerAuthenticator
+    {
+        public Task<AuthenticationResult> AuthenticateAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(AuthenticationResult.Success(caller));
+    }
+}
