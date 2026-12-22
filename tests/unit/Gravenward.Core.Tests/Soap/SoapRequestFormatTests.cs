@@ -77,6 +77,9 @@ public sealed class SoapRequestFormatTests
     [InlineData("text/xml; action=\"GetPermit")]
     [InlineData("text/xml; action=\"GetPermit\" x")]
     [InlineData("text/xml; action=\"GetPermit\\")]
+    [InlineData("text/xml; action*=UTF-8''urn%3Ax%2FDeletePermit")]
+    [InlineData("application/soap+xml; action*0=DeletePermit")]
+    [InlineData("text/xml; type*=application/xop+xml")]
     public async Task UnparsableContentTypeParameterIsInvalidSoapRequest(string contentType)
     {
         var result = await ReadAsync(Envelope11(GetPermit), contentType);

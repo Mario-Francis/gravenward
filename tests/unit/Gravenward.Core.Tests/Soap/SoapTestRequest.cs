@@ -39,7 +39,6 @@ internal static class SoapTestRequest
             method, contentType, soapAction, body, maxBodyBytes, TestContext.Current.CancellationToken);
     }
 
-    // Checks the outcome and its section 7.4 reason code and status.
     public static void AssertOutcome(SoapReadOutcome expected, SoapReadResult result)
     {
         var (code, status) = expected switch

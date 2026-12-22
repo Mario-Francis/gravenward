@@ -195,6 +195,29 @@ public sealed class SoapXmlLimitsTests
     }
 
     [Fact]
+    public async Task Utf16BodyWithByteOrderMarkIsRead()
+    {
+        var xml = RawEnvelope11("<soap:Body>" + GetPermit + "</soap:Body>");
+        byte[] bytes = [.. Encoding.Unicode.GetPreamble(), .. Encoding.Unicode.GetBytes(xml)];
+        await using var body = new MemoryStream(bytes);
+
+        var result = await SoapOperationReader.ReadAsync(
+            "POST", Soap11ContentType, null, body, DefaultLimit, TestContext.Current.CancellationToken);
+
+        AssertOperation("GetPermit", SoapVersion.Soap11, result);
+    }
+
+    [Fact]
+    public async Task Utf8BytesDeclaredAsUtf16AreInvalidXml()
+    {
+        var xml = Envelope11(GetPermit).Replace("encoding=\"utf-8\"", "encoding=\"utf-16\"", StringComparison.Ordinal);
+
+        var result = await ReadAsync(xml);
+
+        AssertOutcome(SoapReadOutcome.InvalidXml, result);
+    }
+
+    [Fact]
     public async Task CancellationPropagates()
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
