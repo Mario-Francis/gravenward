@@ -14,6 +14,8 @@ public sealed class DecisionEngine
     private const string _explicitDeny = "explicit_deny";
     private const string _noMatchingRule = "no_matching_rule";
     private const string _internalError = "internal_error";
+    private const string _invalidSoapRequest = "invalid_soap_request";
+    private const string _post = "POST";
 
     private readonly FrozenDictionary<string, CompiledRoute[]> _routesByHost;
     private readonly CompiledRoute[] _hostlessRoutes;
@@ -87,21 +89,35 @@ public sealed class DecisionEngine
             if (route.Protocol == RouteProtocol.Soap)
             {
                 Enter(DecisionStage.Soap);
-                var soap = request.ContentTypeLines > 1 || request.SoapActionLines > 1
-                    ? SoapReadResult.Failure(SoapReadOutcome.InvalidSoapRequest, version: null)
-                    : await SoapOperationReader.ReadAsync(
-                        request.Method,
-                        request.ContentType,
-                        request.SoapAction,
-                        request.Body ?? Stream.Null,
-                        route.MaxBodyBytes,
-                        cancellationToken);
-                if (soap.ErrorCode is { } soapError)
+                if (request.SoapOperation is { } givenOperation)
                 {
-                    return Decision.Deny(soap.StatusCode, soapError, route, rule: null, operation: null, caller: null);
-                }
+                    // POL-10: the envelope and action checks are not run. The method check needs no body, so a request
+                    // the gateway would refuse as non-POST is still refused.
+                    if (!string.Equals(request.Method, _post, StringComparison.Ordinal))
+                    {
+                        return Decision.Deny(400, _invalidSoapRequest, route, rule: null, operation: null, caller: null);
+                    }
 
-                operation = soap.Operation ?? throw new InvalidOperationException("The SOAP reader succeeded without an operation.");
+                    operation = givenOperation;
+                }
+                else
+                {
+                    var soap = request.ContentTypeLines > 1 || request.SoapActionLines > 1
+                        ? SoapReadResult.Failure(SoapReadOutcome.InvalidSoapRequest, version: null)
+                        : await SoapOperationReader.ReadAsync(
+                            request.Method,
+                            request.ContentType,
+                            request.SoapAction,
+                            request.Body ?? Stream.Null,
+                            route.MaxBodyBytes,
+                            cancellationToken);
+                    if (soap.ErrorCode is { } soapError)
+                    {
+                        return Decision.Deny(soap.StatusCode, soapError, route, rule: null, operation: null, caller: null);
+                    }
+
+                    operation = soap.Operation ?? throw new InvalidOperationException("The SOAP reader succeeded without an operation.");
+                }
             }
 
             Enter(DecisionStage.Public);

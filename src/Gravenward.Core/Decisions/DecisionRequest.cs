@@ -27,4 +27,9 @@ public sealed class DecisionRequest
 
     // Read on SOAP routes only. The engine does not dispose it.
     public Stream? Body { get; init; }
+
+    // POL-10: `gravenward policy test` names the SOAP operation in place of a body. When set, SOAP routes take it as the
+    // operation and the body, Content-Type and SOAPAction are not read. Internal so that only the CLI can set it: the
+    // gateway assembly cannot, so the gateway's operation always comes from the body.
+    internal string? SoapOperation { get; init; }
 }

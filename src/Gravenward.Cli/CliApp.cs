@@ -4,7 +4,11 @@ namespace Gravenward.Cli;
 
 internal static class CliApp
 {
+    public const int Mismatch = 1;
     public const int UsageError = 2;
+
+    public const string NoCommandMessage =
+        "gravenward: expected a command: --version or policy test (see 'gravenward policy test --help')";
 
     /// <returns>The process exit code.</returns>
     public static int Run(IReadOnlyList<string> args, TextWriter stdout, TextWriter stderr)
@@ -20,8 +24,16 @@ internal static class CliApp
             return 0;
         }
 
+        // POL-10
+        if (args.Count >= 2
+            && string.Equals(args[0], "policy", StringComparison.Ordinal)
+            && string.Equals(args[1], "test", StringComparison.Ordinal))
+        {
+            return PolicyTestCommand.Run([.. args.Skip(2)], stdout, stderr);
+        }
+
         // Exit code 2 means a usage error (VER-4).
-        stderr.WriteLine("gravenward: no commands are available yet.");
+        stderr.WriteLine(NoCommandMessage);
         return UsageError;
     }
 }
