@@ -12,6 +12,10 @@
     <ProjectReference Include="..\..\..\src\Gravenward.Core\Gravenward.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\..\..\samples\policies\example.yaml" Link="TestData/example.yaml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\schema\policy.v1.json" Link="TestData/policy.v1.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>
