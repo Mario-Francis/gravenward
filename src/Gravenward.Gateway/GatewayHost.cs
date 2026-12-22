@@ -1,4 +1,6 @@
+using Gravenward.Core.Decisions;
 using Gravenward.Core.Policy;
+using Gravenward.Gateway.Forwarding;
 using Gravenward.Gateway.Health;
 using Gravenward.Gateway.Pipeline;
 using Gravenward.Gateway.Tokens;
@@ -15,23 +17,27 @@ internal static class GatewayHost
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(settings);
 
-        // No command-line arguments: settings come from environment variables only (OPS-1).
-        var builder = WebApplication.CreateSlimBuilder();
+        // No command-line arguments: settings come from environment variables only (OPS-1). A fixed environment name
+        // keeps ASP.NET Core's developer exception page out; the pipeline answers its own faults (NFR-2).
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
+
+        // The framework's request lines include the query string, and the forwarder's include the upstream URL with it.
+        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+        builder.Logging.AddFilter("Yarp", LogLevel.Warning);
 
         // Endpoints set in code take the place of ASPNETCORE_URLS.
         builder.WebHost.ConfigureKestrel(options =>
         {
+            options.AddServerHeader = false;
+
+            // Each route has its own body limit (RTE-9), which may be above Kestrel's 30 MB default.
+            options.Limits.MaxRequestBodySize = null;
             options.Listen(settings.Listen);
             options.Listen(settings.HealthListen);
         });
 
         configureServices?.Invoke(builder.Services);
-        builder.Services.AddSingleton(policy);
-        builder.Services.AddGravenwardTokens(policy, settings);
-        builder.Services.TryAddSingleton<RequestIdGenerator>();
-        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());
-        builder.Services.TryAddSingleton<HealthEndpoints>();
-        builder.Services.TryAddSingleton<GatewayPipeline>();
+        AddGatewayServices(builder.Services, policy, settings);
 
         var app = builder.Build();
         var health = app.Services.GetRequiredService<HealthEndpoints>();
@@ -42,5 +48,21 @@ internal static class GatewayHost
             : pipeline.HandleAsync(context);
         app.Run(dispatch);
         return app;
+    }
+
+    /// <summary>Services a test may have registered already are kept.</summary>
+    internal static void AddGatewayServices(IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
+    {
+        services.AddSingleton(policy);
+        services.AddGravenwardTokens(policy, settings);
+        services.AddHttpForwarder();
+        services.TryAddSingleton(_ => new DecisionEngine(policy));
+        services.TryAddSingleton(_ => new UpstreamClients(policy));
+        services.TryAddSingleton<GatewayTransformer>();
+        services.TryAddSingleton<IRequestOutcomeSink, NoRequestOutcomes>();
+        services.TryAddSingleton<RequestIdGenerator>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());
+        services.TryAddSingleton<HealthEndpoints>();
+        services.TryAddSingleton<GatewayPipeline>();
     }
 }
