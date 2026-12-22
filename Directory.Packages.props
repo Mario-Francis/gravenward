@@ -6,6 +6,8 @@
   <ItemGroup>
     <!-- MIT -->
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.16" />
+    <!-- MIT -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
     <!-- Apache-2.0 -->
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
   </ItemGroup>
