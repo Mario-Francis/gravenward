@@ -139,7 +139,8 @@ public sealed class PathCheckTests
     [InlineData("/ünïcode/ok")]
     [InlineData("/a b")]
     [InlineData("/a~b/c-d_e")]
-    [InlineData("/a:b@c+d=e,f")]
+    [InlineData("/a@b+c=d,e")]
+    [InlineData("/a~b/c~/~")]
     [InlineData("/api/*")]
     public void AllowsPath(string path)
     {

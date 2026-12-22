@@ -24,6 +24,7 @@ public sealed class PolicySchemaTests
         "max_body_mb",
         "forward_token",
         "case_sensitive_paths",
+        "allow_tilde_digit",
         "rules",
     ];
     private static readonly string[] _matchKeys = ["host", "path_prefix"];
