@@ -1,0 +1,430 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Mario-Francis/gravenward/schema/policy.v1.json",
+  "title": "Gravenward policy file, version 1",
+  "description": "Issuers, routes and access rules for the Gravenward gateway (docs/requirements.md section 6). This schema is for editors. The gateway checks the file again at startup, including rules a schema cannot express: unique route, rule and issuer IDs, require.issuer naming a defined issuer, soap_operation only on SOAP routes, HTTP methods repeated in a different case, the CA file existing and parsing, and duplicate host plus path_prefix pairs. Where a string is expected, an unquoted value that YAML reads as a number, boolean, null or date is not a string; quote it. The file holds no secrets (OPS-4), so URLs may not carry user info, a query string or a fragment.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "routes"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Policy file format version. Must be 1."
+    },
+    "issuers": {
+      "type": "array",
+      "description": "Token issuers the gateway trusts. May be empty when every rule is public.",
+      "items": {
+        "$ref": "#/$defs/issuer"
+      }
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Routes to older systems. At least one is required.",
+      "items": {
+        "$ref": "#/$defs/route"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "An ID made of letters, numbers, '-' and '_'. Route and rule IDs are unique across the whole file."
+    },
+    "claimNames": {
+      "description": "One claim name, or a list of claim names. With a list, the first claim present in the token is used.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "description": "One claim name."
+        },
+        {
+          "type": "array",
+          "description": "A list of claim names, tried in order.",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A claim name."
+          }
+        }
+      ]
+    },
+    "issuer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A trusted token issuer (identity provider).",
+      "required": [
+        "name",
+        "authority",
+        "audiences"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Issuer name, used by require.issuer. Unique in the file; letters, numbers, '-' and '_'."
+        },
+        "authority": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
+          "description": "The issuer's address, an absolute http or https URL, with no user info, query string or fragment. Its OIDC discovery document is read from here."
+        },
+        "audiences": {
+          "type": "array",
+          "description": "Accepted token audiences. At least one is required.",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "An accepted audience."
+          }
+        },
+        "claims": {
+          "$ref": "#/$defs/claims"
+        }
+      }
+    },
+    "claims": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which token claims hold the caller's identity (IDN-6). A missing key uses the default.",
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/claimNames",
+          "description": "Claim(s) for the subject. Default: sub.",
+          "default": [
+            "sub"
+          ]
+        },
+        "client": {
+          "$ref": "#/$defs/claimNames",
+          "description": "Claim(s) for the client ID. Default: azp, then appid, then client_id.",
+          "default": [
+            "azp",
+            "appid",
+            "client_id"
+          ]
+        },
+        "roles": {
+          "$ref": "#/$defs/claimNames",
+          "description": "Claim(s) for roles. A string value is split on spaces; a JSON array is used as is. Default: roles.",
+          "default": [
+            "roles"
+          ]
+        },
+        "scopes": {
+          "$ref": "#/$defs/claimNames",
+          "description": "Claim(s) for scopes. A string value is split on spaces; a JSON array is used as is. Default: scp, then scope.",
+          "default": [
+            "scp",
+            "scope"
+          ]
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A route to one older system, chosen by host and path prefix.",
+      "required": [
+        "id",
+        "match",
+        "upstream",
+        "protocol",
+        "rules"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id",
+          "description": "Route ID. Unique across all route and rule IDs in the file."
+        },
+        "match": {
+          "$ref": "#/$defs/match"
+        },
+        "upstream": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
+          "description": "Address of the older system, an absolute http or https URL with a host, and no user info, query string or fragment."
+        },
+        "upstream_ca_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a PEM file of CA certificates trusted for this upstream. Only allowed when upstream starts with https://. The file must exist and parse at startup. There is no setting that skips certificate checks (RTE-7)."
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "soap",
+            "http"
+          ],
+          "description": "soap or http."
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "Upstream timeout in seconds (RTE-8). Default 30."
+        },
+        "max_body_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "description": "Request body size limit in MB (RTE-9). Default 10."
+        },
+        "forward_token": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, the Authorization header is passed to the upstream (RTE-4). Default false."
+        },
+        "case_sensitive_paths": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, paths on this route match case-sensitively (POL-8). Default false."
+        },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Access rules for this route, in file order. At least one is required.",
+          "items": {
+            "$ref": "#/$defs/rule"
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "upstream_ca_file"
+        ]
+      },
+      "then": {
+        "properties": {
+          "upstream": {
+            "pattern": "^[Hh][Tt][Tt][Pp][Ss]://"
+          }
+        }
+      }
+    },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which requests this route handles.",
+      "required": [
+        "path_prefix"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$",
+          "description": "Exact host name or IPv4 address, compared case-insensitively. No wildcard, port, scheme or IPv6 address. Optional; routes with a matching host are tried before routes without one."
+        },
+        "path_prefix": {
+          "type": "string",
+          "pattern": "^/(?:(?:[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.\\.[^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]+)(?:/(?:[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.\\.[^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]+))*/?)?$",
+          "description": "Path prefix, starting with '/'. The longest matching prefix wins."
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "An allow or deny rule. It needs at least one of methods, path and soap_operation. An allow rule needs either require or public: true, not both. A deny rule may have require or nothing, and never public.",
+      "required": [
+        "id",
+        "effect"
+      ],
+      "allOf": [
+        {
+          "description": "At least one of methods, path and soap_operation.",
+          "anyOf": [
+            {
+              "required": [
+                "methods"
+              ]
+            },
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "soap_operation"
+              ]
+            }
+          ]
+        },
+        {
+          "description": "public and require cannot be combined (POL-9).",
+          "not": {
+            "required": [
+              "public",
+              "require"
+            ]
+          }
+        },
+        {
+          "description": "A deny rule never has public.",
+          "if": {
+            "properties": {
+              "effect": {
+                "const": "deny"
+              }
+            },
+            "required": [
+              "effect"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "public"
+              ]
+            }
+          }
+        },
+        {
+          "description": "An allow rule needs require or public: true.",
+          "if": {
+            "properties": {
+              "effect": {
+                "const": "allow"
+              }
+            },
+            "required": [
+              "effect"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "require"
+                ]
+              },
+              {
+                "properties": {
+                  "public": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "public"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id",
+          "description": "Rule ID. Unique across all route and rule IDs in the file."
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny"
+          ],
+          "description": "allow or deny. Any matching deny wins."
+        },
+        "methods": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "HTTP methods this rule matches (any case). The gateway also rejects the same method repeated in a different case, such as GET and get; this schema only catches exact repeats.",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[Gg][Ee][Tt]|[Hh][Ee][Aa][Dd]|[Pp][Oo][Ss][Tt]|[Pp][Uu][Tt]|[Dd][Ee][Ll][Ee][Tt][Ee]|[Pp][Aa][Tt][Cc][Hh]|[Oo][Pp][Tt][Ii][Oo][Nn][Ss])$",
+            "description": "One of GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS."
+          }
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/(?:(?:(?:[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.\\.[^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]+)|\\*)(?:/(?:(?:[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.[^/%\\\\;*.\\u0000-\\u001F\\u007F-\\u009F][^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]*|\\.\\.[^/%\\\\;*\\u0000-\\u001F\\u007F-\\u009F]+)|\\*))*(?:/\\*\\*)?/?|\\*\\*/?)?$",
+          "description": "Path this rule matches, starting with '/'. '*' matches one segment; '**' as the last segment matches any number of segments, including zero. A trailing slash is ignored."
+        },
+        "soap_operation": {
+          "type": "array",
+          "minItems": 1,
+          "description": "SOAP operations this rule matches, compared case-sensitively with the Body element's local name. Only on soap routes.",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+            "description": "An operation name: letters, digits, '_', '-' and '.', not starting with a digit, '-' or '.'."
+          }
+        },
+        "public": {
+          "type": "boolean",
+          "description": "When true, no token is needed (IDN-7). Only on allow rules, and never together with require."
+        },
+        "require": {
+          "$ref": "#/$defs/require"
+        }
+      }
+    },
+    "require": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Conditions the caller must meet. Every condition listed must be met (POL-5). Must list at least one condition.",
+      "properties": {
+        "roles": {
+          "type": "array",
+          "description": "The caller needs any one of these roles.",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A role."
+          }
+        },
+        "scopes": {
+          "type": "array",
+          "description": "The caller needs any one of these scopes.",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A scope."
+          }
+        },
+        "client": {
+          "description": "The caller's client ID (from the claims mapping) must be this value, or any one of these values.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "One client ID."
+            },
+            {
+              "type": "array",
+              "description": "A list of client IDs; any one matches.",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A client ID."
+              }
+            }
+          ]
+        },
+        "issuer": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "The name of an issuer defined in this file (not a URL). The token must come from that issuer."
+        }
+      }
+    }
+  }
+}
