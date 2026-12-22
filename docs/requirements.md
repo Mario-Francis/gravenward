@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 3, December 2026 |
+| Status | Draft 4, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -126,7 +126,7 @@ Inside the gateway, in this order:
 | POL-4 | A rule can match on HTTP method(s), path (exact, `*` for one segment, `**` only at the end for any number of segments including zero), and SOAP operation (POL-6). A trailing slash is ignored when matching (`/a/` equals `/a`). | Unit tests for each. |
 | POL-5 | A rule can require any of: roles (any of the list), scopes (any of the list), a client ID, an issuer. All listed condition types must be met. A deny rule may have no `require`, meaning it applies to everyone. | Unit tests. |
 | POL-6 | **SOAP operation.** On SOAP routes the gateway must always read the local name of the first child element of the SOAP Body, using a forward-only XML reader with: no DTDs, no external entities, nesting depth at most 64, and the route's body limit. If a `SOAPAction` header (SOAP 1.1) or `action` parameter in `Content-Type` (SOAP 1.2) is present and not empty, its last segment (after the last `/` or `#`, quotes removed) must equal that name, or the request is denied with `soap_action_mismatch`. Non-POST requests, multipart and MTOM requests on SOAP routes are denied. Bad XML: 400 `invalid_xml`. | Header says `GetPermit`, body says `DeletePermit`: denied. DTD and external entity payloads rejected. SOAP 1.1 and 1.2 both work. |
-| POL-7 | **Paths.** Matching uses the path as already decoded by the web server; the gateway must not decode it again. Must deny with 400 `path_rejected` any path that, after that decoding, contains `%`, `\`, `;`, `//`, a `.` or `..` segment, a control character, or invalid UTF-8. The path forwarded must be the same path that was matched. | `/a/../admin`, `/a/%2e%2e/admin`, `/a/%252e%252e/admin`, `/a;x=1/admin`, `/a\..\admin`, `/a//admin` all rejected. |
+| POL-7 | **Paths.** Matching uses the path as already decoded by the web server; the gateway must not decode it again. Must deny with 400 `path_rejected` any path that, after that decoding, contains `%`, `\`, `;`, `:`, `//`, a `.` or `..` segment, a segment ending in `.` or a space, a control character, or invalid UTF-8. Windows/IIS treats a trailing dot or space, and `::$DATA` style streams, as the same resource as the shorter path. **Should** also deny any segment containing `~` followed by a digit (Windows 8.3 short names), unless the route sets `allow_tilde_digit: true`. The path forwarded must be the same path that was matched. | `/a/../admin`, `/a/%2e%2e/admin`, `/a/%252e%252e/admin`, `/a;x=1/admin`, `/a\..\admin`, `/a//admin`, `/admin.`, `/admin%20`, `/admin%2e`, `/admin./x`, `/admin...`, `/admin::$DATA` all rejected; `/ADMINI~1` rejected unless `allow_tilde_digit: true`. |
 | POL-8 | Paths match case-insensitively by default (many older Windows/IIS systems ignore case). A route may set `case_sensitive_paths: true`. | Deny on `/admin` also blocks `/Admin`. |
 | POL-9 | The policy file is checked at startup. Any error (bad YAML, unknown field, duplicate ID, rule with no match field, `soap_operation` on a non-SOAP route, `public` combined with `require`) stops startup with the file name, the problem, and the line where available. | Broken files each stop startup. |
 | POL-10 | Must provide `gravenward policy test`: given a policy file and a sample request (method, path, SOAP operation, claims), print the decision and deciding rule without running the gateway. | Used in CI on the sample policy. |
@@ -297,6 +297,7 @@ routes:
 - A route may set `upstream_ca_file`, the path to a PEM file of CA certificates trusted for that upstream. It is allowed only when `upstream` starts with `https://`. The file must exist and parse at startup. There is no setting that skips certificate checks (RTE-7).
 - `match.host` is optional. It is an exact host name, compared case-insensitively, with no wildcard, port or scheme. Any of those in the value is an error at load. At request time the port is removed from the incoming `Host` header before comparing.
 - Two routes with the same `match.host` (or both without one) and the same `path_prefix` are an error.
+- A route may set `allow_tilde_digit: true` to turn off the 8.3 short-name check in POL-7. Default `false`.
 
 ### 6.3 How a decision is made
 1. Find the route. Routes whose `match.host` equals the request host come first, then routes with no `match.host`. Within each group, the longest matching `path_prefix` wins. No match: 404 `no_route`.
@@ -399,6 +400,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | A caller with a stolen shared password calls any operation | Each caller has its own token; per-operation rules (IDN, POL) |
 | Forged or altered token | Signature, issuer, audience, time and algorithm checks (IDN-2 to IDN-4) |
 | Path tricks to reach blocked operations | POL-7, POL-8 |
+| Windows/IIS path aliases (trailing dot or space, `::$DATA`, 8.3 short names) reaching a denied path | POL-7 |
 | Fake identity or forwarding headers | RTE-5, RTE-6, RTE-10 |
 | SOAP header saying one operation, body doing another | POL-6 |
 | Malicious XML | POL-6 limits |
@@ -426,7 +428,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | TST-3 | Entra | Run manually once per release with a free Entra ID tenant, following IDN-9 docs; results recorded. |
 | TST-4 | Load | NFR-1, NFR-3, and chain verification after the run (AUD-8). |
 | TST-5 | Tamper | Script that changes a field, deletes a line, swaps lines, cuts off the end, and replaces a file; each caught by VER-2 or VER-3. Part of the demo. |
-| TST-6 | Security | Token attack cases (alg `none`, HS256 with the public key, expired, wrong audience, no `exp`); header spoofing; every POL-6 and POL-7 bypass case. **Should:** fuzz the path and SOAP parsers. |
+| TST-6 | Security | Token attack cases (alg `none`, HS256 with the public key, expired, wrong audience, no `exp`); header spoofing; every POL-6 and POL-7 bypass case, including the Windows/IIS alias cases. **Should:** fuzz the path and SOAP parsers. |
 | TST-7 | Template | Deploy the Bicep template to a test subscription, run the demo, tear down. |
 
 ---

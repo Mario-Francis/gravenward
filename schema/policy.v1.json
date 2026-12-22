@@ -191,6 +191,11 @@
           "default": false,
           "description": "When true, paths on this route match case-sensitively (POL-8). Default false."
         },
+        "allow_tilde_digit": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, path segments with ~ followed by a digit (like Windows 8.3 short names such as ADMINI~1) are allowed on this route (POL-7). Default false."
+        },
         "rules": {
           "type": "array",
           "minItems": 1,

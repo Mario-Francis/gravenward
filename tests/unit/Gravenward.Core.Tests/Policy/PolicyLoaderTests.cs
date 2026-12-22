@@ -1304,6 +1304,7 @@ public sealed class PolicyLoaderTests : IDisposable
         Assert.Equal(10L * 1024 * 1024, records.MaxBodyBytes);
         Assert.False(records.ForwardToken);
         Assert.False(records.CaseSensitivePaths);
+        Assert.False(records.AllowTildeDigit);
         var health = records.Rules[0];
         Assert.True(health.IsPublic);
         Assert.Null(health.Requirement);
@@ -1422,6 +1423,7 @@ public sealed class PolicyLoaderTests : IDisposable
                 upstream: http://d:8080
                 protocol: http
                 case_sensitive_paths: true
+                allow_tilde_digit: true
                 forward_token: true
                 timeout_seconds: 5
                 max_body_mb: 2
@@ -1449,6 +1451,7 @@ public sealed class PolicyLoaderTests : IDisposable
 
         var d = policy.Routes[3];
         Assert.True(d.CaseSensitivePaths);
+        Assert.True(d.AllowTildeDigit);
         Assert.True(d.ForwardToken);
         Assert.Equal(5, d.TimeoutSeconds);
         Assert.Equal(2, d.MaxBodyMb);
