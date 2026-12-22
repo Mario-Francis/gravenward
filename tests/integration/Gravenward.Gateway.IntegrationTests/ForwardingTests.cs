@@ -123,7 +123,7 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         ];
         foreach (var name in removed)
         {
-            Assert.False(echo.Headers.ContainsKey(name), name);
+            Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system; it saw: " + string.Join(", ", echo.Headers.Keys));
         }
     }
 
