@@ -1,0 +1,62 @@
+# The example from docs/requirements.md section 6.1 (Draft 3), copied unchanged
+# except that <tenant-id> and <gateway-app-client-id> are replaced with fake IDs.
+version: 1
+
+issuers:
+  - name: entra
+    # v2.0 tokens; see IDN-9 for v1.0 settings
+    authority: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+    audiences: [11111111-1111-1111-1111-111111111111]
+  - name: keycloak
+    authority: https://keycloak.example.local/realms/county
+    audiences: [permits-gateway]
+    claims: { subject: sub, client: [azp, appid, client_id], roles: roles, scopes: [scp, scope] }
+
+routes:
+  - id: permits-soap
+    match:
+      host: permits.example.local
+      path_prefix: /PermitService.asmx
+    upstream: https://legacy-permits.internal:8443
+    upstream_ca_file: /etc/gravenward/ca/legacy-permits.pem
+    protocol: soap            # soap | http
+    timeout_seconds: 30
+    max_body_mb: 10
+    rules:
+      - id: portal-submit
+        effect: allow
+        soap_operation: [SubmitPermit, GetPermitStatus]
+        require: { roles: [ContractorPortal] }
+      - id: vendor-read
+        effect: allow
+        soap_operation: [GetPermit, ListPermits]
+        require: { roles: [VendorSupport] }
+      - id: staff-delete
+        effect: allow
+        soap_operation: [DeletePermit]
+        require: { roles: [PermitsSupervisor], issuer: entra }
+      - id: no-delete-for-apps
+        effect: deny
+        soap_operation: [DeletePermit]
+        require: { roles: [ContractorPortal, VendorSupport] }
+      - id: integration-read
+        effect: allow
+        soap_operation: [GetPermit]
+        require: { client: permits-sync-app }
+
+  - id: records-rest
+    match:
+      path_prefix: /api/records
+    upstream: http://legacy-records:8080
+    protocol: http
+    rules:
+      - id: health
+        effect: allow
+        methods: [GET]
+        path: /api/records/health
+        public: true
+      - id: read-records
+        effect: allow
+        methods: [GET]
+        path: /api/records/**
+        require: { scopes: [records.read] }

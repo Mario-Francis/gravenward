@@ -37,6 +37,18 @@ jobs:
       - name: Test
         run: dotnet test --solution Gravenward.slnx --no-build --configuration Release
 
+      - name: Broken policy stops the gateway at startup
+        run: |
+          printf 'version: 2\nroutes: []\n' > "$RUNNER_TEMP/broken.yaml"
+          set +e
+          GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/broken.yaml" \
+            dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll 2> "$RUNNER_TEMP/err.txt"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/err.txt"
+          test "$code" -eq 1
+          grep -q "gravenward: policy error: $RUNNER_TEMP/broken.yaml:1:" "$RUNNER_TEMP/err.txt"
+
   samples-docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15

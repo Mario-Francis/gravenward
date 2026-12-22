@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 2, December 2026 |
+| Status | Draft 3, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -230,6 +230,7 @@ issuers:
   - name: keycloak
     authority: https://keycloak.example.local/realms/county
     audiences: [permits-gateway]
+    claims: { subject: sub, client: [azp, appid, client_id], roles: roles, scopes: [scp, scope] }
 
 routes:
   - id: permits-soap
@@ -237,6 +238,7 @@ routes:
       host: permits.example.local
       path_prefix: /PermitService.asmx
     upstream: https://legacy-permits.internal:8443
+    upstream_ca_file: /etc/gravenward/ca/legacy-permits.pem
     protocol: soap            # soap | http
     timeout_seconds: 30
     max_body_mb: 10
@@ -257,6 +259,10 @@ routes:
         effect: deny
         soap_operation: [DeletePermit]
         require: { roles: [ContractorPortal, VendorSupport] }
+      - id: integration-read
+        effect: allow
+        soap_operation: [GetPermit]
+        require: { client: permits-sync-app }
 
   - id: records-rest
     match:
@@ -284,9 +290,16 @@ routes:
 - `soap_operation` only on `protocol: soap` routes; compared case-sensitively with the Body element's local name.
 - Paths are case-insensitive unless the route sets `case_sensitive_paths: true` (POL-8).
 - Unknown fields are errors (YamlDotNet strict mode). A JSON Schema (`schema/policy.v1.json`) is published for editors.
+- Each issuer may have an optional `claims` block with the keys `subject`, `client`, `roles` and `scopes`. Each key takes one claim name or a list. With a list, the first claim present in the token is used. A missing key uses the IDN-6 default. Any other key is an error.
+- A `roles` or `scopes` claim that holds a string is split on spaces. A claim that holds a JSON array is used as is.
+- `require` may include `client`, holding one client ID or a list (any one matches). It is compared with the caller's client value from the claims mapping.
+- `require.issuer` holds an issuer name from this file, not a URL.
+- A route may set `upstream_ca_file`, the path to a PEM file of CA certificates trusted for that upstream. It is allowed only when `upstream` starts with `https://`. The file must exist and parse at startup. There is no setting that skips certificate checks (RTE-7).
+- `match.host` is optional. It is an exact host name, compared case-insensitively, with no wildcard, port or scheme. Any of those in the value is an error at load. At request time the port is removed from the incoming `Host` header before comparing.
+- Two routes with the same `match.host` (or both without one) and the same `path_prefix` are an error.
 
 ### 6.3 How a decision is made
-1. Find the route: matching host, then longest path prefix. None: 404 `no_route`.
+1. Find the route. Routes whose `match.host` equals the request host come first, then routes with no `match.host`. Within each group, the longest matching `path_prefix` wins. No match: 404 `no_route`.
 2. Check the path (POL-7). Work out the operation: method and path, plus the SOAP operation on SOAP routes (POL-6).
 3. If an allow rule with `public: true` matches the operation and no deny rule without `require` matches: allow as `anonymous` (go to step 7).
 4. Validate the token (IDN). Failure: 401 with the specific reason.
