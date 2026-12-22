@@ -54,7 +54,7 @@ public sealed class GatewayErrorTests
 
         await GatewayError.WriteAsync(context, status, reason, _requestId);
 
-        Assert.Empty(context.Response.Headers.WWWAuthenticate);
+        Assert.False(context.Response.Headers.ContainsKey("WWW-Authenticate"));
     }
 
     [Fact]

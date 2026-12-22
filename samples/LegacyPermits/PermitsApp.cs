@@ -99,7 +99,7 @@ public static class PermitsApp
 
     // Adds the HTTPS address next to the HTTP addresses already configured, in the setting the host reads first, so
     // they stay exactly as they were. Endpoints set in code with Listen would make Kestrel drop the configured URLs.
-    private static void AddHttpsAddress(ConfigureWebHostBuilder webHost, IConfiguration configuration, int port)
+    private static void AddHttpsAddress(ConfigureWebHostBuilder webHost, ConfigurationManager configuration, int port)
     {
         var portText = port.ToString(CultureInfo.InvariantCulture);
 
