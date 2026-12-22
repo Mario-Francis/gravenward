@@ -9,4 +9,7 @@
     <ProjectReference Include="..\Gravenward.Core\Gravenward.Core.csproj" />
     <ProjectReference Include="..\Gravenward.Audit\Gravenward.Audit.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />
+  </ItemGroup>
 </Project>

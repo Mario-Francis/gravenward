@@ -77,9 +77,43 @@ public sealed class TokenServicesTests
             provider.GetRequiredService<IssuerRegistry>().Get("entra").MetadataAddress);
     }
 
-    private static ServiceProvider BuildServices(int clockSkewSeconds)
+    // T08: with a single scheme the framework would make it the default, and the authentication middleware that
+    // WebApplication adds by itself would then run the library's handler on every request.
+    [Fact]
+    public async Task NoSchemeIsADefaultEvenWithOneIssuer()
     {
-        var policy = PolicyLoader.Parse(_policyYaml, "test-policy.yaml");
+        const string oneIssuer = """
+            version: 1
+            issuers:
+              - name: keycloak
+                authority: http://keycloak.local:8080/realms/county
+                audiences: [permits-gateway]
+            routes:
+              - id: api
+                match:
+                  path_prefix: /api
+                upstream: http://backend:8080
+                protocol: http
+                rules:
+                  - id: read
+                    effect: allow
+                    methods: [GET]
+                    require: { scopes: [api.read] }
+            """;
+        await using var provider = BuildServices(clockSkewSeconds: 120, oneIssuer);
+        var schemes = provider.GetRequiredService<IAuthenticationSchemeProvider>();
+
+        Assert.NotNull(await schemes.GetSchemeAsync("issuer:keycloak"));
+        Assert.Null(await schemes.GetDefaultAuthenticateSchemeAsync());
+        Assert.Null(await schemes.GetDefaultChallengeSchemeAsync());
+        Assert.Null(await schemes.GetDefaultForbidSchemeAsync());
+        Assert.Null(await schemes.GetDefaultSignInSchemeAsync());
+        Assert.Null(await schemes.GetDefaultSignOutSchemeAsync());
+    }
+
+    private static ServiceProvider BuildServices(int clockSkewSeconds, string policyYaml = _policyYaml)
+    {
+        var policy = PolicyLoader.Parse(policyYaml, "test-policy.yaml");
         var settings = new GatewaySettings(clockSkewSeconds, allowHttpIssuers: true);
         var services = new ServiceCollection();
         services.AddLogging();

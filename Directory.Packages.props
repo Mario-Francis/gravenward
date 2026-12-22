@@ -18,5 +18,7 @@
     <PackageVersion Include="YamlDotNet" Version="18.1.2" />
     <!-- Apache-2.0 -->
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
+    <!-- MIT. Its only package dependency on net8.0 and later, System.IO.Hashing, is MIT too. -->
+    <PackageVersion Include="Yarp.ReverseProxy" Version="2.3.0" />
   </ItemGroup>
 </Project>

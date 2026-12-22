@@ -13,6 +13,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\Gravenward.Gateway\Gravenward.Gateway.csproj" />
+    <!-- For the OPS-5 check that the CLI and the gateway print the same version line. -->
+    <ProjectReference Include="..\..\..\src\Gravenward.Cli\Gravenward.Cli.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

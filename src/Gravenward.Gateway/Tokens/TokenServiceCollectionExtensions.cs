@@ -1,5 +1,6 @@
 using System.Diagnostics.Metrics;
 using Gravenward.Core.Policy;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -8,8 +9,8 @@ namespace Gravenward.Gateway.Tokens;
 internal static class TokenServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers one JwtBearer scheme per issuer (IDN-5), the issuer registry, the startup key loader (OPS-6) and the
-    /// validator. A test can register its own <see cref="IssuerDocumentRetrieverFactory"/> or <see cref="TimeProvider"/> first.
+    /// Registers one JwtBearer scheme per issuer (IDN-5), none of them a default, the issuer registry, the startup key
+    /// loader (OPS-6) and the validator. A test can register its own <see cref="IssuerDocumentRetrieverFactory"/> or <see cref="TimeProvider"/> first.
     /// </summary>
     public static IServiceCollection AddGravenwardTokens(this IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
     {
@@ -38,6 +39,7 @@ internal static class TokenServiceCollectionExtensions
             provider.GetRequiredService<TimeProvider>()));
 
         var authentication = services.AddAuthentication();
+        services.Replace(ServiceDescriptor.Singleton<IAuthenticationSchemeProvider, NoDefaultSchemeProvider>());
         foreach (var issuer in policy.Issuers)
         {
             var name = issuer.Name;

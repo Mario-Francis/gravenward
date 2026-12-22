@@ -71,6 +71,42 @@ public sealed class PathAndOperationTests
         Assert.Equal(0, authenticator.Calls);
     }
 
+    // The pipeline's check of the target as received is applied at this step too, so the route is still found first.
+    [Fact]
+    public async Task RejectedRawTargetOnARouteIsPathRejected()
+    {
+        var authenticator = FakeAuthenticator.Failing("missing_token");
+        var request = new DecisionRequest { Host = AnyHost, Method = "GET", Path = "/files/report", RawPathRejected = true };
+
+        var decision = await DecideAsync(Engine(_policy), request, authenticator);
+
+        AssertDenied("path_rejected", 400, decision);
+        Assert.Equal("files", decision.Route?.Id);
+        Assert.Equal(0, authenticator.Calls);
+    }
+
+    [Fact]
+    public async Task RejectedRawTargetWithNoRouteIsNoRoute()
+    {
+        var request = new DecisionRequest { Host = AnyHost, Method = "GET", Path = "/nowhere", RawPathRejected = true };
+
+        var decision = await DecideAsync(Engine(_policy), request, FakeAuthenticator.Failing("missing_token"));
+
+        AssertDenied("no_route", 404, decision);
+        Assert.Null(decision.Route);
+    }
+
+    [Fact]
+    public async Task RejectedRawTargetWithAnInvalidHostIsInvalidHost()
+    {
+        var request = new DecisionRequest { Host = "files..example.test", Method = "GET", Path = "/files/report", RawPathRejected = true };
+
+        var decision = await DecideAsync(Engine(_policy), request, FakeAuthenticator.Failing("missing_token"));
+
+        AssertDenied("invalid_host", 400, decision);
+        Assert.Null(decision.Route);
+    }
+
     [Fact]
     public async Task ShortNameIsAllowedWhenTheRouteAllowsIt()
     {
