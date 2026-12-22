@@ -13,6 +13,10 @@
     <ProjectReference Include="..\..\..\samples\LegacyPermits\LegacyPermits.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="..\..\shared\LegacyPermitsServer.cs" Link="Shared/LegacyPermitsServer.cs" />
+    <Compile Include="..\..\shared\TestCertificates.cs" Link="Shared/TestCertificates.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>
