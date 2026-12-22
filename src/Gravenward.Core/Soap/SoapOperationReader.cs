@@ -1,3 +1,4 @@
+using System.Text;
 using System.Xml;
 
 namespace Gravenward.Core.Soap;
@@ -14,6 +15,9 @@ public static class SoapOperationReader
     private const string _envelope = "Envelope";
     private const string _header = "Header";
     private const string _body = "Body";
+    private const string _wsaAction = "Action";
+    private const string _wsaNamespace = "http://www.w3.org/2005/08/addressing";
+    private const string _wsaNamespace2004 = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
 
     // XmlReader.Depth is 0 for the Envelope, so an element at depth 64 is the 65th level.
     private const int _maxElementDepth = 64;
@@ -43,7 +47,7 @@ public static class SoapOperationReader
 
         var version = parsedContentType.Version;
         await using var limited = new LimitedReadStream(body, maxBodyBytes, cancellationToken);
-        var (outcome, operation) = await ReadEnvelopeAsync(limited, version);
+        var (outcome, operation, wsaAction) = await ReadEnvelopeAsync(limited, version);
 
         // The XML reader may stop early on an error; the rest still counts toward the limit.
         await limited.DrainAsync(cancellationToken);
@@ -57,7 +61,7 @@ public static class SoapOperationReader
             return SoapReadResult.Failure(outcome, version);
         }
 
-        if (!ActionMatches(soapActionHeader, operation))
+        if (!ActionMatches(soapActionHeader, operation) || !ActionMatches(wsaAction, operation))
         {
             return SoapReadResult.Failure(SoapReadOutcome.ActionMismatch, version);
         }
@@ -73,7 +77,7 @@ public static class SoapOperationReader
         return SoapReadResult.Success(version, operation);
     }
 
-    private static async Task<(SoapReadOutcome Outcome, string? Operation)> ReadEnvelopeAsync(
+    private static async Task<(SoapReadOutcome Outcome, string? Operation, string? WsaAction)> ReadEnvelopeAsync(
         LimitedReadStream body,
         SoapVersion version)
     {
@@ -82,8 +86,12 @@ public static class SoapOperationReader
         var sawHeader = false;
         var sawBody = false;
         var inBody = false;
+        var inHeader = false;
         var bodyElements = 0;
         string? operation = null;
+        var wsaActions = 0;
+        var inWsaAction = false;
+        var wsaAction = new StringBuilder();
 
         try
         {
@@ -94,7 +102,7 @@ public static class SoapOperationReader
                 switch (reader.NodeType)
                 {
                     case XmlNodeType.Element when depth >= _maxElementDepth:
-                        return (SoapReadOutcome.InvalidXml, null);
+                        return (SoapReadOutcome.InvalidXml, null, null);
 
                     case XmlNodeType.Element when depth == 0:
                         // Also catches an Envelope of the other SOAP version than the Content-Type says.
@@ -103,9 +111,11 @@ public static class SoapOperationReader
 
                     case XmlNodeType.Element when depth == 1:
                         inBody = false;
+                        inHeader = false;
                         if (!sawHeader && !sawBody && IsSoapElement(reader, _header, envelopeNamespace))
                         {
                             sawHeader = true;
+                            inHeader = !reader.IsEmptyElement;
                         }
                         else if (!sawBody && IsSoapElement(reader, _body, envelopeNamespace))
                         {
@@ -125,8 +135,27 @@ public static class SoapOperationReader
                         operation ??= reader.LocalName;
                         break;
 
+                    case XmlNodeType.Element when depth == 2 && inHeader && IsWsaAction(reader):
+                        wsaActions++;
+                        inWsaAction = !reader.IsEmptyElement;
+                        break;
+
+                    case XmlNodeType.Element when depth == 3 && inWsaAction:
+                        invalid = true;
+                        break;
+
+                    case XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace
+                        when depth == 3 && inWsaAction:
+                        wsaAction.Append(await reader.GetValueAsync());
+                        break;
+
+                    case XmlNodeType.EndElement when depth == 2:
+                        inWsaAction = false;
+                        break;
+
                     case XmlNodeType.EndElement when depth == 1:
                         inBody = false;
+                        inHeader = false;
                         break;
 
                     case XmlNodeType.Text or XmlNodeType.CDATA when depth == 1 || (depth == 2 && inBody):
@@ -144,15 +173,20 @@ public static class SoapOperationReader
         }
         catch (XmlException)
         {
-            return (SoapReadOutcome.InvalidXml, null);
+            return (SoapReadOutcome.InvalidXml, null, null);
         }
 
-        if (invalid || !sawBody)
+        if (invalid || !sawBody || wsaActions > 1)
         {
-            return (SoapReadOutcome.InvalidSoapRequest, null);
+            return (SoapReadOutcome.InvalidSoapRequest, null, null);
         }
 
-        return bodyElements == 1 ? (SoapReadOutcome.Ok, operation) : (SoapReadOutcome.OperationUnknown, null);
+        if (bodyElements != 1)
+        {
+            return (SoapReadOutcome.OperationUnknown, null, null);
+        }
+
+        return (SoapReadOutcome.Ok, operation, wsaActions == 1 ? wsaAction.ToString() : null);
     }
 
     private static XmlReaderSettings CreateSettings() => new()
@@ -168,6 +202,9 @@ public static class SoapOperationReader
 
     private static bool IsSoapElement(XmlReader reader, string localName, string envelopeNamespace) =>
         reader.LocalName == localName && reader.NamespaceURI == envelopeNamespace;
+
+    private static bool IsWsaAction(XmlReader reader) =>
+        reader.LocalName == _wsaAction && reader.NamespaceURI is _wsaNamespace or _wsaNamespace2004;
 
     private static bool IsXmlWhitespace(string value)
     {
