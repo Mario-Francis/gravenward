@@ -144,6 +144,11 @@ internal static partial class PolicyText
             }
         }
 
+        if (value.EndsWith('.'))
+        {
+            return "'host' must not end with a dot";
+        }
+
         const string invalid = "'host' must be a valid host name or IPv4 address";
         if (value.Length > 253)
         {

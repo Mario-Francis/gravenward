@@ -8,6 +8,7 @@ namespace Gravenward.Core.Decisions;
 // Section 6.3 steps 1 to 6. Step 7 (the audit entry) belongs to the caller.
 public sealed class DecisionEngine
 {
+    private const string _invalidHost = "invalid_host";
     private const string _noRoute = "no_route";
     private const string _pathRejected = "path_rejected";
     private const string _explicitDeny = "explicit_deny";
@@ -64,7 +65,12 @@ public sealed class DecisionEngine
         try
         {
             Enter(DecisionStage.Route);
-            var compiled = FindRoute(request.Host, request.Path);
+            if (RequestHost.Normalize(request.Host) is not { } host)
+            {
+                return Decision.Deny(400, _invalidHost, route: null, rule: null, operation: null, caller: null);
+            }
+
+            var compiled = FindRoute(host, request.Path);
             if (compiled is null)
             {
                 return Decision.Deny(404, _noRoute, route: null, rule: null, operation: null, caller: null);
@@ -132,30 +138,12 @@ public sealed class DecisionEngine
 
     private CompiledRoute? FindRoute(string host, string path)
     {
-        if (_routesByHost.TryGetValue(WithoutPort(host), out var hostRoutes) && FirstPrefixMatch(hostRoutes, path) is { } hostRoute)
+        if (_routesByHost.TryGetValue(host, out var hostRoutes) && FirstPrefixMatch(hostRoutes, path) is { } hostRoute)
         {
             return hostRoute;
         }
 
         return FirstPrefixMatch(_hostlessRoutes, path);
-    }
-
-    // Section 6.2: the port is removed before comparing. Route hosts cannot be IPv6 literals, so a bracketed or bare
-    // IPv6 host is left as is and simply matches no host route.
-    private static string WithoutPort(string host)
-    {
-        if (host.StartsWith('['))
-        {
-            return host;
-        }
-
-        var colon = host.IndexOf(':', StringComparison.Ordinal);
-        if (colon < 0 || host.IndexOf(':', colon + 1) >= 0)
-        {
-            return host;
-        }
-
-        return host[..colon];
     }
 
     private static CompiledRoute? FirstPrefixMatch(CompiledRoute[] longestFirst, string path)
