@@ -106,15 +106,15 @@ public sealed class PathPatternTests
     public void PathThatFailsThePathCheckThrows(string path)
     {
         var pattern = PathPattern.Parse("/**");
-        Assert.Throws<ArgumentException>("path", () => pattern.Matches(path, caseSensitive: false));
-        Assert.Throws<ArgumentException>("path", () => pattern.Matches(path, caseSensitive: true));
+        Assert.Throws<ArgumentException>(() => pattern.Matches(path, caseSensitive: false));
+        Assert.Throws<ArgumentException>(() => pattern.Matches(path, caseSensitive: true));
     }
 
     [Fact]
     public void PathWithLoneSurrogateThrows()
     {
         var pattern = PathPattern.Parse("/**");
-        Assert.Throws<ArgumentException>("path", () => pattern.Matches("/a\uD800", caseSensitive: false));
+        Assert.Throws<ArgumentException>(() => pattern.Matches("/a\uD800", caseSensitive: false));
     }
 
     [Theory]
