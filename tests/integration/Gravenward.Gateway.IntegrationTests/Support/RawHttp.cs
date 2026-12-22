@@ -78,7 +78,7 @@ internal static class RawHttp
     /// Reads from <paramref name="stream"/> until the response headers have ended. Returns them and the bytes already read
     /// past them.
     /// </summary>
-    public static async Task<(RawHead Head, List<byte> Rest)> ReadHeadAsync(Stream stream, CancellationToken cancellationToken)
+    public static async Task<(RawHead Head, List<byte> Remainder)> ReadHeadAsync(Stream stream, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
