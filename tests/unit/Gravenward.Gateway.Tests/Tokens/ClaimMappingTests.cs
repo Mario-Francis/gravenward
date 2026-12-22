@@ -149,14 +149,17 @@ public sealed class ClaimMappingTests : IDisposable
         Assert.Equal("p1,p2", Join(check.Scopes));
     }
 
+    // The first present claim decides, even when it cannot be used; the next name is not tried. Registered claims
+    // such as sub and azp must be strings in a well-formed token, so this uses unregistered ones.
     [Fact]
     public async Task PresentClaimThatIsNotAStringGivesNoValue()
     {
-        // The first present claim decides, even when it cannot be used; the next name is not tried.
-        var check = await ValidateAsync(_keycloakIssuer, null, new JsonObject
+        const string claims = "{ subject: oid, client: [cid, appid] }";
+
+        var check = await ValidateAsync(_keycloakIssuer, claims, new JsonObject
         {
-            ["sub"] = 12345,
-            ["azp"] = new JsonArray("a"),
+            ["oid"] = 12345,
+            ["cid"] = new JsonArray("a"),
             ["appid"] = "not-used",
         });
 
