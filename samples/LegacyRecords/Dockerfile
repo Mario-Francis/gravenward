@@ -1,4 +1,4 @@
-# Build context is the repo root:
+# Build from the repo root:
 #   docker build -f samples/LegacyRecords/Dockerfile -t legacy-records .
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src

@@ -1,6 +1,5 @@
 using Gravenward.Core.Policy;
 
-// Gateway host stub. Routing, token checks and audit are added in later tasks (T08, T13).
 // The policy file is checked before the host is built, so a broken file stops startup (POL-9).
 var policyPath = Environment.GetEnvironmentVariable("GRAVENWARD_POLICY_PATH");
 if (string.IsNullOrWhiteSpace(policyPath))

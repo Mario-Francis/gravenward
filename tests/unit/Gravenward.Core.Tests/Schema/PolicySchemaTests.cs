@@ -3,8 +3,7 @@ using System.Text.Json;
 
 namespace Gravenward.Core.Tests.Schema;
 
-// Checks schema/policy.v1.json against the key lists in the T03 spec (docs/requirements.md section 6),
-// and that the published sample policy is copied into the test output.
+// The key lists below follow docs/requirements.md section 6.
 public sealed class PolicySchemaTests
 {
     private static readonly string _schemaPath = Path.Combine(AppContext.BaseDirectory, "TestData", "policy.v1.json");
@@ -218,7 +217,6 @@ public sealed class PolicySchemaTests
         }
     }
 
-    // Collects the keys of every "properties" map anywhere in the schema.
     private static void CollectPropertyNames(JsonElement element, List<string> names)
     {
         if (element.ValueKind == JsonValueKind.Object)

@@ -3,7 +3,6 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Gravenward.Core.Tests.Policy;
 
-// A temporary folder for one test, removed again by Dispose.
 internal sealed class TempFolder : IDisposable
 {
     public TempFolder()
@@ -20,7 +19,6 @@ internal sealed class TempFolder : IDisposable
         return path;
     }
 
-    // A self-signed CA certificate made for the test, written as PEM.
     public string WriteTestCaPem(string name)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);

@@ -3,7 +3,6 @@ using System.Globalization;
 
 namespace LegacyRecords;
 
-// Thread-safe in-memory store, registered as a singleton. Seeded with obviously fake records.
 internal sealed class RecordStore
 {
     private readonly ConcurrentDictionary<string, MemberRecord> _records = new(StringComparer.Ordinal);

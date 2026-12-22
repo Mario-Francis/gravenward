@@ -5,7 +5,6 @@ namespace LegacyPermits;
 
 internal sealed record Permit(string PermitId, string ApplicantName, string Address, string PermitType, string Status);
 
-// Thread-safe in-memory store, seeded with obviously fake permits. Nothing is saved to disk.
 internal sealed class PermitStore
 {
     // Stops a long-running demo from growing without bound.

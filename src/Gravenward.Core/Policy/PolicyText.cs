@@ -10,7 +10,6 @@ internal static partial class PolicyText
 {
     private const int _maxShownLength = 64;
 
-    /// <summary>IDs and issuer names: letters, numbers, <c>-</c> and <c>_</c> only (section 6.2).</summary>
     public static bool IsValidId(string value)
     {
         if (value.Length == 0)
@@ -29,10 +28,7 @@ internal static partial class PolicyText
         return true;
     }
 
-    /// <summary>
-    /// A SOAP operation name: ASCII letters, digits, <c>_</c>, <c>-</c> and <c>.</c>, not starting with a digit, <c>-</c> or <c>.</c>.
-    /// Same rule as the schema pattern <c>^[A-Za-z_][A-Za-z0-9_.-]*$</c>.
-    /// </summary>
+    /// <summary>Same rule as the schema pattern <c>^[A-Za-z_][A-Za-z0-9_.-]*$</c>.</summary>
     public static bool IsValidSoapOperation(string value)
     {
         if (value.Length == 0 || !(char.IsAsciiLetter(value[0]) || value[0] == '_'))
@@ -51,10 +47,7 @@ internal static partial class PolicyText
         return true;
     }
 
-    /// <summary>
-    /// Checks a rule <c>path</c> or a <c>match.path_prefix</c> (mirrors POL-7). Segment wildcards are allowed only in rule paths:
-    /// <c>*</c> and <c>**</c> as whole segments, <c>**</c> only last. A trailing slash is allowed.
-    /// </summary>
+    /// <summary>Checks a rule <c>path</c> or a <c>match.path_prefix</c> (mirrors POL-7).</summary>
     public static string? CheckPath(string value, string key, bool allowWildcards)
     {
         if (!value.StartsWith('/'))
@@ -115,7 +108,6 @@ internal static partial class PolicyText
         return null;
     }
 
-    /// <summary>Checks a <c>match.host</c>: an exact DNS host name or IPv4 address, with no scheme, port, path or wildcard.</summary>
     public static string? CheckHost(string value)
     {
         if (value.Contains("://", StringComparison.Ordinal))
@@ -177,14 +169,11 @@ internal static partial class PolicyText
         return null;
     }
 
-    /// <summary>Removes one trailing <c>/</c>, so <c>/a/</c> and <c>/a</c> compare equal.</summary>
     public static string TrimOneTrailingSlash(string value) => value.EndsWith('/') ? value[..^1] : value;
 
     /// <summary>
-    /// Counts the PEM <c>CERTIFICATE</c> blocks in <paramref name="pem"/> that parse as X.509 certificates.
-    /// Returns null when any <c>-----BEGIN</c> in the text does not start a complete, well-formed PEM block,
-    /// or when a certificate block does not parse, even if other certificates in the file are fine.
-    /// Other well-formed PEM blocks are ignored.
+    /// Returns null when any <c>-----BEGIN</c> does not start a complete PEM block, or any certificate block does not parse,
+    /// even if other certificates are fine. Other well-formed PEM blocks are ignored.
     /// </summary>
     public static int? CountPemCertificates(string pem)
     {
@@ -232,17 +221,15 @@ internal static partial class PolicyText
     }
 
     /// <summary>
-    /// True when a plain (unquoted) YAML scalar would be read as a number, boolean, null or date rather than text,
-    /// under the YAML 1.2 core schema or the older YAML 1.1 rules that many editors and tools still use.
-    /// The schema only accepts strings for these fields, so the loader rejects such values too; quoting them makes them text.
+    /// True when an unquoted scalar would not be text under YAML 1.2 or the YAML 1.1 rules many tools still use.
+    /// The schema only accepts strings for these fields, so the loader rejects such values too.
     /// </summary>
     public static bool ResolvesAsNonString(string plainValue) =>
         plainValue.Length == 0 || NonStringPlainScalar().IsMatch(plainValue);
 
-    /// <summary>A value from the file made safe to put in an error message: control characters replaced, length capped.</summary>
+    /// <summary>Makes a value from the file safe for an error message: control characters replaced, length capped.</summary>
     public static string Show(string value) => Show(value, _maxShownLength);
 
-    /// <summary>As <see cref="Show(string)"/>, with a chosen length cap.</summary>
     public static string Show(string value, int maxLength)
     {
         var shown = value.Length > maxLength ? value.AsSpan(0, maxLength) : value.AsSpan();

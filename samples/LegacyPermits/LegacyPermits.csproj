@@ -1,5 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
-  <!-- Sample older SOAP system (T02). It has no access control of its own; the gateway adds it. -->
   <PropertyGroup>
     <RootNamespace>LegacyPermits</RootNamespace>
   </PropertyGroup>

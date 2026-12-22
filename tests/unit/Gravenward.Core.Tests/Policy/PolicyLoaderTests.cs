@@ -4,7 +4,6 @@ using Gravenward.Core.Policy;
 
 namespace Gravenward.Core.Tests.Policy;
 
-// T03: the sample policy loads, and each broken-file case stops loading with the file, the problem and the line (POL-9).
 public sealed class PolicyLoaderTests : IDisposable
 {
     // The CA file the sample policy refers to; tests swap in a generated test CA.
@@ -44,15 +43,12 @@ public sealed class PolicyLoaderTests : IDisposable
         _folder.WriteFile("ca-then-incomplete.pem", File.ReadAllText(caPath) + "\n-----BEGIN CERTIFICATE-----\nAAAA\n");
     }
 
-    // Each case: the file, a phrase the problem must contain, and the line the problem must point to.
-    // "{tmp}" stands for the test's temp folder.
+    // Each case: file, a phrase the problem must contain, expected line. "{tmp}" is the test's temp folder.
     public static TheoryData<string, string, int?> BrokenFiles => new()
     {
-        // Empty file.
         { "", "the file is empty", null },
-        // Only a comment, so no YAML document.
         { "# nothing here\n", "the file contains no YAML document", null },
-        // Bad YAML syntax: unknown escape in a quoted string.
+        // Unknown escape in a quoted string.
         {
             """
             version: 1
@@ -62,7 +58,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "invalid YAML",
             3
         },
-        // Duplicate key.
         {
             """
             version: 1
@@ -72,7 +67,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "duplicate key 'version'",
             2
         },
-        // Unknown top-level key.
         {
             """
             version: 1
@@ -82,7 +76,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "unknown key 'colour'",
             2
         },
-        // Top level is not a mapping.
         {
             """
             - version
@@ -91,7 +84,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "top level must be a mapping",
             1
         },
-        // Missing required key.
         {
             """
             version: 1
@@ -99,7 +91,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "missing required key 'routes'",
             1
         },
-        // Version 2.
         {
             """
             version: 2
@@ -108,7 +99,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "version must be 1",
             1
         },
-        // Version is a string, not a number.
         {
             """
             version: "1"
@@ -117,7 +107,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'version' must be a whole number",
             1
         },
-        // More than one YAML document.
         {
             """
             version: 1
@@ -128,7 +117,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "exactly one YAML document",
             4
         },
-        // Unknown key inside claims.
         {
             """
             version: 1
@@ -175,7 +163,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "duplicate ID 'api'",
             13
         },
-        // ID with characters other than letters, numbers, - and _.
         {
             """
             version: 1
@@ -198,7 +185,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "may only use letters, numbers",
             13
         },
-        // Rule with no match field.
         {
             """
             version: 1
@@ -220,7 +206,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "needs at least one of methods, path or soap_operation",
             13
         },
-        // Allow rule with neither require nor public.
         {
             """
             version: 1
@@ -242,7 +227,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "needs require or public: true",
             13
         },
-        // Allow rule with public and require.
         {
             """
             version: 1
@@ -266,7 +250,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "cannot combine public and require",
             17
         },
-        // Public on a deny rule.
         {
             """
             version: 1
@@ -289,7 +272,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "not allowed on deny rule",
             16
         },
-        // Public that is not a boolean.
         {
             """
             version: 1
@@ -312,7 +294,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'public' must be true or false",
             16
         },
-        // Empty require.
         {
             """
             version: 1
@@ -335,7 +316,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "require must list at least one condition",
             16
         },
-        // soap_operation on an http route.
         {
             """
             version: 1
@@ -358,7 +338,7 @@ public sealed class PolicyLoaderTests : IDisposable
             "only allowed on routes with protocol: soap",
             15
         },
-        // require.issuer holding a URL instead of an issuer name.
+        // require.issuer takes an issuer name, not a URL.
         {
             """
             version: 1
@@ -381,7 +361,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "is not an issuer name defined in this file",
             16
         },
-        // ** in the middle of a path.
         {
             """
             version: 1
@@ -405,7 +384,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'**' is only allowed as the last segment",
             16
         },
-        // * that is not a whole segment.
         {
             """
             version: 1
@@ -429,7 +407,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "must be whole segments",
             16
         },
-        // Bad HTTP method.
         {
             """
             version: 1
@@ -452,7 +429,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "unknown method 'FETCH'",
             15
         },
-        // upstream_ca_file on an http:// upstream.
         {
             """
             version: 1
@@ -476,7 +452,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "only allowed when upstream starts with https://",
             11
         },
-        // upstream_ca_file that does not exist.
         {
             """
             version: 1
@@ -500,7 +475,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "was not found",
             11
         },
-        // upstream_ca_file that is not PEM.
         {
             """
             version: 1
@@ -524,7 +498,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "does not contain a valid PEM certificate",
             11
         },
-        // upstream_ca_file with a CERTIFICATE block that does not parse.
         {
             """
             version: 1
@@ -548,7 +521,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "has a PEM block that is incomplete or does not parse",
             11
         },
-        // Host with a port.
         {
             """
             version: 1
@@ -572,7 +544,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "must not include a port",
             9
         },
-        // Host with a wildcard.
         {
             """
             version: 1
@@ -596,7 +567,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "must not contain a wildcard",
             9
         },
-        // Host with a scheme.
         {
             """
             version: 1
@@ -620,7 +590,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "must not include a scheme",
             9
         },
-        // path_prefix with a dot segment.
         {
             """
             version: 1
@@ -674,7 +643,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "route 'two' has the same host and path_prefix as route 'one'",
             17
         },
-        // Two routes without a host and with the same path_prefix.
         {
             """
             version: 1
@@ -703,7 +671,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "same host and path_prefix",
             15
         },
-        // upstream with user info.
         {
             """
             version: 1
@@ -726,7 +693,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'upstream' must not contain user info",
             10
         },
-        // authority with a query string.
         {
             """
             version: 1
@@ -772,7 +738,7 @@ public sealed class PolicyLoaderTests : IDisposable
             "'client' must be a string",
             16
         },
-        // upstream_ca_file pointing at a directory (Linux reports it as access denied).
+        // A directory: Linux reports it as access denied.
         {
             """
             version: 1
@@ -796,7 +762,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "cannot be read",
             11
         },
-        // upstream_ca_file with a good certificate followed by an incomplete PEM block.
         {
             """
             version: 1
@@ -820,7 +785,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "has a PEM block that is incomplete or does not parse",
             11
         },
-        // Duplicate route IDs.
         {
             """
             version: 1
@@ -849,7 +813,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "duplicate ID 'api'",
             13
         },
-        // The same rule ID in two routes.
         {
             """
             version: 1
@@ -878,7 +841,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "duplicate ID 'read'",
             19
         },
-        // Duplicate issuer name.
         {
             """
             version: 1
@@ -904,7 +866,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "duplicate issuer name 'idp'",
             6
         },
-        // Unknown key in a rule.
         {
             """
             version: 1
@@ -928,7 +889,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "unknown key 'note' in a rule",
             16
         },
-        // Unknown key in require.
         {
             """
             version: 1
@@ -951,7 +911,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "unknown key 'tenant' in require",
             16
         },
-        // methods as a single string instead of a list.
         {
             """
             version: 1
@@ -974,7 +933,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'methods' must be a list",
             15
         },
-        // Empty rules list.
         {
             """
             version: 1
@@ -993,7 +951,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'rules' must list at least one rule",
             12
         },
-        // Unknown protocol.
         {
             """
             version: 1
@@ -1016,7 +973,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'protocol' must be soap or http",
             11
         },
-        // Unknown effect.
         {
             """
             version: 1
@@ -1039,7 +995,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'effect' must be allow or deny",
             14
         },
-        // Empty audiences list.
         {
             """
             version: 1
@@ -1062,7 +1017,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'audiences' must not be an empty list",
             5
         },
-        // timeout_seconds of 0.
         {
             """
             version: 1
@@ -1086,7 +1040,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'timeout_seconds' must be at least 1",
             12
         },
-        // Empty list for a claims key.
         {
             """
             version: 1
@@ -1110,7 +1063,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'roles' must not be an empty list",
             6
         },
-        // SOAP operation name starting with a digit.
         {
             """
             version: 1
@@ -1133,7 +1085,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'1GetPermit' is not a valid SOAP operation name",
             15
         },
-        // Host with a space.
         {
             """
             version: 1
@@ -1157,7 +1108,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'host' must not contain spaces",
             9
         },
-        // IPv6 address as host.
         {
             """
             version: 1
@@ -1181,7 +1131,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "IPv6 addresses are not supported in match.host",
             9
         },
-        // '*' in path_prefix.
         {
             """
             version: 1
@@ -1204,7 +1153,6 @@ public sealed class PolicyLoaderTests : IDisposable
             "'path_prefix' must not contain '*'",
             9
         },
-        // A YAML tag.
         {
             """
             version: 1
@@ -1227,7 +1175,7 @@ public sealed class PolicyLoaderTests : IDisposable
             "YAML tags",
             10
         },
-        // Bad YAML syntax at the very first byte.
+        // Error at the very first byte is line 1.
         {
             """
             @version: 1
