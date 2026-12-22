@@ -6,4 +6,7 @@
   <ItemGroup>
     <PackageReference Include="YamlDotNet" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gravenward.Core.Tests" />
+  </ItemGroup>
 </Project>
