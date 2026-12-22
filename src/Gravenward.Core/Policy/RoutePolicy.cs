@@ -46,6 +46,9 @@ public sealed class RoutePolicy
     /// <summary>Whether paths on this route match case-sensitively (POL-8).</summary>
     public required bool CaseSensitivePaths { get; init; }
 
+    /// <summary>True when the route turns off the POL-7 8.3 short-name check (<c>allow_tilde_digit: true</c>). Default false.</summary>
+    public required bool AllowTildeDigit { get; init; }
+
     /// <summary>The route's rules, in file order. Never empty.</summary>
     public required IReadOnlyList<PolicyRule> Rules { get; init; }
 }

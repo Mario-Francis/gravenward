@@ -17,7 +17,7 @@ internal sealed class PolicyParser
     private static readonly string[] _routeKeys =
     [
         "id", "match", "upstream", "upstream_ca_file", "protocol", "timeout_seconds", "max_body_mb",
-        "forward_token", "case_sensitive_paths", "rules",
+        "forward_token", "case_sensitive_paths", "allow_tilde_digit", "rules",
     ];
     private static readonly string[] _matchKeys = ["host", "path_prefix"];
     private static readonly string[] _ruleKeys = ["id", "effect", "methods", "path", "soap_operation", "public", "require"];
@@ -237,6 +237,7 @@ internal sealed class PolicyParser
             : RoutePolicy.DefaultMaxBodyMb;
         var forwardToken = fields.TryGetValue("forward_token", out var forwardNode) && ReadBool(forwardNode, "forward_token");
         var caseSensitive = fields.TryGetValue("case_sensitive_paths", out var caseNode) && ReadBool(caseNode, "case_sensitive_paths");
+        var allowTildeDigit = fields.TryGetValue("allow_tilde_digit", out var tildeNode) && ReadBool(tildeNode, "allow_tilde_digit");
 
         var rules = ReadRules(Required(fields, mapping, "rules", "a route"), protocol);
 
@@ -252,6 +253,7 @@ internal sealed class PolicyParser
             MaxBodyMb = maxBody,
             ForwardToken = forwardToken,
             CaseSensitivePaths = caseSensitive,
+            AllowTildeDigit = allowTildeDigit,
             Rules = rules.AsReadOnly(),
         };
         return (route, prefixNode);
