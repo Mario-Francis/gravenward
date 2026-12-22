@@ -1,4 +1,4 @@
-using Gravenward.Gateway.IntegrationTests.Support;
+using System.Text.Json;
 using Gravenward.Testing;
 
 namespace Gravenward.Gateway.IntegrationTests;
@@ -9,18 +9,23 @@ public sealed class KestrelConnectionProbeTests
     [Fact]
     public async Task KestrelKeepsTheConnectionHeader()
     {
-        await using var records = await LegacyRecordsServer.StartAsync(TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var records = await LegacyRecordsServer.StartAsync(cancellationToken);
+        using var client = new HttpClient { BaseAddress = records.Address };
         var seen = new List<string>();
-        foreach (var value in new[] { "close, X-Hop", "X-Hop, close", "X-Hop,close", "Close, X-Hop" })
+        foreach (var tokens in new[] { new[] { "X-Hop" }, new[] { "keep-alive", "X-Hop" }, new[] { "close", "X-Hop" } })
         {
-            var request =
-                "GET /api/records/echo/probe HTTP/1.1\r\n"
-                + $"Host: {records.Address.Authority}\r\n"
-                + $"Connection: {value}\r\n"
-                + "X-Hop: secret\r\n\r\n";
-            var response = await RawHttp.SendAsync(records.Address.Port, request, TestContext.Current.CancellationToken);
-            var echo = Echo.Parse(response);
-            seen.Add(value + " => " + string.Join("|", echo.Headers.TryGetValue("Connection", out var c) ? c : []));
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/records/echo/probe");
+            foreach (var token in tokens)
+            {
+                request.Headers.Connection.Add(token);
+            }
+
+            request.Headers.Add("X-Hop", "secret");
+            using var response = await client.SendAsync(request, cancellationToken);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            var headers = json.RootElement.GetProperty("headers");
+            seen.Add(string.Join(",", tokens) + " => " + (headers.TryGetProperty("Connection", out var c) ? c.ToString() : "none"));
         }
 
         Assert.Fail("probe: " + string.Join(" ;; ", seen));
