@@ -2,10 +2,8 @@ using Gravenward.Core.Paths;
 
 namespace Gravenward.Core.Tests.Paths;
 
-// The test column of POL-7 (requirements Draft 4), including the Windows/IIS alias cases.
 public sealed class WindowsPathAliasTests
 {
-    // Each case is checked as sent and after one decode, as the web server would hand it over.
     [Theory]
     [InlineData("/a/../admin")]
     [InlineData("/a/%2e%2e/admin")]

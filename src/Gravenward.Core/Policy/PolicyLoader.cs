@@ -3,15 +3,11 @@ using System.Text;
 
 namespace Gravenward.Core.Policy;
 
-/// <summary>
-/// Loads the policy file (section 6) and runs every load-time check of section 6.2 (POL-9).
-/// Any problem throws <see cref="PolicyLoadException"/> with the file, the problem and the line where known.
-/// </summary>
+/// <summary>Runs every load-time check of section 6.2 (POL-9).</summary>
 public static class PolicyLoader
 {
     private static readonly UTF8Encoding _strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-    /// <summary>Reads and checks the policy file at <paramref name="path"/>.</summary>
     /// <exception cref="PolicyLoadException">The file cannot be read or fails a check.</exception>
     public static GatewayPolicy Load(string path)
     {
@@ -35,8 +31,8 @@ public static class PolicyLoader
     }
 
     /// <summary>
-    /// Checks policy text that is already in memory. <paramref name="displayPath"/> is used as the file path in errors
-    /// and in <see cref="GatewayPolicy.FilePath"/>. <c>upstream_ca_file</c> paths are still checked on the real file system.
+    /// <paramref name="displayPath"/> stands in for the file path. <c>upstream_ca_file</c> paths are still checked on the
+    /// real file system.
     /// </summary>
     /// <exception cref="PolicyLoadException">The text fails a check.</exception>
     public static GatewayPolicy Parse(string yamlText, string displayPath)

@@ -1,4 +1,4 @@
-# Sample older SOAP system. Build from the repo root:
+# Build from the repo root:
 #   docker build -f samples/LegacyPermits/Dockerfile -t legacy-permits .
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src

@@ -1,40 +1,26 @@
 namespace Gravenward.Core.Paths;
 
 /// <summary>
-/// The request path check (POL-7). The input is the path exactly as the web server already decoded it; this check never
-/// decodes it again. Any rejected path gets 400 <c>path_rejected</c>. Besides the characters and segments the policy loader
-/// also rejects in rule paths (<c>PolicyText.CheckPath</c>), it rejects <c>:</c>, invalid UTF-8, and the Windows/IIS
-/// aliases: a segment ending in <c>.</c> or a space, and (unless the route allows it) <c>~</c> followed by a digit.
+/// POL-7 request path check. The input is the path as the web server already decoded it; it is never decoded again.
 /// </summary>
 /// <remarks>
-/// Note for T08: Kestrel removes dot segments (<c>/a/../admin</c> becomes <c>/admin</c>) before the app sees
-/// <c>Request.Path</c>. Running this whole check on the raw request target would wrongly reject every percent-encoded
-/// path (<c>%</c> is forbidden after decoding). Instead, T08 should take the raw target's path (before <c>?</c>), split it
-/// on <c>/</c>, percent-decode each segment once, reject if any segment is <c>.</c> or <c>..</c>, and then run this check
-/// on <c>Request.Path</c>.
+/// For T08: Kestrel removes dot segments before the app sees <c>Request.Path</c>, and running this check on the raw target
+/// would reject every percent-encoded path. So split the raw target's path on <c>/</c>, decode each segment once, reject
+/// <c>.</c> and <c>..</c>, then run this check on <c>Request.Path</c>.
 /// </remarks>
 public static class PathCheck
 {
-    /// <summary>The character a UTF-8 decoder puts in place of bytes that are not valid UTF-8.</summary>
+    // What the decoder leaves in place of invalid UTF-8 bytes.
     private const char _replacementCharacter = '\uFFFD';
 
-    /// <summary>True when <paramref name="decodedPath"/> passes every POL-7 check, including the 8.3 short-name check.</summary>
     public static bool IsAllowed(string? decodedPath) => Check(decodedPath, allowTildeDigit: false) == PathCheckResult.Allowed;
 
-    /// <summary>
-    /// True when <paramref name="decodedPath"/> passes every POL-7 check. With <paramref name="allowTildeDigit"/> set
-    /// (the route's <c>allow_tilde_digit: true</c>), a segment with <c>~</c> followed by a digit is allowed.
-    /// </summary>
     public static bool IsAllowed(string? decodedPath, bool allowTildeDigit) =>
         Check(decodedPath, allowTildeDigit) == PathCheckResult.Allowed;
 
-    /// <summary>Checks <paramref name="decodedPath"/>, including the 8.3 short-name check, and returns the first problem found.</summary>
     public static PathCheckResult Check(string? decodedPath) => Check(decodedPath, allowTildeDigit: false);
 
-    /// <summary>
-    /// Checks <paramref name="decodedPath"/> and returns the first problem found, or <see cref="PathCheckResult.Allowed"/>.
-    /// With <paramref name="allowTildeDigit"/> set, the 8.3 short-name check is skipped (POL-7 <c>allow_tilde_digit</c>).
-    /// </summary>
+    /// <summary>Returns the first problem found. <paramref name="allowTildeDigit"/> is the route's <c>allow_tilde_digit</c>.</summary>
     public static PathCheckResult Check(string? decodedPath, bool allowTildeDigit)
     {
         if (string.IsNullOrEmpty(decodedPath))

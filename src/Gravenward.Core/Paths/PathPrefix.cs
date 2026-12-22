@@ -7,9 +7,8 @@ namespace Gravenward.Core.Paths;
 public static class PathPrefix
 {
     /// <summary>
-    /// True when <paramref name="path"/> is <paramref name="prefix"/> or lies under it: <c>/api/records</c> matches
-    /// <c>/api/records</c>, <c>/api/records/</c> and <c>/api/records/1</c>, but not <c>/api/recordsX</c> or <c>/api</c>.
-    /// The prefix <c>/</c> matches every path. The path is not checked here; that is section 6.3 step 2 (<see cref="PathCheck"/>).
+    /// <c>/api/records</c> matches <c>/api/records/</c> and <c>/api/records/1</c>, but not <c>/api/recordsX</c>.
+    /// The path is not checked here; that is section 6.3 step 2 (<see cref="PathCheck"/>).
     /// </summary>
     public static bool Matches(string prefix, string path, bool caseSensitive)
     {
@@ -25,10 +24,7 @@ public static class PathPrefix
             && (trimmedPath.Length == trimmedPrefix.Length || trimmedPath[trimmedPrefix.Length] == '/');
     }
 
-    /// <summary>
-    /// The prefix with one trailing slash removed, keeping <c>/</c> for the root, so prefixes can be compared by length
-    /// when picking the longest match.
-    /// </summary>
+    /// <summary>Removes one trailing slash (keeping the root <c>/</c>), so prefixes compare by length for the longest match.</summary>
     public static string Normalize(string prefix)
     {
         ArgumentNullException.ThrowIfNull(prefix);

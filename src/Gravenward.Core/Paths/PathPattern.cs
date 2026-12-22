@@ -23,13 +23,9 @@ public sealed class PathPattern
         _endsWithAnyDepth = endsWithAnyDepth;
     }
 
-    /// <summary>The pattern as written in the policy file.</summary>
     public string Text { get; }
 
-    /// <summary>
-    /// Parses a rule path. Accepts exactly what the policy loader accepts for a rule <c>path</c>, so for a loaded policy
-    /// this never throws; it is a guard for other callers.
-    /// </summary>
+    /// <summary>Accepts exactly what the policy loader accepts, so for a loaded policy this never throws.</summary>
     /// <exception cref="ArgumentException">The pattern is not a valid rule path.</exception>
     public static PathPattern Parse(string pattern)
     {
@@ -59,9 +55,8 @@ public sealed class PathPattern
     }
 
     /// <summary>
-    /// True when <paramref name="path"/> fits this pattern. The path must already have passed <see cref="PathCheck"/>
-    /// (section 6.3 step 2). A path that does not pass it throws, so a missed step 2 ends in an internal error, which
-    /// the decision engine turns into a deny (NFR-2), instead of a deny rule silently not matching.
+    /// The path must already have passed <see cref="PathCheck"/> (section 6.3 step 2). Otherwise this throws, so a missed
+    /// step 2 becomes an internal error and a deny (NFR-2) instead of a deny rule silently not matching.
     /// </summary>
     /// <exception cref="ArgumentException">The path does not pass <see cref="PathCheck"/>.</exception>
     public bool Matches(string path, bool caseSensitive)
@@ -103,6 +98,5 @@ public sealed class PathPattern
         return _endsWithAnyDepth || rest.IsEmpty;
     }
 
-    /// <inheritdoc/>
     public override string ToString() => Text;
 }

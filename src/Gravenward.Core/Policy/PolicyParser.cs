@@ -7,7 +7,7 @@ namespace Gravenward.Core.Policy;
 
 /// <summary>
 /// Walks the YAML representation model by hand, so every node's line is known and unknown keys are caught strictly.
-/// One instance reads one file. The first problem found is thrown as a <see cref="PolicyLoadException"/>.
+/// One instance reads one file.
 /// </summary>
 internal sealed class PolicyParser
 {
@@ -529,7 +529,6 @@ internal sealed class PolicyParser
             throw Fail(node, $"'{key}' must be an absolute http:// or https:// URL");
         }
 
-        // The authority is the part between "://" and the first '/', '?' or '#'.
         var afterScheme = text.AsSpan(schemeEnd + 3);
         var authorityEnd = afterScheme.IndexOfAny('/', '?', '#');
         var authority = authorityEnd < 0 ? afterScheme : afterScheme[..authorityEnd];
@@ -550,8 +549,6 @@ internal sealed class PolicyParser
 
         return uri;
     }
-
-    // ---- Generic YAML readers ----
 
     private Dictionary<string, YamlNode> ReadFields(YamlMappingNode mapping, string location, string[] allowedKeys)
     {

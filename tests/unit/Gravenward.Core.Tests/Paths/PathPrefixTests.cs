@@ -2,7 +2,6 @@ using Gravenward.Core.Paths;
 
 namespace Gravenward.Core.Tests.Paths;
 
-// T04: route path prefixes (section 6.3 step 1): segment boundaries, the root, case and trailing slashes.
 public sealed class PathPrefixTests
 {
     [Theory]

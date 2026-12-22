@@ -1,4 +1,3 @@
-// Sample older SOAP system for gateway tests and the demo (T02). Fake data only.
 using LegacyPermits;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,7 +11,7 @@ builder.Services.AddSingleton<PermitService>();
 
 var app = builder.Build();
 
-// One endpoint, like an old ASMX service. Other methods on this path get 405 from routing.
+// Other methods on this path get 405 from routing.
 app.MapPost(PermitService.Path, (HttpContext context, PermitService service) => service.HandleAsync(context));
 
 await app.RunAsync().ConfigureAwait(false);

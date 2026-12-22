@@ -2,7 +2,6 @@ using Gravenward.Core.Paths;
 
 namespace Gravenward.Core.Tests.Paths;
 
-// T04: rule path patterns (POL-4) and their case rules (POL-8).
 public sealed class PathPatternTests
 {
     [Theory]
@@ -40,13 +39,11 @@ public sealed class PathPatternTests
     }
 
     [Theory]
-    // No segment where the star stands.
     [InlineData("/api/*/notes", "/api/notes")]
     [InlineData("/api/*", "/api")]
     [InlineData("/api/*", "/api/")]
     [InlineData("/*", "/")]
     [InlineData("/*/*", "/a")]
-    // Two segments where the star stands.
     [InlineData("/api/*/notes", "/api/1/2/notes")]
     [InlineData("/api/*", "/api/1/2")]
     [InlineData("/*", "/a/b")]
@@ -56,23 +53,17 @@ public sealed class PathPatternTests
     }
 
     [Theory]
-    // Zero segments.
     [InlineData("/api/records/**", "/api/records", true)]
     [InlineData("/api/records/**", "/api/records/", true)]
-    // One segment.
     [InlineData("/api/records/**", "/api/records/1", true)]
     [InlineData("/api/records/**", "/api/records/1/", true)]
-    // Many segments.
     [InlineData("/api/records/**", "/api/records/1/notes", true)]
     [InlineData("/api/records/**", "/api/records/1/notes/2/x", true)]
-    // A trailing slash on the pattern is ignored too.
     [InlineData("/api/records/**/", "/api/records", true)]
     [InlineData("/api/records/**/", "/api/records/1/notes", true)]
-    // Combined with a star.
     [InlineData("/api/*/**", "/api/1", true)]
     [InlineData("/api/*/**", "/api/1/2/3", true)]
     [InlineData("/api/*/**", "/api", false)]
-    // Not under the fixed part.
     [InlineData("/api/records/**", "/api/recordsX", false)]
     [InlineData("/api/records/**", "/api/recordsX/1", false)]
     [InlineData("/api/records/**", "/api", false)]

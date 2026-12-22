@@ -2,7 +2,7 @@ using System.Xml.Linq;
 
 namespace LegacyPermits;
 
-// Builds SOAP replies. A reply always uses the SOAP version (and media type) of the request.
+// A reply always uses the request's SOAP version and media type.
 internal static class SoapWriter
 {
     public static IResult Success(SoapVersion version, XElement content) =>

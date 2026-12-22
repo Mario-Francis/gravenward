@@ -8,7 +8,6 @@ internal sealed class PermitService(PermitStore store, ILogger<PermitService> lo
 {
     public const string Path = "/PermitService.asmx";
 
-    // Request body cap in bytes. Kestrel enforces it too (see Program.cs).
     // Above the gateway's default 10 MB route limit (RTE-9), so the gateway's limit is the one tested.
     public const int MaxBodyBytes = 16 * 1024 * 1024;
 
@@ -160,7 +159,6 @@ internal sealed class PermitService(PermitStore store, ILogger<PermitService> lo
         return OperationOutcome.Success(ServiceElement("DeletePermitResponse", ServiceElement("Deleted", deleted ? "true" : "false")));
     }
 
-    // Parameters are matched on local name; the value is trimmed and must not be empty.
     private static string? Parameter(XElement operation, string name)
     {
         var element = operation.Elements().FirstOrDefault(child => child.Name.LocalName == name);
@@ -179,7 +177,7 @@ internal sealed class PermitService(PermitStore store, ILogger<PermitService> lo
 
     private static XElement ServiceElement(string name, params object[] content) => new(SoapNames.Service + name, content);
 
-    // Reads the whole body, up to MaxBodyBytes. Returns null when the body is too large.
+    // Returns null when the body is larger than MaxBodyBytes.
     private static async Task<byte[]?> ReadBodyAsync(HttpRequest request, CancellationToken cancellationToken)
     {
         if (request.ContentLength > MaxBodyBytes)

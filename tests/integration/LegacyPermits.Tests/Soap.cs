@@ -2,7 +2,6 @@ using System.Xml.Linq;
 
 namespace LegacyPermits.Tests;
 
-// Test helpers for building SOAP requests and reading replies.
 internal static class Soap
 {
     public const string ServiceNamespace = "urn:gravenward:samples:legacy-permits";
@@ -33,6 +32,5 @@ internal static class Soap
     public static string SubmitPermit(string applicantName) =>
         $"""<SubmitPermit xmlns="{ServiceNamespace}"><ApplicantName>{applicantName}</ApplicantName><Address>400 Example Street</Address><PermitType>Building</PermitType></SubmitPermit>""";
 
-    // The text of the one service element with this local name.
     public static string Value(XDocument document, string name) => document.Descendants(Service + name).Single().Value;
 }

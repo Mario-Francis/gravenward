@@ -2,7 +2,7 @@ using Gravenward.Core.Paths;
 
 namespace Gravenward.Core.Tests.Paths;
 
-// T04: the request path check (POL-7). Inputs are paths as the web server has already decoded them.
+// Inputs are paths as the web server has already decoded them (POL-7).
 public sealed class PathCheckTests
 {
     [Theory]
@@ -13,7 +13,6 @@ public sealed class PathCheckTests
     [InlineData("/a;x=1/admin", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a\\..\\admin", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a//admin", PathCheckResult.EmptySegment)]
-    // Other dot segments.
     [InlineData("/a/./admin", PathCheckResult.DotSegment)]
     [InlineData("/a/..", PathCheckResult.DotSegment)]
     [InlineData("/a/../", PathCheckResult.DotSegment)]
@@ -21,15 +20,12 @@ public sealed class PathCheckTests
     [InlineData("/a/.", PathCheckResult.DotSegment)]
     [InlineData("/.", PathCheckResult.DotSegment)]
     [InlineData("/./", PathCheckResult.DotSegment)]
-    // Other empty segments.
     [InlineData("//", PathCheckResult.EmptySegment)]
     [InlineData("//a", PathCheckResult.EmptySegment)]
     [InlineData("/a//", PathCheckResult.EmptySegment)]
-    // Other forbidden characters.
     [InlineData("/a%", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a\\b", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a;", PathCheckResult.ForbiddenCharacter)]
-    // Empty, or not starting with '/'.
     [InlineData("", PathCheckResult.Empty)]
     [InlineData("a/b", PathCheckResult.NoLeadingSlash)]
     [InlineData("\\a", PathCheckResult.NoLeadingSlash)]
@@ -56,7 +52,6 @@ public sealed class PathCheckTests
         Assert.False(PathCheck.IsAllowed(path));
     }
 
-    // Raw request targets: each is rejected as sent, and still rejected after one decode by the server.
     [Theory]
     [InlineData("/a/%2e%2e/admin")]
     [InlineData("/a/%252e%252e/admin")]

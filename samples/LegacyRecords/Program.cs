@@ -1,12 +1,10 @@
-// Sample REST service for the records-rest route in the example policy (requirements 6.1).
-// It has no access control on purpose: it plays an older system that relies on the gateway.
+// No access control on purpose: it plays an older system that relies on the gateway.
 using System.Text.Json;
 using LegacyRecords;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Never log request bodies, headers or query values. ASP.NET Core's own request logs
-// include the query string, so keep its categories at Warning and above.
+// ASP.NET Core's request logs include the query string, which must never be logged.
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 
 builder.Services.ConfigureHttpJsonOptions(
