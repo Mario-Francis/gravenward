@@ -15,7 +15,7 @@ public enum PathCheckResult
     /// <summary>The path does not start with <c>/</c>.</summary>
     NoLeadingSlash,
 
-    /// <summary>The path contains <c>%</c>, <c>\</c> or <c>;</c>.</summary>
+    /// <summary>The path contains <c>%</c>, <c>\</c>, <c>;</c> or <c>:</c> (<c>:</c> also covers <c>::$DATA</c> streams).</summary>
     ForbiddenCharacter,
 
     /// <summary>The path contains <c>//</c>, an empty segment.</summary>
@@ -29,4 +29,10 @@ public enum PathCheckResult
 
     /// <summary>The path is not valid Unicode text (a lone surrogate, or U+FFFD left by the decoder for bad UTF-8 bytes).</summary>
     InvalidUnicode,
+
+    /// <summary>A segment ends in <c>.</c> or a space, which Windows/IIS treats as the shorter name.</summary>
+    TrailingDotOrSpace,
+
+    /// <summary>A segment has <c>~</c> followed by a digit, like a Windows 8.3 short name, and the route does not allow it.</summary>
+    ShortName,
 }

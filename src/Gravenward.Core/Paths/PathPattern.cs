@@ -66,7 +66,8 @@ public sealed class PathPattern
     /// <exception cref="ArgumentException">The path does not pass <see cref="PathCheck"/>.</exception>
     public bool Matches(string path, bool caseSensitive)
     {
-        if (!PathCheck.IsAllowed(path))
+        // The short-name check depends on the route (allow_tilde_digit), so step 2 decides it; the rest must hold here.
+        if (!PathCheck.IsAllowed(path, allowTildeDigit: true))
         {
             throw new ArgumentException("The path must pass PathCheck before it is matched.", nameof(path));
         }
