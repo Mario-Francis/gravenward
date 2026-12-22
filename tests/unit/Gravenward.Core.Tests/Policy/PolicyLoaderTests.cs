@@ -10,6 +10,7 @@ public sealed class PolicyLoaderTests : IDisposable
     private const string _sampleCaPath = "/etc/gravenward/ca/legacy-permits.pem";
 
     private static readonly byte[] _notUtf8 = [0x76, 0x3A, 0x20, 0xFF, 0xFE];
+    private static readonly PolicyLoadOptions _withoutCaFiles = new() { CheckUpstreamCaFiles = false };
 
     // A small valid policy. The broken-file cases below are this file with one change each.
     private const string _validPolicy = """
@@ -1478,6 +1479,93 @@ public sealed class PolicyLoaderTests : IDisposable
         Assert.Equal(1, error.Line);
         Assert.Equal("inline.yaml:1: version must be 1", error.Message);
     }
+
+    // POL-10: `gravenward policy test` skips only the check that each upstream_ca_file exists and parses.
+    [Theory]
+    [InlineData("missing.pem")]
+    [InlineData("not-a-cert.pem")]
+    [InlineData("broken-cert.pem")]
+    public void CaFileIsNotOpenedWhenTheCheckIsOff(string caFile)
+    {
+        var caPath = Path.Combine(_folder.Root, caFile);
+        var path = _folder.WriteFile("policy.yaml", CaPolicy("https://backend:8443", caPath));
+
+        var policy = PolicyLoader.Load(path, _withoutCaFiles);
+
+        Assert.Equal(caPath, Assert.Single(policy.Routes).UpstreamCaFile);
+        var error = Assert.Throws<PolicyLoadException>(() => PolicyLoader.Load(path, PolicyLoadOptions.Default));
+        Assert.Equal(11, error.Line);
+        Assert.Throws<PolicyLoadException>(() => PolicyLoader.Load(path));
+    }
+
+    [Fact]
+    public void ValidCaFileLoadsEitherWay()
+    {
+        var caPath = Path.Combine(_folder.Root, "test-ca.pem");
+        var path = _folder.WriteFile("policy.yaml", CaPolicy("https://backend:8443", caPath));
+
+        Assert.Equal(caPath, Assert.Single(PolicyLoader.Load(path, _withoutCaFiles).Routes).UpstreamCaFile);
+        Assert.Equal(caPath, Assert.Single(PolicyLoader.Load(path, PolicyLoadOptions.Default).Routes).UpstreamCaFile);
+    }
+
+    [Fact]
+    public void HttpsOnlyRuleHoldsWhenTheCaCheckIsOff()
+    {
+        var path = _folder.WriteFile("policy.yaml", CaPolicy("http://backend:8080", Path.Combine(_folder.Root, "missing.pem")));
+
+        var error = Assert.Throws<PolicyLoadException>(() => PolicyLoader.Load(path, _withoutCaFiles));
+
+        Assert.Contains("only allowed when upstream starts with https://", error.Problem, StringComparison.Ordinal);
+        Assert.Equal(11, error.Line);
+    }
+
+    [Fact]
+    public void EmptyCaFileIsAnErrorWhenTheCaCheckIsOff()
+    {
+        var path = _folder.WriteFile("policy.yaml", CaPolicy("https://backend:8443", string.Empty));
+
+        var error = Assert.Throws<PolicyLoadException>(() => PolicyLoader.Load(path, _withoutCaFiles));
+
+        Assert.Equal("'upstream_ca_file' must not be empty", error.Problem);
+        Assert.Equal(11, error.Line);
+    }
+
+    // The sample names /etc/gravenward/ca/legacy-permits.pem, which only a deployed gateway has.
+    [Fact]
+    public void SamplePolicyLoadsWithoutItsCaFile()
+    {
+        var policy = PolicyLoader.Load(Path.Combine(AppContext.BaseDirectory, "TestData", "example.yaml"), _withoutCaFiles);
+
+        Assert.Equal(_sampleCaPath, policy.Routes[0].UpstreamCaFile);
+        Assert.Equal(2, policy.Routes.Count);
+    }
+
+    [Fact]
+    public void DefaultOptionsCheckCaFiles()
+    {
+        Assert.True(PolicyLoadOptions.Default.CheckUpstreamCaFiles);
+        Assert.True(new PolicyLoadOptions().CheckUpstreamCaFiles);
+    }
+
+    private static string CaPolicy(string upstream, string caFile) => $$"""
+        version: 1
+        issuers:
+          - name: idp
+            authority: https://idp.example.test/realm
+            audiences: [gateway]
+        routes:
+          - id: api
+            match:
+              path_prefix: /api
+            upstream: {{upstream}}
+            upstream_ca_file: '{{caFile}}'
+            protocol: http
+            rules:
+              - id: read
+                effect: allow
+                methods: [GET]
+                require: { scopes: [api.read] }
+        """;
 
     private static string Join(IEnumerable<string> values) => string.Join(',', values);
 
