@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 6, December 2026 |
+| Status | Draft 7, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -295,7 +295,7 @@ routes:
 - `require` may include `client`, holding one client ID or a list (any one matches). It is compared with the caller's client value from the claims mapping.
 - `require.issuer` holds an issuer name from this file, not a URL.
 - A route may set `upstream_ca_file`, the path to a PEM file of CA certificates trusted for that upstream. It is allowed only when `upstream` starts with `https://`. The file must exist and parse at startup. There is no setting that skips certificate checks (RTE-7).
-- `match.host` is optional. It is an exact host name, compared case-insensitively, with no wildcard, port or scheme. Any of those in the value is an error at load. At request time the port is removed from the incoming `Host` header before comparing.
+- `match.host` is optional. It is an exact host name, compared case-insensitively, with no wildcard, port, scheme or trailing dot. Any of those in the value is an error at load. At request time the port is removed from the incoming `Host` header, then one trailing dot is removed, before comparing. A `Host` that is then empty, contains an empty label, or is not a valid host name or IP address is denied with 400 `invalid_host` before any route is chosen.
 - Two routes with the same `match.host` (or both without one) and the same `path_prefix` are an error.
 - A route may set `allow_tilde_digit: true` to turn off the 8.3 short-name check in POL-7. Default `false`.
 
@@ -349,7 +349,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 |---|---|
 | `allowed` | (forwarded) |
 | `no_route` | 404 |
-| `path_rejected`, `invalid_xml`, `invalid_soap_request`, `upgrade_not_supported` | 400 |
+| `path_rejected`, `invalid_xml`, `invalid_soap_request`, `upgrade_not_supported`, `invalid_host` | 400 |
 | `missing_token`, `invalid_token`, `expired_token`, `not_yet_valid`, `wrong_issuer`, `wrong_audience`, `unsupported_algorithm` | 401 |
 | `no_matching_rule`, `explicit_deny`, `soap_action_mismatch`, `soap_operation_unknown` | 403 |
 | `body_too_large` | 413 |
@@ -401,6 +401,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | Forged or altered token | Signature, issuer, audience, time and algorithm checks (IDN-2 to IDN-4) |
 | Path tricks to reach blocked operations | POL-7, POL-8 |
 | Windows/IIS path aliases (trailing dot or space, `::$DATA`, 8.3 short names) reaching a denied path | POL-7 |
+| Host variants (trailing dot, case, port) reaching a looser route | 6.2 host rule |
 | Fake identity or forwarding headers | RTE-5, RTE-6, RTE-10 |
 | SOAP header saying one operation, body doing another | POL-6 (SOAPAction, Content-Type action and WS-Addressing Action all checked) |
 | Malicious XML | POL-6 limits |
