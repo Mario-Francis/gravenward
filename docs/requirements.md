@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 8, December 2026 |
+| Status | Draft 9, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -101,6 +101,14 @@ Inside the gateway, in this order:
 | RTE-9 | Body size limit per route (default 10 MB). With `Content-Length` over the limit: 413 before forwarding. Chunked requests: aborted when the limit is passed, completion entry records `body_too_large`. SOAP routes always buffer the request body (needed for POL-6). | Both cases. |
 | RTE-10 | A caller-supplied `X-Request-Id` is ignored. The gateway always creates its own (ULID) and returns it in `X-Request-Id`. | Check. |
 | RTE-11 | All gateway errors use one JSON shape: `{"error": "<reason_code>", "request_id": "<id>"}`. No rule details or internal messages. Status codes per section 7.4. | Check each error type. |
+| RTE-12 | **Host.** The older system receives its own host name, taken from `upstream`, in `Host`. The caller's host goes in `X-Forwarded-Host` (RTE-6). A per-route option to keep the caller's `Host` is postponed to v1.1. | The echo service shows the upstream host in `Host` and the caller's host in `X-Forwarded-Host`. |
+| RTE-13 | **Identity headers.** Requests allowed by a public rule get no `X-Gravenward-Subject` or `X-Gravenward-Client`. For a signed-in caller, each is added only when its value exists and is not empty. Values are UTF-8, and every byte outside visible ASCII (0x21 to 0x7E), plus `%`, is percent-encoded, so a claim cannot add or split a header. `X-Gravenward-Request-Id` is always added. | A claim containing CR, LF, a space, `%` and non-ASCII text arrives percent-encoded; a token with no subject gives no `X-Gravenward-Subject`; a public request gets neither header. |
+| RTE-14 | **401 responses.** Every 401 carries `WWW-Authenticate: Bearer` with no `error` or other parameters. The reason is given only in the JSON body (RTE-11). | Each 401 reason has exactly that header. |
+| RTE-15 | **OPTIONS.** OPTIONS requests, including CORS preflights, go through route and rule matching like any other method. Without a token they get 401, unless a public rule allows OPTIONS on that path. | A preflight without a token gets 401; with a public rule allowing OPTIONS it is forwarded. |
+| RTE-16 | **Upgrades.** A request with any `Upgrade` header, an HTTP/2 extended CONNECT, or the CONNECT method gets 400 `upgrade_not_supported` before any other check. | WebSocket upgrade, `h2c` upgrade, CONNECT and extended CONNECT are each refused. |
+| RTE-17 | **Timeout detail.** `timeout_seconds` covers sending the request to the older system and receiving the response headers; going over it gives 504 `upstream_timeout`. Once headers have arrived, if the response body sends no data for `timeout_seconds`, the connection to the caller is closed and the completion entry records `upstream_timeout`. | Slow headers give 504; a stalled body closes the connection and is recorded. |
+| RTE-18 | **Chunked body over the limit.** When a chunked request body passes the limit, the call to the older system is cancelled. If no response has started, the caller gets 413 `body_too_large`; otherwise the connection is closed. The completion entry records `body_too_large` either way. The older system may already have received part of the body; the docs must say so. | Both cases. |
+| RTE-19 | **Forwarded headers detail.** Only the directly connected peer is checked against `GRAVENWARD_TRUSTED_PROXIES`. For a trusted peer, several header lines are first combined, then this hop's values are appended to `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, and `source_ip` is the last address in `X-Forwarded-For` as received from that peer; if that header is missing or its last entry is not a valid IP address, `source_ip` is the peer's address. For any other peer, all three headers are overwritten and `source_ip` is the peer's address. An incoming `Forwarded` header (RFC 7239) is always removed. | Trusted and untrusted peers; spoofed `X-Forwarded-For`; malformed last entry; `Forwarded` header removed. |
 
 ### 5.2 Identity checks (IDN)
 
