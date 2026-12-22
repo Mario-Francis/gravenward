@@ -99,10 +99,12 @@ public sealed class RouteSelectionTests
     [InlineData("other.example.test", "/api/records/1", "any-api-records")]
     [InlineData("other.example.test", "/api/records", "any-api-records")]
     [InlineData("other.example.test", "/API/Records/1", "any-api-records")]
-    [InlineData("api.example.test.", "/api/x", "any-api")]
+    [InlineData("api.example.test.", "/api/x", "host-api")]
+    [InlineData("API.Example.Test.:443", "/api/x", "host-api")]
+    [InlineData("api.example.test.:443", "/api/records/1", "host-api-records")]
+    [InlineData("10.0.0.5:8080", "/api/x", "any-api")]
     [InlineData("[::1]:8080", "/api/x", "any-api")]
-    [InlineData("fe80::1", "/api/x", "any-api")]
-    [InlineData("", "/api/x", "any-api")]
+    [InlineData("[::1]", "/api/x", "any-api")]
     [InlineData("other.example.test", "/Strict/1", "strict")]
     public async Task PicksTheRoute(string host, string path, string expectedRouteId)
     {
@@ -131,6 +133,34 @@ public sealed class RouteSelectionTests
         AssertDenied("no_route", 404, decision);
         Assert.Null(decision.Route);
         Assert.Null(decision.Rule);
+        Assert.Null(decision.Caller);
+        Assert.Equal(0, authenticator.Calls);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a..b")]
+    [InlineData(".")]
+    [InlineData(":8080")]
+    [InlineData("api.example.test..")]
+    [InlineData(".api.example.test")]
+    [InlineData("api.example.test:abc")]
+    [InlineData("api.example.test:1:2")]
+    [InlineData("api_x.example.test")]
+    [InlineData("api example.test")]
+    [InlineData("fe80::1")]
+    [InlineData("[::1")]
+    [InlineData("[not-an-ip]")]
+    [InlineData("[10.0.0.1]")]
+    [InlineData("[::1]x")]
+    public async Task InvalidHostIs400(string host)
+    {
+        var authenticator = FakeAuthenticator.Failing("missing_token");
+
+        var decision = await DecideAsync(Engine(_policy), Http("GET", "/api/x", host), authenticator);
+
+        AssertDenied("invalid_host", 400, decision);
+        Assert.Null(decision.Route);
         Assert.Null(decision.Caller);
         Assert.Equal(0, authenticator.Calls);
     }

@@ -1141,6 +1141,29 @@ public sealed class PolicyLoaderTests : IDisposable
             routes:
               - id: api
                 match:
+                  host: api.example.test.
+                  path_prefix: /api
+                upstream: http://backend:8080
+                protocol: http
+                rules:
+                  - id: read
+                    effect: allow
+                    methods: [GET]
+                    require: { scopes: [api.read] }
+            """,
+            "'host' must not end with a dot",
+            9
+        },
+        {
+            """
+            version: 1
+            issuers:
+              - name: idp
+                authority: https://idp.example.test/realm
+                audiences: [gateway]
+            routes:
+              - id: api
+                match:
                   path_prefix: /api/*
                 upstream: http://backend:8080
                 protocol: http
