@@ -17,7 +17,6 @@ internal sealed class SoapContentType
 
     public SoapVersion Version { get; }
 
-    // Every action parameter, unquoted. Each one must match the operation (POL-6).
     public string[] Actions { get; }
 
     // False means 400 invalid_soap_request: missing, multipart, MTOM, another media type, or parameters that cannot be
@@ -109,6 +108,12 @@ internal sealed class SoapContentType
                 }
 
                 parameterValue = text[valueStart..position].Trim();
+            }
+
+            // RFC 2231 extended names (action*=..., action*0=...) could carry an action that is never checked.
+            if (name.Contains('*', StringComparison.Ordinal))
+            {
+                return false;
             }
 
             if (name.Equals("type", StringComparison.OrdinalIgnoreCase)

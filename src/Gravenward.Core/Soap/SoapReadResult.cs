@@ -34,7 +34,6 @@ public sealed class SoapReadResult
     // From the Content-Type; null when the request was rejected before the Content-Type was read.
     public SoapVersion? Version { get; }
 
-    // The section 7.4 reason code; null when Outcome is Ok.
     public string? ErrorCode { get; }
 
     public int StatusCode { get; }

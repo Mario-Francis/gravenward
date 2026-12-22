@@ -182,8 +182,7 @@ public static class SoapOperationReader
         return true;
     }
 
-    // Quotes removed and trimmed; an empty value is not checked. Otherwise the part after the last '/' or '#' must
-    // equal the operation, case-sensitively like soap_operation in rules.
+    // Case-sensitive, like soap_operation in rules (6.2).
     private static bool ActionMatches(string? action, string operation)
     {
         if (action is null)
