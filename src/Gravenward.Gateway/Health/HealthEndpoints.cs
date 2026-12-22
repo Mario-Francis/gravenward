@@ -1,4 +1,5 @@
 using Gravenward.Gateway.Pipeline;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace Gravenward.Gateway.Health;
 
@@ -35,6 +36,13 @@ internal sealed class HealthEndpoints
     public async Task HandleAsync(HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
+
+        // The host lifts Kestrel's body limit for the routes (RTE-9). Nothing here reads a body, and with a limit of 0
+        // Kestrel refuses one and closes the connection instead of draining it after the response.
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySize)
+        {
+            bodySize.MaxRequestBodySize = 0;
+        }
 
         var path = context.Request.Path.Value;
         var cancellationToken = context.RequestAborted;

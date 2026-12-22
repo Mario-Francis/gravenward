@@ -1,5 +1,8 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Text;
 using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Testing;
 using Microsoft.AspNetCore.Http;
@@ -11,9 +14,9 @@ namespace Gravenward.Gateway.IntegrationTests;
 public sealed class BodyLimitTests : IAsyncLifetime
 {
     private const int _limit = 1024 * 1024;
+    private const int _chunk = 64 * 1024;
 
     private readonly TestIdentity _identity = new();
-    private readonly TaskCompletionSource _earlyResponseSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TestCertificateFiles? _certificates;
     private LegacyRecordsServer? _records;
     private TestUpstream? _counting;
@@ -96,7 +99,7 @@ public sealed class BodyLimitTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = Gateway.CreateClient();
-        using var request = Post("/counting/upload", new ByteArrayContent(new byte[_limit + 1]));
+        using var request = Post("/counting/upload", new ByteArrayContent(Filler(_limit + 1)));
 
         using var response = await client.SendAsync(request, cancellationToken);
 
@@ -112,7 +115,7 @@ public sealed class BodyLimitTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = Gateway.CreateClient();
-        using var request = Post("/api/records/echo/upload", new StreamContent(new UnknownLengthStream(new byte[_limit])));
+        using var request = Post("/api/records/echo/upload", new StreamContent(new UnknownLengthStream(Filler(_limit))));
 
         using var response = await client.SendAsync(request, cancellationToken);
         var echo = await Echo.ReadAsync(response, cancellationToken);
@@ -126,7 +129,7 @@ public sealed class BodyLimitTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = Gateway.CreateClient();
-        using var request = Post("/api/records/echo/upload", new StreamContent(new UnknownLengthStream(new byte[_limit + (64 * 1024)])));
+        using var request = Post("/api/records/echo/upload", new StreamContent(new UnknownLengthStream(Filler(_limit + _chunk))));
 
         using var response = await client.SendAsync(request, cancellationToken);
 
@@ -135,34 +138,61 @@ public sealed class BodyLimitTests : IAsyncLifetime
         Assert.Equal("body_too_large", outcome.Reason);
     }
 
-    // RTE-18: once the older system's response has reached the caller, passing the limit closes the connection.
+    // RTE-18: once the older system's response has reached the caller, passing the limit closes the connection. Sent
+    // over a socket, so that the rest of the body goes only after the response's status line and headers have arrived.
     [Fact]
     public async Task ChunkedBodyOverTheLimitAfterTheResponseStartedClosesTheConnection()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        using var client = Gateway.CreateClient();
-        using var request = Post("/early/upload", new WaitingContent(_earlyResponseSent.Task, _limit + (64 * 1024)));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, Gateway.MainPort, token);
+        await using var stream = client.GetStream();
+        var head =
+            "POST /early/upload HTTP/1.1\r\n"
+            + "Host: gateway.example.test\r\n"
+            + $"Authorization: Bearer {_identity.Token()}\r\n"
+            + "Content-Type: application/octet-stream\r\n"
+            + "Transfer-Encoding: chunked\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), token);
+        await WriteChunkAsync(stream, token);
 
+        var (response, _) = await RawHttp.ReadHeadAsync(stream, token);
+        Assert.Equal(200, response.StatusCode);
+        var requestId = response.Header("X-Request-Id");
+        Assert.NotNull(requestId);
+
+        // Writing can fail once the gateway has closed the connection, and reading then ends or is reset; a connection
+        // that stayed open would instead run into the timeout.
         var failure = await Record.ExceptionAsync(async () =>
         {
-            using var response = await client.SendAsync(request, cancellationToken);
-            await response.Content.ReadAsStringAsync(cancellationToken);
+            for (var sent = _chunk; sent <= _limit; sent += _chunk)
+            {
+                await WriteChunkAsync(stream, token);
+            }
+
+            await stream.WriteAsync("0\r\n\r\n"u8.ToArray(), token);
+            var buffer = new byte[4096];
+            while (await stream.ReadAsync(buffer, token) > 0)
+            {
+            }
         });
 
-        Assert.True(failure is HttpRequestException or IOException, $"expected the connection to close, got {failure}");
-        var outcome = await Gateway.Outcomes.WaitForAsync(candidate => candidate.Decision?.Route?.Id == "early", cancellationToken);
+        Assert.True(failure is null or IOException, $"expected the connection to close, got {failure}");
+        var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("body_too_large", outcome.Reason);
         Assert.Equal(200, outcome.UpstreamStatus);
     }
 
-    private async Task RespondBeforeReadingTheBodyAsync(HttpContext context)
+    private static async Task RespondBeforeReadingTheBodyAsync(HttpContext context)
     {
         var buffer = new byte[16 * 1024];
         await context.Request.Body.ReadAtLeastAsync(buffer, 1, throwOnEndOfStream: false, context.RequestAborted);
         context.Response.ContentType = "text/plain";
         await context.Response.WriteAsync("started", context.RequestAborted);
         await context.Response.Body.FlushAsync(context.RequestAborted);
-        _earlyResponseSent.TrySetResult();
         try
         {
             while (await context.Request.Body.ReadAsync(buffer, context.RequestAborted) > 0)
@@ -175,36 +205,26 @@ public sealed class BodyLimitTests : IAsyncLifetime
         }
     }
 
+    // One 64 KB chunk of the request body.
+    private static async Task WriteChunkAsync(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(_chunk.ToString("x", CultureInfo.InvariantCulture) + "\r\n"), cancellationToken);
+        await stream.WriteAsync(Filler(_chunk), cancellationToken);
+        await stream.WriteAsync("\r\n"u8.ToArray(), cancellationToken);
+    }
+
+    // Printable, so that the echo service's JSON copy of the body stays the size of the body.
+    private static byte[] Filler(int length)
+    {
+        var bytes = new byte[length];
+        bytes.AsSpan().Fill((byte)'a');
+        return bytes;
+    }
+
     private HttpRequestMessage Post(string path, HttpContent content)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, new Uri(path, UriKind.Relative)) { Content = content };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _identity.Token());
         return request;
-    }
-
-    // Sends 64 KB, waits until the older system has started its response, then sends the rest, without a length.
-    private sealed class WaitingContent(Task responseStarted, int totalLength) : HttpContent
-    {
-        private const int _first = 64 * 1024;
-
-        protected override async Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context, CancellationToken cancellationToken)
-        {
-            await stream.WriteAsync(new byte[_first], cancellationToken);
-            await stream.FlushAsync(cancellationToken);
-            await responseStarted.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-
-            // Time for the gateway to pass the response's first bytes on to the caller.
-            await Task.Delay(200, cancellationToken);
-            await stream.WriteAsync(new byte[totalLength - _first], cancellationToken);
-        }
-
-        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
-            SerializeToStreamAsync(stream, context, CancellationToken.None);
-
-        protected override bool TryComputeLength(out long length)
-        {
-            length = -1;
-            return false;
-        }
     }
 }

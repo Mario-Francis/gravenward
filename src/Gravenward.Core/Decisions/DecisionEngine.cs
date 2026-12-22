@@ -79,7 +79,7 @@ public sealed class DecisionEngine
             route = compiled.Route;
 
             Enter(DecisionStage.Path);
-            if (!PathCheck.IsAllowed(request.Path, route.AllowTildeDigit))
+            if (request.RawPathRejected || !PathCheck.IsAllowed(request.Path, route.AllowTildeDigit))
             {
                 return Decision.Deny(400, _pathRejected, route, rule: null, operation: null, caller: null);
             }

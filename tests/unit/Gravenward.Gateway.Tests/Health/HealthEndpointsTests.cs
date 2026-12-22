@@ -3,6 +3,7 @@ using Gravenward.Gateway.Health;
 using Gravenward.Gateway.Pipeline;
 using Gravenward.Gateway.Tests.Support;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace Gravenward.Gateway.Tests.Health;
 
@@ -103,6 +104,41 @@ public sealed class HealthEndpointsTests : IDisposable
         Assert.Matches("""\A\{"error":"no_route","request_id":"[0-9A-HJKMNP-TV-Z]{26}"\}\z""", body);
     }
 
+    [Fact]
+    public async Task HealthRequestsAcceptNoBody()
+    {
+        await using var gateway = new TestGateway(_a);
+        var context = new DefaultHttpContext();
+        context.Request.Method = "POST";
+        context.Request.Path = "/healthz/live";
+        using var responseBody = new MemoryStream();
+        context.Response.Body = responseBody;
+        var bodySize = new BodySizeFeature();
+        context.Features.Set<IHttpMaxRequestBodySizeFeature>(bodySize);
+
+        await Endpoints(gateway).HandleAsync(context);
+
+        Assert.Equal(0L, bodySize.MaxRequestBodySize);
+    }
+
+    [Fact]
+    public async Task ReadOnlyBodyLimitIsLeftAlone()
+    {
+        await using var gateway = new TestGateway(_a);
+        var context = new DefaultHttpContext();
+        context.Request.Method = "GET";
+        context.Request.Path = "/healthz/live";
+        using var responseBody = new MemoryStream();
+        context.Response.Body = responseBody;
+        var bodySize = new BodySizeFeature { MaxRequestBodySize = 1024, IsReadOnly = true };
+        context.Features.Set<IHttpMaxRequestBodySizeFeature>(bodySize);
+
+        await Endpoints(gateway).HandleAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal(1024L, bodySize.MaxRequestBodySize);
+    }
+
     [Theory]
     [InlineData(8081, 8081, true)]
     [InlineData(8080, 8081, false)]
@@ -142,6 +178,27 @@ public sealed class HealthEndpointsTests : IDisposable
     {
         Assert.Equal(503, response.Status);
         Assert.Equal("""{"status":"not_ready"}""", response.Body);
+    }
+
+    private sealed class BodySizeFeature : IHttpMaxRequestBodySizeFeature
+    {
+        private long? _maxRequestBodySize;
+
+        public bool IsReadOnly { get; init; }
+
+        public long? MaxRequestBodySize
+        {
+            get => _maxRequestBodySize;
+            set
+            {
+                if (IsReadOnly)
+                {
+                    throw new InvalidOperationException("The request body has started.");
+                }
+
+                _maxRequestBodySize = value;
+            }
+        }
     }
 
     private sealed class FixedCheck : IReadinessCheck

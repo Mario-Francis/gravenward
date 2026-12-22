@@ -68,6 +68,8 @@ internal sealed class UpstreamClients : IDisposable
         {
             var timeout = TimeSpan.FromSeconds(route.TimeoutSeconds);
             var authorities = route.UpstreamCaFile is { } caFile ? UpstreamCertificates.Load(caFile) : null;
+            // ConnectTimeout stays infinite: connecting is part of the deadline in UpstreamTimeoutHandler, which is marked
+            // as a timeout and so always gives 504 (RTE-8), whatever the forwarder makes of the error.
             var handler = new SocketsHttpHandler
             {
                 UseProxy = false,
@@ -75,7 +77,6 @@ internal sealed class UpstreamClients : IDisposable
                 AutomaticDecompression = DecompressionMethods.None,
                 UseCookies = false,
                 EnableMultipleHttp2Connections = true,
-                ConnectTimeout = timeout,
                 ActivityHeadersPropagator = null,
             };
 

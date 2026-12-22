@@ -10,18 +10,21 @@ using Yarp.ReverseProxy.Forwarder;
 namespace Gravenward.Gateway.Pipeline;
 
 /// <summary>
-/// Every main-port request (section 4): request ID, upgrade refusal, raw path check, decision, then forwarding of an
+/// Every main-port request (section 4): request ID, upgrade refusal, decision, decision entry, then forwarding of an
 /// allowed request and mapping of upstream failures to the error shape. Nothing here is logged.
 /// </summary>
 internal sealed class GatewayPipeline
 {
     private const string _upgradeNotSupported = "upgrade_not_supported";
-    private const string _pathRejected = "path_rejected";
+    private const string _auditUnavailable = "audit_unavailable";
     private const string _bodyTooLarge = "body_too_large";
     private const string _upstreamError = "upstream_error";
     private const string _upstreamTimeout = "upstream_timeout";
     private const string _internalError = "internal_error";
     private const string _soapActionHeader = "SOAPAction";
+
+    // NFR-2: the error body still needs an ID when the generator itself failed.
+    private const string _fallbackRequestId = "00000000000000000000000000";
 
     private readonly RequestIdGenerator _requestIds;
     private readonly DecisionEngine _engine;
@@ -31,6 +34,7 @@ internal sealed class GatewayPipeline
     private readonly IHttpForwarder _forwarder;
     private readonly GatewayTransformer _transformer;
     private readonly IRequestOutcomeSink _outcomes;
+    private readonly IDecisionRecorder _decisions;
     private readonly TimeProvider _timeProvider;
     private readonly long _maxDecisionBodyBytes;
 
@@ -44,6 +48,7 @@ internal sealed class GatewayPipeline
         IHttpForwarder forwarder,
         GatewayTransformer transformer,
         IRequestOutcomeSink outcomes,
+        IDecisionRecorder decisions,
         TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -55,6 +60,7 @@ internal sealed class GatewayPipeline
         ArgumentNullException.ThrowIfNull(forwarder);
         ArgumentNullException.ThrowIfNull(transformer);
         ArgumentNullException.ThrowIfNull(outcomes);
+        ArgumentNullException.ThrowIfNull(decisions);
         ArgumentNullException.ThrowIfNull(timeProvider);
         _requestIds = requestIds;
         _engine = engine;
@@ -64,6 +70,7 @@ internal sealed class GatewayPipeline
         _forwarder = forwarder;
         _transformer = transformer;
         _outcomes = outcomes;
+        _decisions = decisions;
         _timeProvider = timeProvider;
 
         // Only SOAP routes read the body for the decision, and the SOAP reader stops one byte past its route's limit.
@@ -79,25 +86,26 @@ internal sealed class GatewayPipeline
         ArgumentNullException.ThrowIfNull(context);
 
         var started = _timeProvider.GetTimestamp();
-
-        // RTE-10: an X-Request-Id sent by the caller is never read, and one from the older system is replaced.
-        var requestId = _requestIds.Next();
-        context.Response.OnStarting(
-            static state =>
-            {
-                var (response, id) = ((HttpResponse, string))state;
-                response.Headers[RequestIdGenerator.HeaderName] = id;
-                return Task.CompletedTask;
-            },
-            (context.Response, requestId));
-
-        var request = new GatewayRequest(requestId, ForwardedHeaders.Compute(context, _settings));
-        context.Features.Set(request);
-
+        var requestId = _fallbackRequestId;
+        GatewayRequest? request = null;
+        ReplayableBodyStream? body = null;
         Ending ending;
-        var body = new ReplayableBodyStream(context.Request.Body, _maxDecisionBodyBytes);
         try
         {
+            // RTE-10: an X-Request-Id sent by the caller is never read, and one from the older system is replaced.
+            requestId = _requestIds.Next();
+            context.Response.OnStarting(
+                static state =>
+                {
+                    var (response, id) = ((HttpResponse, string))state;
+                    response.Headers[RequestIdGenerator.HeaderName] = id;
+                    return Task.CompletedTask;
+                },
+                (context.Response, requestId));
+
+            request = new GatewayRequest(requestId, ForwardedHeaders.Compute(context, _settings));
+            context.Features.Set(request);
+            body = new ReplayableBodyStream(context.Request.Body, _maxDecisionBodyBytes);
             ending = await ProcessAsync(context, request, body);
         }
         catch (Exception) when (context.RequestAborted.IsCancellationRequested)
@@ -107,26 +115,33 @@ internal sealed class GatewayPipeline
         }
         catch (Exception)
         {
-            // NFR-2: a fault anywhere else is never an allow.
-            ending = await FailAsync(context, request, StatusCodes.Status503ServiceUnavailable, _internalError);
+            // NFR-2: a fault anywhere else, the setup above included, is never an allow.
+            ending = await FailAsync(context, requestId, StatusCodes.Status503ServiceUnavailable, _internalError);
         }
         finally
         {
-            await body.DisposeAsync();
+            if (body is not null)
+            {
+                await body.DisposeAsync();
+            }
         }
 
         _outcomes.Record(new RequestOutcome
         {
             RequestId = requestId,
-            SourceIp = request.SourceIp,
-            Decision = request.Decision,
+            SourceIp = request?.SourceIp,
+            Decision = request?.Decision,
             Reason = ending.Reason,
-            UpstreamStatus = request.UpstreamStatus,
+            UpstreamStatus = request?.UpstreamStatus,
             Duration = _timeProvider.GetElapsedTime(started),
         });
     }
 
-    /// <summary>Maps a forwarding failure to a reason of section 7.4, or to a null reason when the caller went away.</summary>
+    /// <summary>
+    /// Maps a forwarding failure to a reason of section 7.4, or to a null reason when the caller went away. The error is
+    /// looked at before <paramref name="callerGone"/>: when a body fails after the response started, the forwarder closes
+    /// the caller's connection itself, so the caller looks gone although the older system failed.
+    /// </summary>
     internal static Failure Classify(ForwarderError error, Exception? exception, GatewayRequest request, bool callerGone)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -136,11 +151,6 @@ internal sealed class GatewayPipeline
             return new Failure(StatusCodes.Status413PayloadTooLarge, _bodyTooLarge, CloseConnection: false);
         }
 
-        if (callerGone)
-        {
-            return Failure.CallerGone;
-        }
-
         if (request.UpstreamTimedOut)
         {
             return new Failure(StatusCodes.Status504GatewayTimeout, _upstreamTimeout, CloseConnection: false);
@@ -148,19 +158,28 @@ internal sealed class GatewayPipeline
 
         return error switch
         {
+            // RTE-17: the activity timeout cancels the read of a body that stalled after the headers. The 504 is never
+            // written, because the connection is closed; the completion entry records upstream_timeout.
+            ForwarderError.ResponseBodyDestination => exception is OperationCanceledException
+                ? new Failure(StatusCodes.Status504GatewayTimeout, _upstreamTimeout, CloseConnection: request.UpstreamHeadersReceived)
+                : new Failure(StatusCodes.Status502BadGateway, _upstreamError, CloseConnection: request.UpstreamHeadersReceived),
+
+            ForwarderError.Request or ForwarderError.ResponseHeaders => new Failure(StatusCodes.Status502BadGateway, _upstreamError, CloseConnection: false),
+
             ForwarderError.RequestTimedOut => new Failure(StatusCodes.Status504GatewayTimeout, _upstreamTimeout, CloseConnection: false),
-
-            // RTE-17: the activity timeout cancels the read of a body that stalled after the headers.
-            ForwarderError.ResponseBodyDestination or ForwarderError.ResponseBodyCanceled => new Failure(
-                StatusCodes.Status502BadGateway,
-                exception is OperationCanceledException ? _upstreamTimeout : _upstreamError,
-                CloseConnection: request.UpstreamHeadersReceived),
-
-            // The caller stopped sending its body or reading the response.
-            ForwarderError.RequestBodyClient or ForwarderError.ResponseBodyClient => Failure.CallerGone,
 
             // The outgoing request could not be built: a fault of the gateway's own (NFR-2).
             ForwarderError.RequestCreation => new Failure(StatusCodes.Status503ServiceUnavailable, _internalError, CloseConnection: false),
+
+            ForwarderError.RequestCanceled or ForwarderError.RequestBodyCanceled or ForwarderError.ResponseBodyCanceled
+                when callerGone => Failure.CallerGone,
+
+            // Reading the caller's body failed (it went away, sent a malformed chunked body or fell below Kestrel's minimum
+            // data rate), or writing the response to it did. Either way nothing more can be sent to it.
+            ForwarderError.RequestBodyClient or ForwarderError.ResponseBodyClient => Failure.CallerGone,
+
+            ForwarderError.ResponseBodyCanceled => new Failure(
+                StatusCodes.Status502BadGateway, _upstreamError, CloseConnection: request.UpstreamHeadersReceived),
 
             _ => new Failure(StatusCodes.Status502BadGateway, _upstreamError, CloseConnection: false),
         };
@@ -173,12 +192,7 @@ internal sealed class GatewayPipeline
         // RTE-16: before any other check.
         if (UpgradeRequests.IsUpgrade(context))
         {
-            return await DenyAsync(context, request, StatusCodes.Status400BadRequest, _upgradeNotSupported);
-        }
-
-        if (RawTargetCheck.IsRejected(context.Features.Get<IHttpRequestFeature>()?.RawTarget))
-        {
-            return await DenyAsync(context, request, StatusCodes.Status400BadRequest, _pathRejected);
+            return await DenyAsync(context, request.RequestId, StatusCodes.Status400BadRequest, _upgradeNotSupported);
         }
 
         var decisionRequest = new DecisionRequest
@@ -186,6 +200,7 @@ internal sealed class GatewayPipeline
             Host = httpRequest.Headers.Host.ToString(),
             Method = httpRequest.Method,
             Path = httpRequest.Path.Value ?? string.Empty,
+            RawPathRejected = RawTargetCheck.IsRejected(context.Features.Get<IHttpRequestFeature>()?.RawTarget),
             ContentType = Joined(httpRequest.Headers[HeaderNames.ContentType]),
             SoapAction = Joined(httpRequest.Headers[_soapActionHeader]),
             Body = body,
@@ -193,9 +208,17 @@ internal sealed class GatewayPipeline
         var authenticator = new BearerCallerAuthenticator(_validator, httpRequest.Headers);
         var decision = await _engine.DecideAsync(decisionRequest, authenticator, context.RequestAborted);
         request.Decision = decision;
+
+        var recorded = await TryRecordAsync(request, decision, context.RequestAborted);
         if (!decision.IsAllowed)
         {
-            return await DenyAsync(context, request, decision.StatusCode, decision.Reason);
+            return await DenyAsync(context, request.RequestId, decision.StatusCode, decision.Reason);
+        }
+
+        // AUD-9: fail closed.
+        if (!recorded)
+        {
+            return await DenyAsync(context, request.RequestId, StatusCodes.Status503ServiceUnavailable, _auditUnavailable);
         }
 
         var route = decision.Route ?? throw new InvalidOperationException("An allow has no route.");
@@ -203,7 +226,7 @@ internal sealed class GatewayPipeline
         // RTE-9: before anything is sent.
         if (httpRequest.ContentLength > route.MaxBodyBytes)
         {
-            return await DenyAsync(context, request, StatusCodes.Status413PayloadTooLarge, _bodyTooLarge);
+            return await DenyAsync(context, request.RequestId, StatusCodes.Status413PayloadTooLarge, _bodyTooLarge);
         }
 
         return await ForwardAsync(context, request, route, body);
@@ -250,7 +273,7 @@ internal sealed class GatewayPipeline
             return new Ending(reason);
         }
 
-        return await FailAsync(context, request, failure.StatusCode, reason);
+        return await FailAsync(context, request.RequestId, failure.StatusCode, reason);
     }
 
     private static string? Joined(StringValues values) =>
@@ -261,13 +284,25 @@ internal sealed class GatewayPipeline
             _ => string.Join(", ", values.ToArray()),
         };
 
-    private static async Task<Ending> DenyAsync(HttpContext context, GatewayRequest request, int statusCode, string reason)
+    private async Task<bool> TryRecordAsync(GatewayRequest request, Decision decision, CancellationToken cancellationToken)
     {
-        await GatewayError.WriteAsync(context, statusCode, reason, request.RequestId);
+        try
+        {
+            return await _decisions.TryRecordAsync(request, decision, cancellationToken);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<Ending> DenyAsync(HttpContext context, string requestId, int statusCode, string reason)
+    {
+        await GatewayError.WriteAsync(context, statusCode, reason, requestId);
         return new Ending(reason);
     }
 
-    private static async Task<Ending> FailAsync(HttpContext context, GatewayRequest request, int statusCode, string reason)
+    private static async Task<Ending> FailAsync(HttpContext context, string requestId, int statusCode, string reason)
     {
         if (context.Response.HasStarted)
         {
@@ -279,7 +314,7 @@ internal sealed class GatewayPipeline
         context.Response.Clear();
         try
         {
-            await GatewayError.WriteAsync(context, statusCode, reason, request.RequestId);
+            await GatewayError.WriteAsync(context, statusCode, reason, requestId);
         }
         catch (Exception) when (context.RequestAborted.IsCancellationRequested)
         {

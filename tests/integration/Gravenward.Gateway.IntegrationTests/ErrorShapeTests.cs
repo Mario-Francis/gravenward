@@ -2,21 +2,25 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Nodes;
+using Gravenward.Core.Decisions;
 using Gravenward.Gateway.IntegrationTests.Support;
+using Gravenward.Gateway.Pipeline;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: errors the gateway answers itself, through Kestrel. RTE-11, RTE-14, RTE-16, POL-7 on the raw target, NFR-2.
+// T08: errors the gateway answers itself, through Kestrel. RTE-11, RTE-14, RTE-16, POL-7 on the raw target, NFR-2,
+// AUD-9.
 public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<SamplesFixture>
 {
     private const string _soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
     private const string _permitsNamespace = "urn:gravenward:samples:legacy-permits";
 
-    // RTE-11: each reason has exactly the one shape. Upstream failures, issuer_unavailable and internal_error are
-    // checked the same way in the tests that cause them.
+    // RTE-11: each reason has exactly the one shape. Upstream failures, issuer_unavailable, internal_error and
+    // audit_unavailable are checked the same way in the tests that cause them.
     [Theory]
     [InlineData("no_route", HttpStatusCode.NotFound)]
     [InlineData("path_rejected", HttpStatusCode.BadRequest)]
@@ -93,14 +97,15 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
         GatewayErrors.AssertRaw(response, 400, "upgrade_not_supported");
     }
 
-    // POL-7: Kestrel removes dot segments before routing, so these would otherwise reach /api/x or /x.
+    // POL-7: Kestrel removes dot segments before routing, so these would otherwise reach another path on the records
+    // route (the comment gives it). The path step comes after the route is found (section 6.3), so each stays on it.
     [Theory]
-    [InlineData("/api/records/%2e%2e/x")]
-    [InlineData("/api/records/%2E%2e/%2e%2e/x")]
-    [InlineData("/api/records/../x")]
-    [InlineData("/api/records/./R-2001")]
-    [InlineData("/api/records/%252e%252e/x")]
-    [InlineData("/api/records/a%2Fb")]
+    [InlineData("/api/records/x/%2e%2e/y")] // /api/records/y
+    [InlineData("/api/records/a/b/%2E%2e/%2e%2e/x")] // /api/records/x
+    [InlineData("/api/records/x/../y")] // /api/records/y
+    [InlineData("/api/records/./R-2001")] // /api/records/R-2001
+    [InlineData("/api/records/%252e%252e/x")] // /api/records/%2e%2e/x
+    [InlineData("/api/records/a%2Fb")] // /api/records/a%2Fb
     public async Task PathTricksArePathRejected(string target)
     {
         var request = $"GET {target} HTTP/1.1\r\nHost: {SamplesFixture.RecordsHost}\r\nAuthorization: Bearer {samples.Identity.Token()}\r\n\r\n";
@@ -108,6 +113,17 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
         var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
 
         GatewayErrors.AssertRaw(response, 400, "path_rejected");
+    }
+
+    // Section 6.3: the route is found first, from the path Kestrel normalized to /api/x, which no route has.
+    [Fact]
+    public async Task DotSegmentsLeavingEveryRouteAreNoRoute()
+    {
+        var request = $"GET /api/records/%2e%2e/x HTTP/1.1\r\nHost: {SamplesFixture.RecordsHost}\r\nAuthorization: Bearer {samples.Identity.Token()}\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+
+        GatewayErrors.AssertRaw(response, 404, "no_route");
     }
 
     // NFR-2: the issuer counts as loaded but has no keys, so the token check throws inside the real pipeline.
@@ -153,6 +169,30 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
         await GatewayErrors.AssertAsync(response, HttpStatusCode.ServiceUnavailable, "issuer_unavailable", cancellationToken);
         Assert.False(response.Headers.Contains("WWW-Authenticate"));
         Assert.Equal(HttpStatusCode.OK, healthResponse.StatusCode);
+    }
+
+    // AUD-9: an allowed request whose decision entry is not accepted is refused and never reaches the older system.
+    [Fact]
+    public async Task EntryNotAcceptedIsAuditUnavailable()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var counting = await TestUpstream.StartAsync(
+            context => context.Response.WriteAsync("reached", context.RequestAborted), cancellationToken);
+        await using var gateway = await GatewayServer.StartAsync(
+            SamplesFixture.Policy(counting.Address, samples.Permits.HttpAddress),
+            samples.Identity,
+            cancellationToken,
+            configureServices: services => services.AddSingleton<IDecisionRecorder>(new RefusingRecorder()));
+        using var client = gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/health");
+
+        using var response = await client.SendAsync(request, cancellationToken);
+
+        var requestId = await GatewayErrors.AssertAsync(response, HttpStatusCode.ServiceUnavailable, "audit_unavailable", cancellationToken);
+        Assert.Equal(0, counting.Requests);
+        var outcome = await gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
+        Assert.Equal("audit_unavailable", outcome.Reason);
+        Assert.True(outcome.Decision?.IsAllowed);
     }
 
     private HttpRequestMessage RequestFor(string reason)
@@ -245,4 +285,10 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
 
     private static string Envelope(string operation) =>
         $"""<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="{_soap11}"><soap:Body>{operation}</soap:Body></soap:Envelope>""";
+
+    private sealed class RefusingRecorder : IDecisionRecorder
+    {
+        public ValueTask<bool> TryRecordAsync(GatewayRequest request, Decision decision, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(false);
+    }
 }

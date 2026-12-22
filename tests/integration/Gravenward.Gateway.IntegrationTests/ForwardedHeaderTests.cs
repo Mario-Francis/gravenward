@@ -100,10 +100,10 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
         Assert.Equal(IPAddress.Parse("203.0.113.7"), outcome.SourceIp);
     }
 
-    // RTE-19
+    // RTE-19. A parse that took short IPv4 forms would read 10.1 as 10.0.0.1.
     [Theory]
     [InlineData("203.0.113.7, not-an-address")]
-    [InlineData("203.0.113.7, 127.1")]
+    [InlineData("203.0.113.7, 10.1")]
     public async Task MalformedLastEntryGivesThePeerAsSourceIp(string forwardedFor)
     {
         var cancellationToken = TestContext.Current.CancellationToken;

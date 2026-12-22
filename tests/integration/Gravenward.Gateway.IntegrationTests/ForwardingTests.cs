@@ -89,9 +89,11 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         var token = samples.Identity.Token();
 
         using var plain = Records(HttpMethod.Get, "/api/records/echo/x", token);
-        var plainEcho = await Echo.ReadAsync(await client.SendAsync(plain, cancellationToken), cancellationToken);
+        using var plainResponse = await client.SendAsync(plain, cancellationToken);
+        var plainEcho = await Echo.ReadAsync(plainResponse, cancellationToken);
         using var forwarding = Records(HttpMethod.Get, "/api/records/echo/token/x", token);
-        var forwardingEcho = await Echo.ReadAsync(await client.SendAsync(forwarding, cancellationToken), cancellationToken);
+        using var forwardingResponse = await client.SendAsync(forwarding, cancellationToken);
+        var forwardingEcho = await Echo.ReadAsync(forwardingResponse, cancellationToken);
 
         Assert.Null(plainEcho.Header("Authorization"));
         Assert.Equal("Bearer " + token, forwardingEcho.Header("Authorization"));

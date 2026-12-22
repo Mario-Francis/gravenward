@@ -1,9 +1,7 @@
 using System.Net;
-using System.Net.Sockets;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
-using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Gravenward.Gateway.Tests.Health;
@@ -52,9 +50,8 @@ public sealed class HealthPortTests : IDisposable
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var idp = new FakeIdentityProvider("idp", _authority, _key);
-        var (main, health) = FreeLoopbackPorts();
-        await using var app = Build(idp, main, health);
-        await app.StartAsync(cancellationToken);
+        await using var host = await StartAsync(idp);
+        var (main, health) = (host.Ports[0], host.Ports[1]);
 
         var live = await GetAsync(health, "/healthz/live");
         Assert.Equal(HttpStatusCode.OK, live.Status);
@@ -79,18 +76,14 @@ public sealed class HealthPortTests : IDisposable
         var unknown = await GetAsync(health, "/api/items");
         Assert.Equal(HttpStatusCode.NotFound, unknown.Status);
         Assert.Matches(_noRoutePattern, unknown.Body);
-
-        await app.StopAsync(cancellationToken);
     }
 
     [Fact]
     public async Task UnreachableIssuerIsLiveButNotReady()
     {
-        var cancellationToken = TestContext.Current.CancellationToken;
         var idp = new FakeIdentityProvider("idp", _authority, _key) { Unreachable = true };
-        var (main, health) = FreeLoopbackPorts();
-        await using var app = Build(idp, main, health);
-        await app.StartAsync(cancellationToken);
+        await using var host = await StartAsync(idp);
+        var health = host.Ports[1];
 
         var live = await GetAsync(health, "/healthz/live");
         var ready = await GetAsync(health, "/healthz/ready");
@@ -98,31 +91,24 @@ public sealed class HealthPortTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, live.Status);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.Status);
         Assert.Equal("""{"status":"not_ready"}""", ready.Body);
-
-        await app.StopAsync(cancellationToken);
     }
 
-    private static WebApplication Build(FakeIdentityProvider idp, int mainPort, int healthPort)
-    {
-        var settings = new GatewaySettings(
-            GatewaySettings.DefaultClockSkewSeconds,
-            allowHttpIssuers: false,
-            new IPEndPoint(IPAddress.Loopback, mainPort),
-            new IPEndPoint(IPAddress.Loopback, healthPort),
-            []);
-        IssuerDocumentRetrieverFactory retrievers = _ => idp;
-        return GatewayHost.Build(_policy, settings, services => services.AddSingleton(retrievers));
-    }
-
-    // Bound together so the two differ; released just before the gateway binds them.
-    private static (int Main, int Health) FreeLoopbackPorts()
-    {
-        using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        first.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        second.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        return (((IPEndPoint)first.LocalEndPoint!).Port, ((IPEndPoint)second.LocalEndPoint!).Port);
-    }
+    // Ports[0] is the main port, Ports[1] the health port.
+    private static Task<LoopbackHost> StartAsync(FakeIdentityProvider idp) =>
+        LoopbackHost.StartAsync(
+            2,
+            ports =>
+            {
+                var settings = new GatewaySettings(
+                    GatewaySettings.DefaultClockSkewSeconds,
+                    allowHttpIssuers: false,
+                    new IPEndPoint(IPAddress.Loopback, ports[0]),
+                    new IPEndPoint(IPAddress.Loopback, ports[1]),
+                    []);
+                IssuerDocumentRetrieverFactory retrievers = _ => idp;
+                return GatewayHost.Build(_policy, settings, services => services.AddSingleton(retrievers));
+            },
+            TestContext.Current.CancellationToken);
 
     private static Uri Url(int port, string path) => new($"http://127.0.0.1:{port}{path}");
 

@@ -7,8 +7,10 @@ using Microsoft.AspNetCore.Http;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: RTE-8 and RTE-17 with timeout_seconds: 1. Slow headers give 504; a body that stalls after the headers closes the
-// caller's connection. The completion entry itself comes in T13; here the outcome it is written from is checked.
+// T08: RTE-8 and RTE-17. Slow headers give 504; a body that stalls after the headers closes the caller's connection. The
+// completion entry itself comes in T13; here the outcome it is written from is checked. The records route's 3 s leaves room
+// on both sides on a slow machine: a 100 ms answer is in time, and a 6 s one is cut off well before it comes. The stalling
+// route's is 2 s, as that test waits for all of it.
 public sealed class UpstreamTimeoutTests : IAsyncLifetime
 {
     private readonly TestIdentity _identity = new();
@@ -31,14 +33,14 @@ public sealed class UpstreamTimeoutTests : IAsyncLifetime
                 match: { path_prefix: /api/records }
                 upstream: {{_records.Address}}
                 protocol: http
-                timeout_seconds: 1
+                timeout_seconds: 3
                 rules:
                   - { id: records-read, effect: allow, path: /api/records/**, require: { scopes: [records.read] } }
               - id: stalling
                 match: { path_prefix: /stall }
                 upstream: {{_stalling.Address}}
                 protocol: http
-                timeout_seconds: 1
+                timeout_seconds: 2
                 rules:
                   - { id: stall-read, effect: allow, path: /stall/**, require: { scopes: [records.read] } }
             """;
@@ -72,24 +74,27 @@ public sealed class UpstreamTimeoutTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = Gateway.CreateClient();
-        using var request = Get("/api/records/slow?delay_ms=3000");
+        using var request = Get("/api/records/slow?delay_ms=6000");
         var stopwatch = Stopwatch.StartNew();
 
         using var response = await client.SendAsync(request, cancellationToken);
 
         var requestId = await GatewayErrors.AssertAsync(response, HttpStatusCode.GatewayTimeout, "upstream_timeout", cancellationToken);
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(2900), "the gateway waited for the slow response");
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(5500), "the gateway waited for the slow response");
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("upstream_timeout", outcome.Reason);
         Assert.Null(outcome.UpstreamStatus);
     }
 
-    // The same route answers in time.
+    // The same route answers in time. The first request also opens the connection to the older system, so it is not
+    // the one measured against the timeout.
     [Fact]
     public async Task FastEnoughIsForwarded()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = Gateway.CreateClient();
+        using var warmUp = Get("/api/records/slow?delay_ms=0");
+        using var warmUpResponse = await client.SendAsync(warmUp, cancellationToken);
         using var request = Get("/api/records/slow?delay_ms=100");
 
         using var response = await client.SendAsync(request, cancellationToken);

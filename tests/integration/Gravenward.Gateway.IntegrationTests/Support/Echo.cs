@@ -82,12 +82,15 @@ internal static partial class GatewayErrors
         return requestId;
     }
 
+    /// <summary>As <see cref="AssertAsync"/>, and fails on a repeated <c>X-Request-Id</c> or <c>WWW-Authenticate</c>.</summary>
     public static void AssertRaw(RawResponse response, int status, string reason)
     {
         Assert.Equal(status, response.StatusCode);
-        Assert.Equal("application/json; charset=utf-8", response.Headers["Content-Type"]);
-        var requestId = response.Headers["X-Request-Id"];
+        Assert.Equal("application/json; charset=utf-8", response.Header("Content-Type"));
+        var requestId = response.Header("X-Request-Id");
+        Assert.NotNull(requestId);
         Assert.Matches(Ulid(), requestId);
+        Assert.Equal(status == 401 ? "Bearer" : null, response.Header("WWW-Authenticate"));
         Assert.Equal($$"""{"error":"{{reason}}","request_id":"{{requestId}}"}""", response.Body);
     }
 

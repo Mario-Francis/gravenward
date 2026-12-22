@@ -13,10 +13,10 @@ internal sealed class RequestOutcome
 
     public required string RequestId { get; init; }
 
-    /// <summary>RTE-6, RTE-19. Null only when the peer address is unknown.</summary>
+    /// <summary>RTE-6, RTE-19. Null when the peer address is unknown, or a fault came before it was worked out (NFR-2).</summary>
     public required IPAddress? SourceIp { get; init; }
 
-    /// <summary>Null when the request was refused before the decision engine ran (RTE-16, POL-7 on the raw target).</summary>
+    /// <summary>Null when the request was refused before the decision engine ran (RTE-16, or a fault in the steps before it).</summary>
     public required Decision? Decision { get; init; }
 
     /// <summary>

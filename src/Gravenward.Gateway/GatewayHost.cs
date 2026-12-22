@@ -17,15 +17,24 @@ internal static class GatewayHost
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(settings);
 
-        // No command-line arguments: settings come from environment variables only (OPS-1). A fixed environment name
-        // keeps ASP.NET Core's developer exception page out; the pipeline answers its own faults (NFR-2).
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
+        // A fixed environment name keeps ASP.NET Core's developer exception page out; the pipeline answers its own faults
+        // (NFR-2). Both it and the content root are set here so that no ASPNETCORE_ or DOTNET_ variable can choose them.
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = AppContext.BaseDirectory,
+            EnvironmentName = Environments.Production,
+        });
+
+        // OPS-1: gateway settings come from GatewaySettings only. The builder has already loaded appsettings files and
+        // every environment variable into its configuration, where Kestrel would add endpoints from Kestrel__Endpoints__*,
+        // logging would take levels from Logging__* and the forwarded headers filter could be switched on.
+        builder.Configuration.Sources.Clear();
 
         // The framework's request lines include the query string, and the forwarder's include the upstream URL with it.
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("Yarp", LogLevel.Warning);
 
-        // Endpoints set in code take the place of ASPNETCORE_URLS.
+        // The only endpoints: with the configuration empty there are no URLs or Kestrel endpoints from anywhere else.
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.AddServerHeader = false;
@@ -60,6 +69,7 @@ internal static class GatewayHost
         services.TryAddSingleton(_ => new UpstreamClients(policy));
         services.TryAddSingleton<GatewayTransformer>();
         services.TryAddSingleton<IRequestOutcomeSink, NoRequestOutcomes>();
+        services.TryAddSingleton<IDecisionRecorder, NoDecisionRecorder>();
         services.TryAddSingleton<RequestIdGenerator>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());
         services.TryAddSingleton<HealthEndpoints>();

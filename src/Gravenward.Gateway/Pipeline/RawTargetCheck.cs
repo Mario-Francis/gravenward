@@ -5,8 +5,9 @@ namespace Gravenward.Gateway.Pipeline;
 
 /// <summary>
 /// POL-7 on the request target as received. Kestrel decodes the path and then removes dot segments, so
-/// <c>/a/%2e%2e/admin</c> reaches <see cref="HttpRequest.Path"/> as <c>/admin</c>; this check sees the dots first. It is in
-/// addition to <see cref="Core.Paths.PathCheck"/>, which the decision engine runs on the decoded path.
+/// <c>/a/%2e%2e/admin</c> reaches <see cref="HttpRequest.Path"/> as <c>/admin</c>; this check sees the dots first. Its
+/// result goes to the decision engine, which denies at the path step (section 6.3 step 2) together with
+/// <see cref="Core.Paths.PathCheck"/> on the decoded path.
 /// </summary>
 internal static class RawTargetCheck
 {
