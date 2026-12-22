@@ -63,6 +63,10 @@ public sealed class SamplesFixture : IAsyncLifetime
             protocol: http
             forward_token: true
             rules:
+              - id: token-public
+                effect: allow
+                path: /api/records/echo/token/public
+                public: true
               - id: token-read
                 effect: allow
                 path: /api/records/echo/token/**

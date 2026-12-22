@@ -70,13 +70,84 @@ public sealed class SoapActionTests
         AssertOperation("GetPermit", SoapVersion.Soap12, result);
     }
 
-    [Fact]
-    public async Task TwoActionParametersAndOneWrongIsDenied()
+    // Draft 10: an older system might read either of two actions, so two are refused even when both match.
+    [Theory]
+    [InlineData("application/soap+xml; action=\"urn:x/DeletePermit\"; action=\"urn:x/GetPermit\"")]
+    [InlineData("application/soap+xml; action=\"urn:x/GetPermit\"; action=\"urn:x/GetPermit\"")]
+    [InlineData("application/soap+xml; action=\"\"; action=\"urn:x/GetPermit\"")]
+    [InlineData("application/soap+xml; action=urn:x/DeletePermit; charset=utf-8; ACTION=urn:x/GetPermit")]
+    public async Task TwoActionParametersAreInvalidSoapRequest(string contentType)
     {
-        var result = await ReadAsync(
-            Envelope12(GetPermit), "application/soap+xml; action=\"urn:x/GetPermit\"; action=\"urn:x/DeletePermit\"");
+        var result = await ReadAsync(Envelope12(GetPermit), contentType);
 
-        AssertOutcome(SoapReadOutcome.ActionMismatch, result);
+        AssertOutcome(SoapReadOutcome.InvalidSoapRequest, result);
+    }
+
+    // A reader that splits Content-Type at commas could find a second action in an unquoted value.
+    [Theory]
+    [InlineData("application/soap+xml; action=urn:x/DeletePermit,urn:x/GetPermit")]
+    [InlineData("application/soap+xml; action=urn:x/GetPermit, application/soap+xml; action=urn:x/DeletePermit")]
+    [InlineData("application/soap+xml; action=\"urn:x/GetPermit\", application/soap+xml")]
+    [InlineData("application/soap+xml; charset=utf-8, action=urn:x/DeletePermit")]
+    [InlineData("application/soap+xml; x, action=urn:x/DeletePermit; action=urn:x/GetPermit")]
+    [InlineData("application/soap+xml; x, action=urn:x/GetPermit")]
+    public async Task CommaOutsideQuotesInContentTypeIsInvalidSoapRequest(string contentType)
+    {
+        var result = await ReadAsync(Envelope12(GetPermit), contentType);
+
+        AssertOutcome(SoapReadOutcome.InvalidSoapRequest, result);
+    }
+
+    [Fact]
+    public async Task QuotedActionParameterMayHoldAComma()
+    {
+        var result = await ReadAsync(Envelope12(GetPermit), "application/soap+xml; action=\"urn:a,b/GetPermit\"");
+
+        AssertOperation("GetPermit", SoapVersion.Soap12, result);
+    }
+
+    // Draft 10: a SOAPAction value holding more than one action. The last one matching the Body changes nothing.
+    [Theory]
+    [InlineData("\"urn:x/DeletePermit\", \"urn:x/GetPermit\"")]
+    [InlineData("\"urn:x/DeletePermit\",\"urn:x/GetPermit\"")]
+    [InlineData("\"urn:x/GetPermit\", \"urn:x/GetPermit\"")]
+    [InlineData("\"\", \"urn:x/GetPermit\"")]
+    [InlineData("\"urn:x/DeletePermit\" \"urn:x/GetPermit\"")]
+    [InlineData("urn:x/DeletePermit, urn:x/GetPermit")]
+    [InlineData("urn:x/DeletePermit,urn:x/GetPermit")]
+    [InlineData("\"urn:x/DeletePermit\", urn:x/GetPermit")]
+    [InlineData("urn:x/DeletePermit, \"urn:x/GetPermit\"")]
+    [InlineData("\"urn:x/DeletePermit, urn:x/GetPermit")]
+    [InlineData("urn:x/GetPermit,")]
+    [InlineData(", urn:x/GetPermit")]
+    [InlineData("\"urn:x/Delete\\\"Permit/GetPermit\"")]
+    public async Task SoapActionWithSeveralActionsIsInvalidSoapRequest(string soapAction)
+    {
+        var result = await ReadAsync(Envelope11(GetPermit), soapAction: soapAction);
+
+        AssertOutcome(SoapReadOutcome.InvalidSoapRequest, result);
+        Assert.Equal(SoapVersion.Soap11, result.Version);
+    }
+
+    // Commas inside one quoted value are part of the URI.
+    [Theory]
+    [InlineData("\"urn:a,b/GetPermit\"")]
+    [InlineData("  \"urn:a, b#GetPermit\"  ")]
+    [InlineData("\",/GetPermit\"")]
+    public async Task QuotedSoapActionMayHoldAComma(string soapAction)
+    {
+        var result = await ReadAsync(Envelope11(GetPermit), soapAction: soapAction);
+
+        AssertOperation("GetPermit", SoapVersion.Soap11, result);
+    }
+
+    // Like the other header checks, made before the body is read.
+    [Fact]
+    public async Task SeveralActionsAreRefusedBeforeTheBody()
+    {
+        var result = await ReadAsync(Envelope11(GetPermit)[..^5], soapAction: "\"urn:x/GetPermit\", \"urn:x/GetPermit\"");
+
+        AssertOutcome(SoapReadOutcome.InvalidSoapRequest, result);
     }
 
     [Theory]

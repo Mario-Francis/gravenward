@@ -9,18 +9,20 @@ internal sealed class SoapContentType
     private const string _soap12MediaType = "application/soap+xml";
     private const string _xopMediaType = "application/xop+xml";
 
-    private SoapContentType(SoapVersion version, string[] actions)
+    private SoapContentType(SoapVersion version, string? action)
     {
         Version = version;
-        Actions = actions;
+        Action = action;
     }
 
     public SoapVersion Version { get; }
 
-    public string[] Actions { get; }
+    // The action parameter as written, quotes removed; null when there is none.
+    public string? Action { get; }
 
-    // False means 400 invalid_soap_request: missing, multipart, MTOM, another media type, or parameters that cannot be
-    // parsed. Rejecting what cannot be parsed keeps a hidden action parameter from going unchecked.
+    // False means 400 invalid_soap_request: missing, multipart, MTOM, another media type, parameters that cannot be
+    // parsed, or more than one action parameter. Rejecting what cannot be parsed keeps a hidden action parameter from
+    // going unchecked, and an older system that reads only one of two actions could read the other one.
     public static bool TryParse(string? value, [NotNullWhen(true)] out SoapContentType? result)
     {
         result = null;
@@ -46,19 +48,20 @@ internal sealed class SoapContentType
             return false;
         }
 
-        var actions = new List<string>();
-        if (separator >= 0 && !TryReadParameters(value, separator, actions))
+        string? action = null;
+        if (separator >= 0 && !TryReadParameters(value, separator, out action))
         {
             return false;
         }
 
-        result = new SoapContentType(version, actions.ToArray());
+        result = new SoapContentType(version, action);
         return true;
     }
 
     // At the start of each pass, position is at a ';' or at the end of the text.
-    private static bool TryReadParameters(string text, int position, List<string> actions)
+    private static bool TryReadParameters(string text, int position, out string? action)
     {
+        action = null;
         while (position < text.Length)
         {
             position = SkipSpaces(text, position + 1);
@@ -78,8 +81,10 @@ internal sealed class SoapContentType
                 return false;
             }
 
+            // A comma outside quotes, here or in an unquoted value, would let a reader that splits Content-Type as a list
+            // find a second action.
             var name = text[nameStart..position].Trim();
-            if (name.Length == 0)
+            if (name.Length == 0 || name.Contains(',', StringComparison.Ordinal))
             {
                 return false;
             }
@@ -108,6 +113,10 @@ internal sealed class SoapContentType
                 }
 
                 parameterValue = text[valueStart..position].Trim();
+                if (parameterValue.Contains(',', StringComparison.Ordinal))
+                {
+                    return false;
+                }
             }
 
             // RFC 2231 extended names (action*=..., action*0=...) could carry an action that is never checked.
@@ -124,7 +133,12 @@ internal sealed class SoapContentType
 
             if (name.Equals("action", StringComparison.OrdinalIgnoreCase))
             {
-                actions.Add(parameterValue);
+                if (action is not null)
+                {
+                    return false;
+                }
+
+                action = parameterValue;
             }
         }
 

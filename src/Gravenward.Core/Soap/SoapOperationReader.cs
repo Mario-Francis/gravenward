@@ -4,9 +4,10 @@ using System.Xml;
 namespace Gravenward.Core.Soap;
 
 // POL-6: finds the SOAP operation, the local name of the single child element of the Body, with a forward-only
-// reader. The whole body is read before deciding, so that when a request has several problems the outcome is the
-// first of: BodyTooLarge, InvalidXml, InvalidSoapRequest, OperationUnknown, ActionMismatch. Errors other than
-// malformed XML are not caught; the decision engine turns them into a deny (NFR-2).
+// reader. The method, Content-Type and SOAPAction are checked first, without reading the body. After that the whole
+// body is read before deciding, so that when a request has several problems the outcome is the first of: BodyTooLarge,
+// InvalidXml, InvalidSoapRequest, OperationUnknown, ActionMismatch. Errors other than malformed XML are not caught; the
+// decision engine turns them into a deny (NFR-2).
 public static class SoapOperationReader
 {
     private const string _post = "POST";
@@ -46,6 +47,11 @@ public static class SoapOperationReader
         }
 
         var version = parsedContentType.Version;
+        if (HoldsSeveralActions(soapActionHeader))
+        {
+            return SoapReadResult.Failure(SoapReadOutcome.InvalidSoapRequest, version);
+        }
+
         await using var limited = new LimitedReadStream(body, maxBodyBytes, cancellationToken);
         var (outcome, operation, wsaAction) = await ReadEnvelopeAsync(limited, version);
 
@@ -61,17 +67,11 @@ public static class SoapOperationReader
             return SoapReadResult.Failure(outcome, version);
         }
 
-        if (!ActionMatches(soapActionHeader, operation) || !ActionMatches(wsaAction, operation))
+        if (!ActionMatches(soapActionHeader, operation)
+            || !ActionMatches(parsedContentType.Action, operation)
+            || !ActionMatches(wsaAction, operation))
         {
             return SoapReadResult.Failure(SoapReadOutcome.ActionMismatch, version);
-        }
-
-        foreach (var action in parsedContentType.Actions)
-        {
-            if (!ActionMatches(action, operation))
-            {
-                return SoapReadResult.Failure(SoapReadOutcome.ActionMismatch, version);
-            }
         }
 
         return SoapReadResult.Success(version, operation);
@@ -217,6 +217,26 @@ public static class SoapOperationReader
         }
 
         return true;
+    }
+
+    // A SOAPAction value is one action when, trimmed, it is one quoted string with no quote inside (commas inside are
+    // part of the URI: "urn:a,b/Get" is one action), or it is unquoted with no comma. Anything else, such as "a", "b" or
+    // a,b, could be read as a list by the older system. An escaped quote inside is refused too, as not every reader
+    // honours the escape.
+    private static bool HoldsSeveralActions(string? soapAction)
+    {
+        if (soapAction is null)
+        {
+            return false;
+        }
+
+        var value = soapAction.AsSpan().Trim();
+        if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+        {
+            return value[1..^1].Contains('"');
+        }
+
+        return value.Contains(',');
     }
 
     // Case-sensitive, like soap_operation in rules (6.2).

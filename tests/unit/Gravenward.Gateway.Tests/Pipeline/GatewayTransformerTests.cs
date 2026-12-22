@@ -39,6 +39,10 @@ public sealed class GatewayTransformerTests
                 effect: allow
                 path: /token/**
                 require: { roles: [reader] }
+              - id: token-open
+                effect: allow
+                path: /token/public
+                public: true
         """,
         "test-policy.yaml");
 
@@ -64,6 +68,56 @@ public sealed class GatewayTransformerTests
         }
 
         Assert.Equal("kept", Value(proxyRequest, "X-Custom"));
+    }
+
+    // RTE-3 (Draft 10): the whole list, whether or not YARP's own list covers a name. HttpClient takes no
+    // Proxy-Authenticate or Alt-Svc on a request at all, so those two rows only show that removing them does not fail.
+    [Theory]
+    [InlineData("Connection")]
+    [InlineData("Keep-Alive")]
+    [InlineData("Transfer-Encoding")]
+    [InlineData("Upgrade")]
+    [InlineData("TE")]
+    [InlineData("Trailer")]
+    [InlineData("Proxy-Authorization")]
+    [InlineData("Proxy-Authenticate")]
+    [InlineData("Proxy-Connection")]
+    [InlineData("Proxy-Authentication-Info")]
+    [InlineData("Proxy-Features")]
+    [InlineData("Proxy-Instruction")]
+    [InlineData("Security-Scheme")]
+    [InlineData("ALPN")]
+    [InlineData("Close")]
+    [InlineData("HTTP2-Settings")]
+    [InlineData("Upgrade-Insecure-Requests")]
+    [InlineData("Alt-Svc")]
+    public async Task ListedHeaderAddedAfterTheBaseCopyIsRemoved(string name)
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        var proxyRequest = new HttpRequestMessage(HttpMethod.Get, new Uri("http://upstream.internal:8080/plain/x"));
+        proxyRequest.Headers.TryAddWithoutValidation(name, "1");
+
+        GatewayTransformer.Apply(
+            context.Request, proxyRequest, context.Features.Get<GatewayRequest>()!, forwardToken: false, Signed("user-1", "client-1"));
+
+        Assert.False(Has(proxyRequest, name), name);
+    }
+
+    [Fact]
+    public async Task ConnectionCannotRemoveTheGatewaysOwnHeaders()
+    {
+        var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
+        context.Request.Headers.Connection =
+            "X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host, X-Gravenward-Request-Id, X-Gravenward-Subject, Host";
+        context.Request.Headers["X-Forwarded-For"] = "1.2.3.4";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.Equal("10.0.0.5", Value(proxyRequest, "X-Forwarded-For"));
+        Assert.Equal("http", Value(proxyRequest, "X-Forwarded-Proto"));
+        Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
+        Assert.Equal(_requestId, Value(proxyRequest, "X-Gravenward-Request-Id"));
+        Assert.Equal("user-1", Value(proxyRequest, "X-Gravenward-Subject"));
     }
 
     [Fact]
@@ -98,6 +152,19 @@ public sealed class GatewayTransformerTests
         var proxyRequest = await TransformAsync(context);
 
         Assert.Equal("Bearer abc.def.ghi", Value(proxyRequest, "Authorization"));
+    }
+
+    // RTE-4, IDN-7
+    [Fact]
+    public async Task PublicRequestNeverForwardsAuthorizationEvenWithForwardToken()
+    {
+        var context = await AllowedContextAsync("/token/public", Signed("user-1", "client-1"));
+        context.Request.Headers.Authorization = "Bearer abc.def.ghi";
+
+        var proxyRequest = await TransformAsync(context);
+
+        Assert.True(context.Features.Get<GatewayRequest>()!.Decision!.Caller!.IsAnonymous);
+        Assert.False(Has(proxyRequest, "Authorization"));
     }
 
     [Fact]

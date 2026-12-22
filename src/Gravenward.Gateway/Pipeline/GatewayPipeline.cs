@@ -195,14 +195,18 @@ internal sealed class GatewayPipeline
             return await DenyAsync(context, request.RequestId, StatusCodes.Status400BadRequest, _upgradeNotSupported);
         }
 
+        var contentType = httpRequest.Headers[HeaderNames.ContentType];
+        var soapAction = httpRequest.Headers[_soapActionHeader];
         var decisionRequest = new DecisionRequest
         {
             Host = httpRequest.Headers.Host.ToString(),
             Method = httpRequest.Method,
             Path = httpRequest.Path.Value ?? string.Empty,
             RawPathRejected = RawTargetCheck.IsRejected(context.Features.Get<IHttpRequestFeature>()?.RawTarget),
-            ContentType = Joined(httpRequest.Headers[HeaderNames.ContentType]),
-            SoapAction = Joined(httpRequest.Headers[_soapActionHeader]),
+            ContentType = Joined(contentType),
+            ContentTypeLines = contentType.Count,
+            SoapAction = Joined(soapAction),
+            SoapActionLines = soapAction.Count,
             Body = body,
         };
         var authenticator = new BearerCallerAuthenticator(_validator, httpRequest.Headers);

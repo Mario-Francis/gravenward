@@ -7,7 +7,8 @@ using Gravenward.Gateway.IntegrationTests.Support;
 namespace Gravenward.Gateway.IntegrationTests;
 
 // T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5, RTE-10, RTE-12, RTE-13, RTE-15, a
-// token with no subject, and a SOAP body read for the decision and still forwarded unchanged (RTE-9, POL-6).
+// token with no subject, and a SOAP body read for the decision and still forwarded unchanged (RTE-9, POL-6). Repeated
+// SOAP headers are in SoapHeaderTests.
 public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<SamplesFixture>
 {
     private const string _soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -80,6 +81,70 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         }
     }
 
+    // RTE-3 (Draft 10): each listed header the caller sends is absent at the echo. Sent raw, because HttpClient will not
+    // send several of them. Upgrade is left out, as RTE-16 refuses it before forwarding; so is Transfer-Encoding, as a
+    // chunked caller body goes on chunked by the gateway's own hop. The unit tests remove both from a forwarded request.
+    // Connection: close is needed to read the chunked echo to the end.
+    [Fact]
+    public async Task EachListedHopByHopHeaderIsRemoved()
+    {
+        var request =
+            "GET /api/records/echo/hop HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "Connection: close, X-Hop\r\n"
+            + "X-Hop: secret\r\n"
+            + "Keep-Alive: timeout=5\r\n"
+            + "TE: trailers\r\n"
+            + "Trailer: X-Checksum\r\n"
+            + "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"
+            + "Proxy-Authenticate: Basic realm=\"x\"\r\n"
+            + "Proxy-Connection: keep-alive\r\n"
+            + "Proxy-Authentication-Info: nextnonce=\"abc\"\r\n"
+            + "Proxy-Features: x\r\n"
+            + "Proxy-Instruction: x\r\n"
+            + "Security-Scheme: S-HTTP/1.1\r\n"
+            + "ALPN: h2\r\n"
+            + "Close: true\r\n"
+            + "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n"
+            + "Upgrade-Insecure-Requests: 1\r\n"
+            + "Alt-Svc: h2=\":443\"\r\n"
+            + "X-Custom: kept\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("kept", echo.Header("X-Custom"));
+        string[] removed =
+        [
+            "Connection", "X-Hop", "Keep-Alive", "TE", "Trailer", "Proxy-Authorization", "Proxy-Authenticate",
+            "Proxy-Connection", "Proxy-Authentication-Info", "Proxy-Features", "Proxy-Instruction", "Security-Scheme", "ALPN",
+            "Close", "HTTP2-Settings", "Upgrade-Insecure-Requests", "Alt-Svc", "Transfer-Encoding", "Upgrade",
+        ];
+        foreach (var name in removed)
+        {
+            Assert.False(echo.Headers.ContainsKey(name), name);
+        }
+    }
+
+    // RTE-3 (Draft 10): headers named in Connection go before the gateway sets its own, so only the caller's goes.
+    [Fact]
+    public async Task ConnectionNamingXForwardedForKeepsTheGatewaysValue()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var client = samples.Gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/echo/x", samples.Identity.Token());
+        request.Headers.Connection.Add("X-Forwarded-For");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", "1.2.3.4");
+
+        using var response = await client.SendAsync(request, cancellationToken);
+        var echo = await Echo.ReadAsync(response, cancellationToken);
+
+        Assert.Equal("127.0.0.1", echo.Header("X-Forwarded-For"));
+        Assert.Equal("http", echo.Header("X-Forwarded-Proto"));
+        Assert.Equal(SamplesFixture.RecordsHost, echo.Header("X-Forwarded-Host"));
+    }
+
     // RTE-4
     [Fact]
     public async Task AuthorizationIsRemovedUnlessTheRouteForwardsIt()
@@ -97,6 +162,23 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
 
         Assert.Null(plainEcho.Header("Authorization"));
         Assert.Equal("Bearer " + token, forwardingEcho.Header("Authorization"));
+    }
+
+    // RTE-4 (Draft 10), IDN-7: the token on a public request was never checked, so it is not passed on.
+    [Fact]
+    public async Task PublicRequestNeverForwardsAuthorizationEvenWithForwardToken()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var client = samples.Gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/echo/token/public", samples.Identity.Token());
+
+        using var response = await client.SendAsync(request, cancellationToken);
+        var echo = await Echo.ReadAsync(response, cancellationToken);
+
+        Assert.Null(echo.Header("Authorization"));
+        var outcome = await samples.Gateway.Outcomes.WaitForAsync(echo.Header("X-Gravenward-Request-Id")!, cancellationToken);
+        Assert.Equal("token-public", outcome.Decision?.Rule?.Id);
+        Assert.True(outcome.Decision?.Caller?.IsAnonymous);
     }
 
     // RTE-5

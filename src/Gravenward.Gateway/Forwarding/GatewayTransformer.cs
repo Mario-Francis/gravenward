@@ -8,12 +8,15 @@ using Yarp.ReverseProxy.Forwarder;
 namespace Gravenward.Gateway.Forwarding;
 
 /// <summary>
-/// The header rules for an allowed request (RTE-3 to RTE-6, RTE-12, RTE-13, RTE-19). Everything else, including the
-/// caller's <c>X-Request-Id</c> and <c>traceparent</c>, is copied by the base class unchanged.
+/// The header rules for an allowed request (RTE-3 to RTE-6, RTE-12, RTE-13, RTE-19). The base class copies the caller's
+/// headers. This removes the hop-by-hop ones, any named in <c>Connection</c>, <c>Authorization</c> unless the route
+/// forwards it and the caller signed in, <c>X-Gravenward-*</c> and the forwarded headers, and only then sets the
+/// gateway's own. The caller's other headers, such as <c>X-Request-Id</c> and <c>traceparent</c>, are passed on.
 /// </summary>
 internal sealed class GatewayTransformer : HttpTransformer
 {
-    // RTE-3, plus Proxy-Connection, which some clients still send.
+    // RTE-3's whole list. YARP 2.3 already skips all but Trailer (and puts back TE: trailers from an HTTP/2 caller), but
+    // the requirement should not rest on its internal list.
     private static readonly string[] _hopByHop =
     [
         HeaderNames.Connection,
@@ -25,6 +28,15 @@ internal sealed class GatewayTransformer : HttpTransformer
         HeaderNames.ProxyAuthorization,
         HeaderNames.ProxyAuthenticate,
         HeaderNames.ProxyConnection,
+        "Proxy-Authentication-Info",
+        "Proxy-Features",
+        "Proxy-Instruction",
+        "Security-Scheme",
+        "ALPN",
+        "Close",
+        "HTTP2-Settings",
+        HeaderNames.UpgradeInsecureRequests,
+        HeaderNames.AltSvc,
     ];
 
     // Headers that HttpClient keeps on the content rather than on the request.
@@ -90,32 +102,40 @@ internal sealed class GatewayTransformer : HttpTransformer
     {
         var headers = proxyRequest.Headers;
 
-        // RTE-12: with no Host header, HttpClient sends the upstream URI's authority.
-        headers.Host = null;
-
-        // RTE-3: headers the caller names in Connection are hop-by-hop too.
-        foreach (var name in request.Headers.GetCommaSeparatedValues(HeaderNames.Connection))
-        {
-            Remove(proxyRequest, name.Trim());
-        }
-
+        // RTE-3. Every removal comes before the gateway sets its own headers, so Connection: X-Forwarded-For removes only
+        // the caller's value.
         foreach (var name in _hopByHop)
         {
             Remove(proxyRequest, name);
         }
 
-        // RTE-4
-        if (!forwardToken)
+        foreach (var name in request.Headers.GetCommaSeparatedValues(HeaderNames.Connection))
+        {
+            Remove(proxyRequest, name.Trim());
+        }
+
+        // RTE-4, IDN-7: a public request's token was never checked.
+        if (!forwardToken || caller.IsAnonymous)
         {
             headers.Authorization = null;
         }
 
-        // RTE-5, RTE-13
+        // RTE-5
         foreach (var name in GravenwardHeaderNames(proxyRequest))
         {
             Remove(proxyRequest, name);
         }
 
+        // RTE-6, RTE-19
+        Remove(proxyRequest, ForwardedHeaders.ForwardedHeader);
+        Remove(proxyRequest, ForwardedHeaders.ForHeader);
+        Remove(proxyRequest, ForwardedHeaders.ProtoHeader);
+        Remove(proxyRequest, ForwardedHeaders.HostHeader);
+
+        // RTE-12: with no Host header, HttpClient sends the upstream URI's authority.
+        headers.Host = null;
+
+        // RTE-5, RTE-13
         headers.TryAddWithoutValidation(IdentityHeaders.RequestId, gatewayRequest.RequestId);
         if (!caller.IsAnonymous)
         {
@@ -124,10 +144,6 @@ internal sealed class GatewayTransformer : HttpTransformer
         }
 
         // RTE-6, RTE-19
-        Remove(proxyRequest, ForwardedHeaders.ForwardedHeader);
-        Remove(proxyRequest, ForwardedHeaders.ForHeader);
-        Remove(proxyRequest, ForwardedHeaders.ProtoHeader);
-        Remove(proxyRequest, ForwardedHeaders.HostHeader);
         var forwarded = gatewayRequest.Forwarded;
         AddIfPresent(headers, ForwardedHeaders.ForHeader, forwarded.For);
         AddIfPresent(headers, ForwardedHeaders.ProtoHeader, forwarded.Proto);

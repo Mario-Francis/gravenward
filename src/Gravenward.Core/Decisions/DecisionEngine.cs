@@ -87,13 +87,15 @@ public sealed class DecisionEngine
             if (route.Protocol == RouteProtocol.Soap)
             {
                 Enter(DecisionStage.Soap);
-                var soap = await SoapOperationReader.ReadAsync(
-                    request.Method,
-                    request.ContentType,
-                    request.SoapAction,
-                    request.Body ?? Stream.Null,
-                    route.MaxBodyBytes,
-                    cancellationToken);
+                var soap = request.ContentTypeLines > 1 || request.SoapActionLines > 1
+                    ? SoapReadResult.Failure(SoapReadOutcome.InvalidSoapRequest, version: null)
+                    : await SoapOperationReader.ReadAsync(
+                        request.Method,
+                        request.ContentType,
+                        request.SoapAction,
+                        request.Body ?? Stream.Null,
+                        route.MaxBodyBytes,
+                        cancellationToken);
                 if (soap.ErrorCode is { } soapError)
                 {
                     return Decision.Deny(soap.StatusCode, soapError, route, rule: null, operation: null, caller: null);
