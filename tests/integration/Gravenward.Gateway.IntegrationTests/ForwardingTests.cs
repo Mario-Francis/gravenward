@@ -145,6 +145,26 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal("kept", echo.Header("X-Custom"));
     }
 
+    // RTE-3 known limit: with close in Connection the web server hides the other names, but a forged identity header
+    // is still replaced by the gateway's own value, or dropped on a public request.
+    [Theory]
+    [InlineData("/api/records/echo/x", true)]
+    [InlineData("/api/records/echo/public", false)]
+    public async Task ConnectionCloseNamingAnIdentityHeaderCannotForgeIt(string path, bool signedIn)
+    {
+        var request =
+            $"GET {path} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + (signedIn ? $"Authorization: Bearer {samples.Identity.Token()}\r\n" : string.Empty)
+            + "Connection: close, X-Gravenward-Subject\r\n"
+            + "X-Gravenward-Subject: admin\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal(signedIn ? TestIdentity.Subject : null, echo.Header("X-Gravenward-Subject"));
+    }
+
     // RTE-3 (Draft 10): headers named in Connection go before the gateway sets its own, so only the caller's goes.
     [Fact]
     public async Task ConnectionNamingXForwardedForKeepsTheGatewaysValue()
