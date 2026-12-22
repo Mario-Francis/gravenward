@@ -173,7 +173,8 @@ public static class PermitsApp
                 chain.ImportFromPemFile(settings.CertificatePath);
                 return new HttpsCertificate(leaf, chain);
             }
-            catch (Exception exception) when (exception is CryptographicException or IOException or UnauthorizedAccessException)
+            // A key that does not match the certificate gives ArgumentException.
+            catch (Exception exception) when (exception is CryptographicException or IOException or UnauthorizedAccessException or ArgumentException)
             {
                 leaf?.Dispose();
                 DisposeAll(chain);

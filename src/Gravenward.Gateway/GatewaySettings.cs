@@ -161,8 +161,14 @@ internal sealed class GatewaySettings
             return true;
         }
 
-        // Refuses a prefix out of range and an address with bits set past the prefix.
-        return IPNetwork.TryParse(entry, out network);
+        // IPNetwork.TryParse accepts an address with bits set past the prefix ("10.0.0.1/8"), which is
+        // almost always a typo for a single address, so it is refused.
+        if (!IPNetwork.TryParse(entry, out network))
+        {
+            return false;
+        }
+
+        return address.Equals(network.BaseAddress);
     }
 
     private static int ReadClockSkew(string? value)
