@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 21, December 2026 |
+| Status | Draft 22, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -421,6 +421,16 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Warnings.** These do not change the exit code: `ts` going backwards (AUD-14); a partly written last line in the highest-numbered file; a `.partial` file that no `chain_recovered` entry records. An allow with no `completion` is not reported.
 - **Anchor file (VER-3).** JSON Lines, one anchor per line, with the ANC-2 fields at the top level: `instance_id`, `seq`, `hash`, `ts`, `gateway_version`. These are also the OpenTelemetry attribute names (ANC-3), so the documented `az monitor log-analytics query` output only needs `jq -c '.[]'`. Identical duplicate lines count once. Each anchor is reported as matched; hash differs (problem, including two anchors for the same `seq` with different hashes); missing from chain (problem); outside the retained log; outside the checked file (when one file is checked on its own); or not checked (above an earlier chain problem). Anchors for another `instance_id` are listed as "other instance, not checked"; with `--all-instances`, an anchor `instance_id` with no instance folder is a "log missing" problem.
 - **`--json`.** One object with `result` (`ok`, `problem` or `error`), `problem` (type, file, line, `seq`, detail), `warnings`, `anchors` (counts per category) and `checked` (files, entries, first and last `seq`, `instance_id`).
+
+
+### 7.9 Anchoring details
+
+- **What is anchored (ANC-6).** The newest entry already forced to disk, whatever its type. The startup anchor comes after `gateway_start` is on disk.
+- **Schedule (ANC-1).** Every `GRAVENWARD_ANCHOR_INTERVAL_S` seconds, a whole number from 1 to 300 (default 300); any other value stops startup. An extra anchor is emitted once the last synced `seq` is 10,000 past the last anchor.
+- **`anchor_emitted` (ANC-4).** Holds `anchor_seq`, `anchor_hash` and `anchor_ts`, the anchored entry's `seq`, `hash` and `ts`. When an interval sends the same anchor again because no entry was written since (ANC-5), no second `anchor_emitted` is written, so an idle gateway's log does not grow. An `anchor_emitted` entry does not count as a new entry for ANC-5.
+- **Shutdown (OPS-3).** `gateway_stop` is written and forced to disk, then the final anchor names `gateway_stop`. No `anchor_emitted` follows it, because nothing follows `gateway_stop` (section 7.7). The export flush at shutdown is given at most 5 seconds.
+- **Log record (ANC-3).** Event name `gravenward.audit.anchor`, severity Information, empty body, resource `service.name` `gravenward`. Attributes: `instance_id`, `seq` (integer), `hash`, `ts` (string, as in the entry) and `gateway_version`, the names section 7.8 reads.
+- **Export off or failing.** With no `OTEL_EXPORTER_OTLP_ENDPOINT`, no anchors are emitted, no `anchor_emitted` is written, and startup logs a warning that anchoring is off. The protocol follows `OTEL_EXPORTER_OTLP_PROTOCOL`. Export uses a bounded queue; failures and dropped anchors are counted (TEL-2), never retried in the request path, and never block traffic (ANC-5).
 
 ---
 
