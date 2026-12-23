@@ -3,14 +3,17 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Writing;
 using Gravenward.Gateway.Anchoring;
+using ControlledStream = Gravenward.Audit.Tests.Support.ControlledStream;
 using TimerTime = Gravenward.Audit.Tests.Support.FakeTime;
 
 namespace Gravenward.Gateway.Tests.Support;
 
 /// <summary>
 /// A real audit writer in a folder of its own, and the anchor service over it, exporting to a
-/// <see cref="CapturingLogExporter"/>. The service's clock is <see cref="AnchorTime"/>, which moves only when a test moves
-/// it; the writer's is the system's unless a test gives one, so that it syncs within a second (AUD-10). Nothing is started.
+/// <see cref="CapturingLogExporter"/>. The service's clock is <see cref="AnchorTime"/>, which moves only when a test
+/// moves it; the writer's is the system's unless a test gives one, so that it syncs within a second (AUD-10). With
+/// <c>controlledLog</c>, the writer's log file is a <see cref="ControlledStream"/>, <see cref="LogFile"/>, whose writes
+/// a test can hold or fail. Nothing is started.
 /// </summary>
 internal sealed class AnchorHarness : IAsyncDisposable
 {
@@ -23,14 +26,19 @@ internal sealed class AnchorHarness : IAsyncDisposable
 
     private readonly Meter _meter = new(AnchorMetrics.MeterName);
 
-    private AnchorHarness(TimeProvider writerTime, int queueSize)
+    private AnchorHarness(TimeProvider writerTime, int queueSize, bool controlledLog)
     {
         Writer = new AuditWriter(new AuditWriterOptions
         {
             Folder = Audit.Folder,
-            GatewayStart = new AuditGatewayStart("1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", PolicyHash, allowHttpIssuers: false),
+            GatewayStart = new AuditGatewayStart(
+                "1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", PolicyHash, allowHttpIssuers: false),
             TimeProvider = writerTime,
             Log = Log,
+            OpenLog = controlledLog ? (path => LogFile = new ControlledStream(path)) : null,
+
+            // A failed write is tried again soon, for the tests that fail one.
+            RetryInterval = TimeSpan.FromMilliseconds(200),
         });
         Metrics = new AnchorMetrics(_meter);
         Export = new AnchorExport(Exporter, Metrics, queueSize);
@@ -54,9 +62,18 @@ internal sealed class AnchorHarness : IAsyncDisposable
 
     public AnchorService Anchors { get; }
 
-    /// <param name="queueSize">The export queue's size, <see cref="AnchorExport.QueueSize"/> unless a test fills it.</param>
-    public static AnchorHarness Create(TimeProvider? writerTime = null, int queueSize = AnchorExport.QueueSize) =>
-        new(writerTime ?? TimeProvider.System, queueSize);
+    /// <summary>The log file the writer has open, when made with <c>controlledLog</c>; null before.</summary>
+    public ControlledStream? LogFile { get; private set; }
+
+    /// <param name="queueSize">
+    /// The export queue's size, <see cref="AnchorExport.QueueSize"/> unless a test fills it.
+    /// </param>
+    /// <param name="controlledLog">Makes the writer's log file a <see cref="ControlledStream"/>.</param>
+    public static AnchorHarness Create(
+        TimeProvider? writerTime = null,
+        int queueSize = AnchorExport.QueueSize,
+        bool controlledLog = false) =>
+        new(writerTime ?? TimeProvider.System, queueSize, controlledLog);
 
     /// <summary>Starts the writer and waits until it is ready, so gateway_start is on disk.</summary>
     public async Task StartWriterAsync()
@@ -71,10 +88,15 @@ internal sealed class AnchorHarness : IAsyncDisposable
         Assert.True(state.Status == AuditWriterStatus.Ready, $"the writer is {state.Status}: {state.Reason}");
     }
 
-    /// <summary>Exports what is queued, then the records exported so far.</summary>
+    /// <summary>
+    /// Exports what is queued, then the records exported so far. The flush can end once the batch is read, before the
+    /// export has returned, so it then waits until no record is pending: by then each export has returned. A failed
+    /// export may be counted a moment later still.
+    /// </summary>
     public IReadOnlyList<CapturedRecord> Flush()
     {
         Assert.True(Export.ForceFlush(Timeout), "the anchor records were not exported");
+        Eventually.True(() => Export.Pending == 0, () => $"{Export.Pending} anchor records are still being exported");
         return Exporter.Records;
     }
 
@@ -145,6 +167,7 @@ internal sealed class AnchorHarness : IAsyncDisposable
     {
         GC.SuppressFinalize(this);
         Exporter.Release();
+        LogFile?.Release();
         await Anchors.StopAsync(CancellationToken.None);
         Anchors.Dispose();
         await Writer.DisposeAsync();

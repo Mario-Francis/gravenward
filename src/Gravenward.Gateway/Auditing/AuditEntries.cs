@@ -7,8 +7,8 @@ namespace Gravenward.Gateway.Auditing;
 /// <summary>
 /// The member sets of <c>decision</c>, <c>completion</c>, <c>gateway_stop</c> and <c>anchor_emitted</c> entries
 /// (sections 7.1, 7.2); the writer adds the common fields. A member with no value, or an empty string, is left out
-/// (section 7.3). Every string has its unpaired surrogates replaced with U+FFFD first, so caller-supplied text can never
-/// make the writer refuse an entry.
+/// (section 7.3). Every string has its unpaired surrogates replaced with U+FFFD first, so caller-supplied text can
+/// never make the writer refuse an entry.
 /// </summary>
 internal static class AuditEntries
 {

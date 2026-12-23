@@ -221,8 +221,8 @@ public sealed class AuditWriter : IAsyncDisposable
     public AuditSyncPoint? LastSynced => _lastSynced;
 
     /// <summary>
-    /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before. The startup anchor waits until
-    /// <see cref="LastSynced"/> has reached it (ANC-1, ANC-6).
+    /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before. The startup anchor waits
+    /// until <see cref="LastSynced"/> has reached it (ANC-1, ANC-6).
     /// </summary>
     public long? GatewayStartSeq => Interlocked.Read(ref _gatewayStartSeq) is var seq and >= 0 ? seq : null;
 

@@ -114,10 +114,16 @@ public sealed class ProcessAuditTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var environment = new Dictionary<string, string> { ["OTEL_EXPORTER_OTLP_ENDPOINT"] = string.Empty };
-        await using var gateway = await GatewayProcess.StartReadyAsync(Policy(issuers: string.Empty), _audit.Folder, cancellationToken, environment);
-        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = gateway.Address, Timeout = TimeSpan.FromSeconds(30) };
+        await using var gateway = await GatewayProcess.StartReadyAsync(
+            Policy(issuers: string.Empty), _audit.Folder, cancellationToken, environment);
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false })
+        {
+            BaseAddress = gateway.Address,
+            Timeout = TimeSpan.FromSeconds(30),
+        };
 
-        using var response = await client.GetAsync(new Uri("/api/records/slow?delay_ms=0", UriKind.Relative), cancellationToken);
+        using var response = await client.GetAsync(
+            new Uri("/api/records/slow?delay_ms=0", UriKind.Relative), cancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains(_anchoringOffWarning, gateway.Output, StringComparison.Ordinal);

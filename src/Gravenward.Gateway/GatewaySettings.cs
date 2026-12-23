@@ -66,7 +66,8 @@ internal sealed class GatewaySettings
         ArgumentOutOfRangeException.ThrowIfGreaterThan(anchorIntervalSeconds, MaxAnchorIntervalSeconds);
         if (otlpEndpoint is not null && !IsOtlpEndpoint(otlpEndpoint))
         {
-            throw new ArgumentException("The OTLP endpoint must be an absolute http or https URL.", nameof(otlpEndpoint));
+            throw new ArgumentException(
+                "The OTLP endpoint must be an absolute http or https URL.", nameof(otlpEndpoint));
         }
 
         if (listen.Port == healthListen.Port)
@@ -118,8 +119,8 @@ internal sealed class GatewaySettings
     public TimeSpan AnchorInterval => TimeSpan.FromSeconds(AnchorIntervalSeconds);
 
     /// <summary>
-    /// ANC-3: where anchors are exported, the OTLP base URL; null when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is not set, and
-    /// anchoring is then off (TEL-4). Never logged: an endpoint URL can carry a key.
+    /// ANC-3: where anchors are exported, the OTLP base URL; null when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is not set,
+    /// and anchoring is then off (TEL-4). Never logged: an endpoint URL can carry a key.
     /// </summary>
     public Uri? OtlpEndpoint { get; }
 
@@ -319,7 +320,8 @@ internal sealed class GatewaySettings
         {
             throw new GatewaySettingsException(string.Create(
                 CultureInfo.InvariantCulture,
-                $"{AnchorIntervalVariable} must be a whole number of seconds from 1 to {MaxAnchorIntervalSeconds} (got '{value}')"));
+                $"{AnchorIntervalVariable} must be a whole number of seconds from 1 to {MaxAnchorIntervalSeconds} "
+                + $"(got '{value}')"));
         }
 
         return seconds;

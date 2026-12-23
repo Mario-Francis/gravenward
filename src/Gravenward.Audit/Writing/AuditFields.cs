@@ -66,8 +66,8 @@ public static class AuditFields
     public const string PartialBytes = "partial_bytes";
 
     /// <summary>
-    /// ANC-4: an anchor was handed to the OpenTelemetry exporter. Emitted, not sent: delivery is never confirmed. It names
-    /// the anchored entry in <see cref="AnchorSeq"/>, <see cref="AnchorHash"/> and <see cref="AnchorTs"/>.
+    /// ANC-4: an anchor was handed to the OpenTelemetry exporter. Emitted, not sent: delivery is never confirmed. It
+    /// names the anchored entry in <see cref="AnchorSeq"/>, <see cref="AnchorHash"/> and <see cref="AnchorTs"/>.
     /// </summary>
     public const string AnchorEmitted = "anchor_emitted";
 

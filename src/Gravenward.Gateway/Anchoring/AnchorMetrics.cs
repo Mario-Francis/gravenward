@@ -21,7 +21,8 @@ internal sealed class AnchorMetrics
         _exportFailures = meter.CreateCounter<long>(
             ExportFailuresName,
             unit: "{anchor}",
-            description: "Anchor log records that were not exported: their export failed, or they were dropped (ANC-5).");
+            description:
+                "Anchor log records that were not exported: their export failed, or they were dropped (ANC-5).");
     }
 
     /// <summary>Anchors not exported since the gateway started, <see cref="DroppedAnchors"/> included.</summary>

@@ -47,7 +47,8 @@ public sealed class AnchorVerifyTests
         // VER-3: the last 100 entries go, the interval's anchor_emitted and gateway_stop among them.
         var log = LogFiles(harness.Audit.Folder)[^1];
         var lines = await File.ReadAllLinesAsync(log, cancellationToken);
-        await File.WriteAllTextAsync(log, string.Concat(lines.Take(lines.Length - 100).Select(line => line + "\n")), cancellationToken);
+        var kept = string.Concat(lines.Take(lines.Length - 100).Select(line => line + "\n"));
+        await File.WriteAllTextAsync(log, kept, cancellationToken);
 
         var truncated = Verify(harness.Audit.Folder, anchors);
 

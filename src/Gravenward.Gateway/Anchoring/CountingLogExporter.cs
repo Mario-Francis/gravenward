@@ -7,9 +7,9 @@ namespace Gravenward.Gateway.Anchoring;
 /// ANC-5, TEL-2: hands each batch of anchor records to the real exporter, and bounds and counts the records waiting for
 /// an export. <see cref="TryReserve"/> takes a place for a record before it is handed to the batch processor; a record
 /// that finds none is dropped and counted. A batch gives its places back once its export has ended, whether it
-/// succeeded, failed or threw, and a failed one is counted. <see cref="Close"/>, at the stop, counts as dropped the records
-/// whose export has not ended. It runs on the batch processor's own thread, never on a request's. It does not dispose
-/// the exporter: <see cref="ExporterParent"/> owns it.
+/// succeeded, failed or threw, and a failed one is counted. <see cref="Close"/>, at the stop, counts as dropped the
+/// records whose export has not ended. It runs on the batch processor's own thread, never on a request's. It does not
+/// dispose the exporter: <see cref="ExporterParent"/> owns it.
 /// </summary>
 internal sealed class CountingLogExporter : BaseExporter<LogRecord>
 {
@@ -34,7 +34,9 @@ internal sealed class CountingLogExporter : BaseExporter<LogRecord>
     /// <summary>Records handed to the processor whose export has not ended; 0 once closed.</summary>
     public long Pending => Math.Max(Interlocked.Read(ref _pending), 0);
 
-    /// <summary>A place for one record, or false, with the record counted as dropped, when all are taken or closed.</summary>
+    /// <summary>
+    /// A place for one record, or false, with the record counted as dropped, when all are taken or closed.
+    /// </summary>
     public bool TryReserve()
     {
         while (true)
@@ -53,7 +55,9 @@ internal sealed class CountingLogExporter : BaseExporter<LogRecord>
         }
     }
 
-    /// <summary>Gives back a place whose record was not handed over after all, and counts the record as dropped.</summary>
+    /// <summary>
+    /// Gives back a place whose record was not handed over after all, and counts the record as dropped.
+    /// </summary>
     public void Unreserve()
     {
         if (TryRelease(1))

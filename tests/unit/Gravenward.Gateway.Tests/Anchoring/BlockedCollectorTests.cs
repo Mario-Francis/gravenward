@@ -49,7 +49,8 @@ public sealed class BlockedCollectorTests
         while (traffic.Elapsed < _traffic)
         {
             var one = Stopwatch.StartNew();
-            var result = await writer.AppendAsync(new JsonObject { [AuditFields.Type] = "decision" }, cancellationToken);
+            var result = await writer.AppendAsync(
+                new JsonObject { [AuditFields.Type] = "decision" }, cancellationToken);
             Assert.True(result.IsWritten, $"an entry was not written: {result.Status}");
             slowest = one.Elapsed > slowest ? one.Elapsed : slowest;
             await Task.Delay(10, cancellationToken);
@@ -68,7 +69,10 @@ public sealed class BlockedCollectorTests
         // The 5 s for the export, and a little for the writer's own stop.
         Assert.True(stop.Elapsed < TimeSpan.FromSeconds(8), $"the stop took {stop.Elapsed.TotalSeconds} s");
         Assert.True(collector.Connections > 0, "the exporter never reached the collector");
-        Assert.Contains("the last anchors may not have been exported within 5 s of the stop (ANC-5)", log.ToString(), StringComparison.Ordinal);
+        Assert.Contains(
+            "the last anchors may not have been exported within 5 s of the stop (ANC-5)",
+            log.ToString(),
+            StringComparison.Ordinal);
         Assert.Equal(AuditFields.GatewayStop, Text(ReadFolderChain(audit.Folder)[^1], "type"));
     }
 
@@ -87,13 +91,16 @@ public sealed class BlockedCollectorTests
         Assert.True(export.Emit(writer.LastSynced!));
         export.ForceFlush(_timeout);
 
-        Assert.Equal(1L, metrics.ExportFailures);
+        // The flush can end before the failed export is counted.
+        await Eventually.TrueAsync(
+            () => metrics.ExportFailures == 1, () => $"{metrics.ExportFailures} export failures");
     }
 
     private static AuditWriterOptions Options(string folder, TextWriter log) => new()
     {
         Folder = folder,
-        GatewayStart = new AuditGatewayStart("1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", AnchorHarness.PolicyHash, allowHttpIssuers: false),
+        GatewayStart = new AuditGatewayStart(
+            "1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", AnchorHarness.PolicyHash, allowHttpIssuers: false),
         Log = log,
     };
 

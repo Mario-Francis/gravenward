@@ -10,15 +10,16 @@ namespace Gravenward.Gateway.Anchoring;
 /// <summary>
 /// ANC-2, ANC-3: anchors as OpenTelemetry log records, through a logger factory of their own that has the OpenTelemetry
 /// provider only, apart from the host's logging. A record is handed to a batch processor and exported on its thread, so
-/// <see cref="Emit"/> never waits for the collector. At most <see cref="QueueSize"/> records wait for their export; with
-/// the queue full, <see cref="Emit"/> drops the record rather than blocking or growing, and counts it (ANC-5, TEL-2).
+/// <see cref="Emit"/> never waits for the collector. At most <see cref="QueueSize"/> records wait for their export;
+/// with the queue full, <see cref="Emit"/> drops the record rather than blocking or growing, and counts it (ANC-5,
+/// TEL-2).
 /// </summary>
 /// <remarks>
-/// Each record has the event name <c>gravenward.audit.anchor</c> (the <see cref="EventId"/> name, which the OTLP exporter
-/// writes to the LogRecord <c>event_name</c> field of OTLP 1.5 and later), severity Information, an empty body, the
-/// attributes <c>instance_id</c>, <c>seq</c> (an integer), <c>hash</c>, <c>ts</c> and <c>gateway_version</c>, and the
-/// resource <c>service.name</c> <c>gravenward</c> and <c>service.version</c>. The attribute names are the anchor file's
-/// (section 7.8).
+/// Each record has the event name <c>gravenward.audit.anchor</c> (the <see cref="EventId"/> name, which the OTLP
+/// exporter writes to the LogRecord <c>event_name</c> field of OTLP 1.5 and later), severity Information, an empty
+/// body, the attributes <c>instance_id</c>, <c>seq</c> (an integer), <c>hash</c>, <c>ts</c> and <c>gateway_version</c>,
+/// and the resource <c>service.name</c> <c>gravenward</c> and <c>service.version</c>. The attribute names are the
+/// anchor file's (section 7.8).
 /// </remarks>
 internal sealed class AnchorExport : IDisposable
 {
@@ -32,16 +33,18 @@ internal sealed class AnchorExport : IDisposable
     public const string GatewayVersionAttribute = "gateway_version";
 
     /// <summary>
-    /// The most records handed to the processor whose export has not ended, the one under way included. An anchor goes out
-    /// about once a second at most, so the queue fills only when exports stop ending, which the exporter's own timeout
-    /// prevents; it bounds the memory if they do.
+    /// The most records handed to the processor whose export has not ended, the one under way included. An anchor goes
+    /// out about once a second at most, so the queue fills only when exports stop ending, which the exporter's own
+    /// timeout prevents; it bounds the memory if they do.
     /// </summary>
     public const int QueueSize = 2048;
 
     /// <summary>The most records in one export, the SDK's default.</summary>
     public const int MaxExportBatchSize = 512;
 
-    /// <summary>How long a record may wait for the next export, so that an anchor leaves soon after it is emitted.</summary>
+    /// <summary>
+    /// How long a record may wait for the next export, so that an anchor leaves soon after it is emitted.
+    /// </summary>
     public static readonly TimeSpan ExportDelay = TimeSpan.FromSeconds(1);
 
     /// <summary>OPS-3: the most time the stop gives the last anchors to be exported.</summary>
@@ -81,7 +84,8 @@ internal sealed class AnchorExport : IDisposable
             logging.SetMinimumLevel(LogLevel.Information);
             logging.AddOpenTelemetry(options =>
             {
-                options.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService(ServiceName, serviceVersion: BuildInfo.Version));
+                options.SetResourceBuilder(
+                    ResourceBuilder.CreateDefault().AddService(ServiceName, serviceVersion: BuildInfo.Version));
                 options.AddProcessor(processor);
                 options.AddProcessor(holder);
             });
@@ -120,12 +124,8 @@ internal sealed class AnchorExport : IDisposable
         }
 
         var builder = new UriBuilder(endpoint);
-        if (builder.Path.EndsWith("/" + _logsPath, StringComparison.Ordinal))
-        {
-            return endpoint;
-        }
-
-        builder.Path = (builder.Path.EndsWith('/') ? builder.Path : builder.Path + "/") + _logsPath;
+        var path = builder.Path.TrimEnd('/');
+        builder.Path = path.EndsWith("/" + _logsPath, StringComparison.Ordinal) ? path : path + "/" + _logsPath;
         return builder.Uri;
     }
 
@@ -133,14 +133,21 @@ internal sealed class AnchorExport : IDisposable
     internal long Pending => _counting.Pending;
 
     /// <summary>
-    /// Hands the record to the processor and returns; the export happens later, on the processor's thread. False when the
-    /// record was dropped, and counted, because the queue is full or the export has been shut down.
+    /// Hands the record to the processor and returns; the export happens later, on the processor's thread. False when
+    /// the record was dropped, and counted, because the queue is full or the export has been shut down.
     /// </summary>
     public bool Emit(AuditSyncPoint anchor)
     {
         ArgumentNullException.ThrowIfNull(anchor);
-        if (!_logger.IsEnabled(LogLevel.Information) || !_counting.TryReserve())
+        if (!_counting.TryReserve())
         {
+            return false;
+        }
+
+        // A logger that takes no records any more drops this one, counted like any other.
+        if (!_logger.IsEnabled(LogLevel.Information))
+        {
+            _counting.Unreserve();
             return false;
         }
 
@@ -168,9 +175,9 @@ internal sealed class AnchorExport : IDisposable
     }
 
     /// <summary>
-    /// Exports what is queued and stops the processor, waiting at most <paramref name="timeout"/>. False when the export
-    /// did not finish in time or failed; the records whose export had not ended are then counted as dropped. Later
-    /// records are dropped too.
+    /// Exports what is queued and stops the processor, waiting at most <paramref name="timeout"/>. False when the
+    /// export did not finish in time or failed; the records whose export had not ended are then counted as dropped.
+    /// Later records are dropped too.
     /// </summary>
     public bool Shutdown(TimeSpan timeout)
     {

@@ -95,7 +95,8 @@ internal sealed class CapturingLogExporter : BaseExporter<LogRecord>
             {
                 var attributes = (record.Attributes ?? []).ToDictionary(
                     attribute => attribute.Key, attribute => attribute.Value, StringComparer.Ordinal);
-                _records.Add(new CapturedRecord(record.CategoryName, record.EventId, record.LogLevel, record.Body, attributes, resource));
+                _records.Add(new CapturedRecord(
+                    record.CategoryName, record.EventId, record.LogLevel, record.Body, attributes, resource));
             }
         }
 
@@ -115,7 +116,9 @@ internal sealed record CapturedRecord(
 
     public string Hash => (string)Attributes["hash"]!;
 
-    /// <summary>The anchor as a line of the anchor file of section 7.8, as an export of the monitoring system gives it.</summary>
+    /// <summary>
+    /// The anchor as a line of the anchor file of section 7.8, as an export of the monitoring system gives it.
+    /// </summary>
     public string ToAnchorLine() => new JsonObject
     {
         ["instance_id"] = (string)Attributes["instance_id"]!,

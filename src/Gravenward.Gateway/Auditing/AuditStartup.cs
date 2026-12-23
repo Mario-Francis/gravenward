@@ -37,7 +37,9 @@ internal sealed class AuditStartup : IHostedLifecycleService
     private readonly AnchorService? _anchors;
     private Task? _drain;
 
-    /// <param name="anchors">Emits the final anchor once the writer has stopped; null in tests of the stop alone.</param>
+    /// <param name="anchors">
+    /// Emits the final anchor once the writer has stopped; null in tests of the stop alone.
+    /// </param>
     public AuditStartup(AuditWriter writer, InFlightRequests inFlight, TextWriter log, AnchorService? anchors = null)
     {
         ArgumentNullException.ThrowIfNull(writer);

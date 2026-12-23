@@ -371,7 +371,9 @@ public sealed class GatewaySettingsTests
         var ex = Assert.Throws<GatewaySettingsException>(
             () => GatewaySettings.Read(Only(GatewaySettings.AnchorIntervalVariable, value)));
 
-        Assert.Equal($"GRAVENWARD_ANCHOR_INTERVAL_S must be a whole number of seconds from 1 to 300 (got '{value}')", ex.Message);
+        Assert.Equal(
+            $"GRAVENWARD_ANCHOR_INTERVAL_S must be a whole number of seconds from 1 to 300 (got '{value}')",
+            ex.Message);
     }
 
     // TEL-4: export is off by default.
@@ -411,7 +413,9 @@ public sealed class GatewaySettingsTests
         var ex = Assert.Throws<GatewaySettingsException>(
             () => GatewaySettings.Read(Only(GatewaySettings.OtlpEndpointVariable, value)));
 
-        Assert.Equal("OTEL_EXPORTER_OTLP_ENDPOINT must be an absolute http:// or https:// URL, such as http://localhost:4317", ex.Message);
+        Assert.Equal(
+            "OTEL_EXPORTER_OTLP_ENDPOINT must be an absolute http:// or https:// URL, such as http://localhost:4317",
+            ex.Message);
     }
 
     [Theory]

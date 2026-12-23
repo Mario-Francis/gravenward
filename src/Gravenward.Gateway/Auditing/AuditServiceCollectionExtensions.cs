@@ -15,7 +15,8 @@ internal static class AuditServiceCollectionExtensions
     /// The audit writer for <see cref="GatewaySettings.AuditDirectory"/>, started with the host and stopped after the
     /// server with <c>gateway_stop</c> (OPS-3), its readiness check (OPS-2), the pipeline's entries
     /// (<see cref="AuditRecorder"/>), and anchoring to <see cref="GatewaySettings.OtlpEndpoint"/> (T15). A test can
-    /// register its own <see cref="AuditWriter"/>, <see cref="IDecisionRecorder"/> or <see cref="AnchorService"/> first.
+    /// register its own <see cref="AuditWriter"/>, <see cref="IDecisionRecorder"/> or <see cref="AnchorService"/>
+    /// first.
     /// </summary>
     public static IServiceCollection AddGravenwardAudit(this IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
     {

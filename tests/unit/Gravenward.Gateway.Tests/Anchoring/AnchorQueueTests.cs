@@ -37,12 +37,14 @@ public sealed class AnchorQueueTests
         Assert.Equal(1L, counted.Total);
         Assert.Equal<long>(_queueSize, export.Pending);
 
-        // Once the export ends, the queue has room again, and only the dropped anchor is missing.
+        // Once the export ends, the queue has room again, and only the dropped anchor is missing. The flush can end
+        // once the batch is read, before the export gives its places back, so the test waits for that.
         held.Dispose();
         Assert.True(export.ForceFlush(_timeout), "the anchors were not exported");
-        Assert.Equal(0L, export.Pending);
+        Eventually.True(() => export.Pending == 0, () => $"{export.Pending} anchors are still pending");
         Assert.True(export.Emit(Anchor(_queueSize + 2)));
         Assert.True(export.ForceFlush(_timeout), "the anchors were not exported");
+        Eventually.True(() => export.Pending == 0, () => $"{export.Pending} anchors are still pending");
         long[] exported = [1, 2, 3, 4, 6];
         Assert.Equal(exported, exporter.Records.Select(record => record.Seq).ToArray());
         Assert.Equal(1L, metrics.ExportFailures);
@@ -68,7 +70,8 @@ public sealed class AnchorQueueTests
         }
 
         emitting.Stop();
-        Assert.True(emitting.Elapsed < TimeSpan.FromSeconds(1), $"1,000 emits took {emitting.Elapsed.TotalMilliseconds} ms");
+        Assert.True(
+            emitting.Elapsed < TimeSpan.FromSeconds(1), $"1,000 emits took {emitting.Elapsed.TotalMilliseconds} ms");
         Assert.Equal(1_000L, metrics.DroppedAnchors);
         Assert.Equal<long>(_queueSize, export.Pending);
     }

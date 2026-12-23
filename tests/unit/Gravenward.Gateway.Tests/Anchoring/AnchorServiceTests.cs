@@ -21,11 +21,17 @@ namespace Gravenward.Gateway.Tests.Anchoring;
 // and at the stop, where the final one names gateway_stop and nothing follows it; each new anchor recorded as
 // anchor_emitted, the last anchor emitted again without one when nothing else was written; never an entry that is not
 // on disk yet; the record's event name, attributes and resource; failed exports counted; an anchor dropped from a full
-// export queue counted and not recorded as anchor_emitted; and anchoring off, and said to be, without an OTLP endpoint.
+// export queue counted and not recorded as anchor_emitted, and a dropped startup anchor tried again once an interval;
+// an anchor_emitted write that hangs holding up no tick, one that fails tried again, and one under way at the stop
+// still written; and anchoring off, and said to be, without an OTLP endpoint.
 public sealed class AnchorServiceTests
 {
-    private const string _anchorEmittedMembers = "anchor_hash,anchor_seq,anchor_ts,hash,instance_id,prev_hash,seq,ts,type,v";
+    private const string _anchorEmittedMembers =
+        "anchor_hash,anchor_seq,anchor_ts,hash,instance_id,prev_hash,seq,ts,type,v";
+
     private const string _anchorEmitted = "anchor_emitted";
+    private const string _dropLine =
+        "gravenward: anchor: an anchor was dropped: the export queue is full or the export has stopped (ANC-5)";
 
     private static readonly GatewayPolicy _policy = PolicyLoader.Parse(
         """
@@ -211,7 +217,8 @@ public sealed class AnchorServiceTests
         await startup.StopAsync(cancellationToken);
 
         var entries = ReadFolderChain(harness.Audit.Folder);
-        Assert.Equal("chain_start,gateway_start,anchor_emitted,decision,decision,decision,gateway_stop", Types(entries));
+        Assert.Equal(
+            "chain_start,gateway_start,anchor_emitted,decision,decision,decision,gateway_stop", Types(entries));
         var records = harness.Exporter.Records;
         Assert.Equal(2, records.Count);
         AssertAnchors(entries[^1], records[^1]);
@@ -234,7 +241,8 @@ public sealed class AnchorServiceTests
         await harness.Anchors.TickAsync(cancellationToken);
 
         Assert.Single(harness.Flush());
-        Assert.Equal(1L, harness.Metrics.ExportFailures);
+        await Eventually.TrueAsync(
+            () => harness.Metrics.ExportFailures == 1, () => $"{harness.Metrics.ExportFailures} export failures");
         Assert.Equal("chain_start,gateway_start,anchor_emitted", Types(ReadFolderChain(harness.Audit.Folder)));
     }
 
@@ -259,7 +267,7 @@ public sealed class AnchorServiceTests
         Assert.Equal(1L, harness.Metrics.DroppedAnchors);
         Assert.Equal(1L, harness.Metrics.ExportFailures);
         Assert.Equal("chain_start,gateway_start,anchor_emitted,decision", Types(ReadFolderChain(harness.Audit.Folder)));
-        Assert.Contains("gravenward: anchor: an anchor was dropped: the export queue is full (ANC-5)", harness.Log.ToString(), StringComparison.Ordinal);
+        Assert.Contains(_dropLine, harness.Log.ToString(), StringComparison.Ordinal);
 
         harness.Exporter.Release();
         Assert.Single(harness.Flush());
@@ -275,6 +283,137 @@ public sealed class AnchorServiceTests
         Assert.Equal(1L, harness.Metrics.ExportFailures);
     }
 
+    // ANC-5: a startup anchor dropped from a full queue is tried again at the next interval, not on each tick.
+    [Fact]
+    public async Task DroppedStartupAnchorIsTriedAgainOnlyAtTheNextInterval()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var harness = AnchorHarness.Create(queueSize: 1);
+        harness.Exporter.Hold();
+
+        // Another record fills the queue of one; its export waits until the exporter is released.
+        var other = new AuditSyncPoint(
+            "0123456789abcdef0123456789abcdef", 1, new string('a', 64), "2026-12-01T10:00:00.000Z");
+        Assert.True(harness.Export.Emit(other));
+        await harness.StartWriterAsync();
+
+        await harness.Anchors.TickAsync(cancellationToken);
+        for (var tick = 0; tick < 3; tick++)
+        {
+            harness.AnchorTime.Advance(AnchorService.PollInterval);
+            await harness.Anchors.TickAsync(cancellationToken);
+        }
+
+        Assert.Equal(1L, harness.Metrics.DroppedAnchors);
+        Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(harness.Audit.Folder)));
+
+        harness.Exporter.Release();
+        Assert.Single(harness.Flush());
+        harness.AnchorTime.Advance(AnchorHarness.Interval);
+        await harness.Anchors.TickAsync(cancellationToken);
+
+        var records = harness.Flush();
+        Assert.Equal(2, records.Count);
+        Assert.Equal(harness.Writer.GatewayStartSeq, records[1].Seq);
+        Assert.Equal("chain_start,gateway_start,anchor_emitted", Types(ReadFolderChain(harness.Audit.Folder)));
+        Assert.Equal(1L, harness.Metrics.DroppedAnchors);
+    }
+
+    // A tick waits at most a poll interval for an anchor_emitted write; while it hangs the interval still sends the
+    // last anchor again, no second entry is started, and the entry is written once the write ends.
+    [Fact]
+    public async Task HungEntryWriteHoldsUpNeitherTheTickNorTheIntervalAnchor()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var harness = AnchorHarness.Create(controlledLog: true);
+        await harness.StartWriterAsync();
+        var logFile = harness.LogFile!;
+        logFile.Hold();
+        try
+        {
+            var tick = harness.Anchors.TickAsync(cancellationToken);
+            await logFile.WriteWaiting.WaitAsync(AnchorHarness.Timeout, cancellationToken);
+            Assert.False(tick.IsCompleted, "the tick waited for the held write");
+            harness.AnchorTime.Advance(AnchorService.PollInterval);
+            await tick.WaitAsync(AnchorHarness.Timeout, cancellationToken);
+
+            harness.AnchorTime.Advance(AnchorHarness.Interval);
+            tick = harness.Anchors.TickAsync(cancellationToken);
+            harness.AnchorTime.Advance(AnchorService.PollInterval);
+            await tick.WaitAsync(AnchorHarness.Timeout, cancellationToken);
+
+            var records = harness.Flush();
+            Assert.Equal(2, records.Count);
+            Assert.All(records, record => Assert.Equal(harness.Writer.GatewayStartSeq, record.Seq));
+            Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(harness.Audit.Folder)));
+        }
+        finally
+        {
+            logFile.Release();
+        }
+
+        var entries = await WaitForEntriesAsync(harness, entries => entries.Count(IsAnchorEmitted) == 1);
+        AssertAnchorEmitted(entries[^1], entries[1]);
+    }
+
+    // ANC-4: an anchor_emitted the writer could not write is written on a later tick once the writer is ready again.
+    [Fact]
+    public async Task AnchorEmittedThatWasNotWrittenIsWrittenOnALaterTick()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var harness = AnchorHarness.Create(controlledLog: true);
+        await harness.StartWriterAsync();
+        var gatewayStart = harness.Writer.GatewayStartSeq;
+        harness.LogFile!.Fault = new IOException("No space left on device");
+
+        await harness.Anchors.TickAsync(cancellationToken);
+
+        Assert.Single(harness.Flush());
+        Assert.Contains(
+            $"gravenward: anchor: anchor_emitted for seq {gatewayStart} was not written (Failed)",
+            harness.Log.ToString(),
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(ReadFolderChain(harness.Audit.Folder, out _), IsAnchorEmitted);
+
+        // The writer opens the log file again after its retry interval, through a new stream without the fault.
+        await Eventually.TrueAsync(
+            () => harness.Writer.State.IsReady,
+            () => $"the writer is {harness.Writer.State.Status}: {harness.Writer.State.Reason}");
+        await harness.Anchors.TickAsync(cancellationToken);
+
+        var entries = ReadFolderChain(harness.Audit.Folder);
+        AssertAnchorEmitted(
+            Assert.Single(entries, IsAnchorEmitted),
+            Assert.Single(entries, entry => Number(entry, "seq") == gatewayStart));
+        Assert.Single(harness.Flush());
+    }
+
+    // An anchor emitted is recorded even when the stop's token is cancelled while its entry is being written.
+    [Fact]
+    public async Task AnchorEmittedUnderWayWhenTheStopBeginsIsStillWritten()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var harness = AnchorHarness.Create(controlledLog: true);
+        await harness.StartWriterAsync();
+        var logFile = harness.LogFile!;
+        logFile.Hold();
+        try
+        {
+            using var stopping = new CancellationTokenSource();
+            var tick = harness.Anchors.TickAsync(stopping.Token);
+            await logFile.WriteWaiting.WaitAsync(AnchorHarness.Timeout, cancellationToken);
+            await stopping.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tick);
+        }
+        finally
+        {
+            logFile.Release();
+        }
+
+        var entries = await WaitForEntriesAsync(harness, entries => entries.Count(IsAnchorEmitted) == 1);
+        AssertAnchorEmitted(entries[^1], entries[1]);
+    }
+
     // ANC-3, TEL-4: without OTEL_EXPORTER_OTLP_ENDPOINT, one warning and no anchor work.
     [Fact]
     public async Task WithoutAnEndpointAnchoringIsOffAndSaysSo()
@@ -282,7 +421,8 @@ public sealed class AnchorServiceTests
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var harness = AnchorHarness.Create();
         using var log = new StringWriter(CultureInfo.InvariantCulture);
-        using var anchors = new AnchorService(harness.Writer, export: null, AnchorHarness.Interval, harness.AnchorTime, log);
+        using var anchors = new AnchorService(
+            harness.Writer, export: null, AnchorHarness.Interval, harness.AnchorTime, log);
         await harness.StartWriterAsync();
 
         await anchors.StartAsync(cancellationToken);
@@ -291,7 +431,8 @@ public sealed class AnchorServiceTests
         await anchors.FinishAsync();
 
         Assert.Equal(
-            "gravenward: warning: anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)" + Environment.NewLine,
+            "gravenward: warning: anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)"
+            + Environment.NewLine,
             log.ToString());
         Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(harness.Audit.Folder)));
     }
@@ -327,6 +468,8 @@ public sealed class AnchorServiceTests
     [InlineData("http://collector:4318/", "http://collector:4318/v1/logs")]
     [InlineData("https://otel.example.test/base", "https://otel.example.test/base/v1/logs")]
     [InlineData("https://otel.example.test/base/v1/logs", "https://otel.example.test/base/v1/logs")]
+    [InlineData("https://otel.example.test/base/v1/logs/", "https://otel.example.test/base/v1/logs")]
+    [InlineData("http://collector:4318/v1/logs?key=k", "http://collector:4318/v1/logs?key=k")]
     public void HttpProtobufSendsToTheLogsPathUnderTheEndpoint(string endpoint, string expected)
     {
         Assert.Equal(new Uri(expected), AnchorExport.LogsEndpoint(new Uri(endpoint), OtlpExportProtocol.HttpProtobuf));
@@ -362,7 +505,8 @@ public sealed class AnchorServiceTests
     }
 
     // anchor_emitted is written after the record is handed over, so a test that sees the record waits for the entry.
-    private static async Task<IReadOnlyList<JsonObject>> WaitForEntriesAsync(AnchorHarness harness, Func<IReadOnlyList<JsonObject>, bool> done)
+    private static async Task<IReadOnlyList<JsonObject>> WaitForEntriesAsync(
+        AnchorHarness harness, Func<IReadOnlyList<JsonObject>, bool> done)
     {
         var deadline = DateTime.UtcNow + AnchorHarness.Timeout;
         while (true)

@@ -6,13 +6,15 @@ namespace Gravenward.Gateway.Anchoring;
 
 /// <summary>
 /// ANC-1 to ANC-6: anchors the newest entry forced to disk (<see cref="AuditWriter.LastSynced"/>) at startup, once
-/// <c>gateway_start</c> is synced; at least every <see cref="Interval"/>; and once <see cref="EntriesPerAnchor"/> entries
-/// have been synced since the last anchor. Each new anchor is emitted, then recorded in an <c>anchor_emitted</c> entry;
-/// one dropped because the export queue is full was not emitted, so it is not recorded, and the next anchor due tries
-/// the newest entry again. When nothing but that entry has been written since the last anchor, an interval emits the last anchor again, without
-/// a new entry (ANC-5). The final anchor, at a stop, is <see cref="FinishAsync"/>, which the audit stop calls once
-/// <c>gateway_stop</c> is on disk (OPS-3). Without an export (<c>OTEL_EXPORTER_OTLP_ENDPOINT</c> not set) it only logs
-/// that anchoring is off.
+/// <c>gateway_start</c> is synced; at least every <see cref="Interval"/>; and once <see cref="EntriesPerAnchor"/>
+/// entries have been synced since the last anchor. Each new anchor is emitted, then recorded in an
+/// <c>anchor_emitted</c> entry, which is tried again on later ticks until it is written; the next new anchor waits for
+/// it. One dropped because the export queue is full was not emitted, so it is not recorded, and the next interval tries
+/// the newest entry again.
+/// When nothing but the last anchor's own entry has been written since, an interval emits the last anchor again,
+/// without a new entry (ANC-5). The final anchor, at a stop, is <see cref="FinishAsync"/>, which the audit stop calls
+/// once <c>gateway_stop</c> is on disk (OPS-3). Without an export (<c>OTEL_EXPORTER_OTLP_ENDPOINT</c> not set) it only
+/// logs that anchoring is off.
 /// </summary>
 internal sealed class AnchorService : BackgroundService
 {
@@ -23,7 +25,7 @@ internal sealed class AnchorService : BackgroundService
 
     /// <summary>
     /// How often the service looks at the writer: as often as the writer syncs (AUD-10), so the 10,000-entry anchor is
-    /// at most about a second late.
+    /// at most about a second late. A tick waits at most this long for an <c>anchor_emitted</c> write.
     /// </summary>
     internal static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
 
@@ -34,17 +36,23 @@ internal sealed class AnchorService : BackgroundService
     private readonly AnchorExport? _export;
     private readonly TimeProvider _time;
     private readonly TextWriter _log;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _gate = new();
 
-    // Under _gate: the last anchor emitted, when (or when the last one was dropped), the seq of its anchor_emitted entry
-    // (null until written), and the seq of the last new anchor dropped.
+    // Under _gate: the last new anchor emitted; when an anchor was last emitted or dropped (null before the first
+    // try); the seq of the last anchor's anchor_emitted entry (null until written) and whether that entry is still
+    // owed; the write of it under way (completed when none); and the seq of the last new anchor dropped.
     private AuditSyncPoint? _last;
-    private long _lastEmittedAt;
+    private long? _lastTriedAt;
     private long? _lastEntrySeq;
+    private bool _recordOwed;
+    private Task _recording = Task.CompletedTask;
     private long _lastDroppedSeq;
     private bool _finished;
     private bool _appendFailureLogged;
     private bool _dropLogged;
+
+    // The tick loop's own.
+    private bool _tickFailureLogged;
     private int _disposed;
 
     /// <param name="export">Null when anchoring is off.</param>
@@ -86,8 +94,7 @@ internal sealed class AnchorService : BackgroundService
             return;
         }
 
-        await _gate.WaitAsync();
-        try
+        lock (_gate)
         {
             if (_finished)
             {
@@ -100,17 +107,14 @@ internal sealed class AnchorService : BackgroundService
                 NoteDrop(export.Emit(synced));
             }
         }
-        finally
-        {
-            _gate.Release();
-        }
 
         // Shutdown blocks its thread until the export ends or the time is up, so it runs off the caller's.
         if (!await Task.Run(() => export.Shutdown(AnchorExport.FlushTimeout)))
         {
             Log(string.Create(
                 CultureInfo.InvariantCulture,
-                $"the last anchors may not have been exported within {AnchorExport.FlushTimeout.TotalSeconds} s of the stop (ANC-5)"));
+                $"the last anchors may not have been exported within {AnchorExport.FlushTimeout.TotalSeconds} s "
+                + $"of the stop (ANC-5)"));
         }
     }
 
@@ -124,7 +128,6 @@ internal sealed class AnchorService : BackgroundService
         }
 
         _export?.Dispose();
-        _gate.Dispose();
         base.Dispose();
     }
 
@@ -144,11 +147,16 @@ internal sealed class AnchorService : BackgroundService
                 try
                 {
                     await TickAsync(stoppingToken);
+                    _tickFailureLogged = false;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    // An anchor that fails must not stop the gateway; the next tick tries again.
-                    Log($"an anchor could not be made: {ex.GetType().Name}");
+                    // An anchor that fails must not stop the gateway; the next tick tries again. Logged once a streak.
+                    if (!_tickFailureLogged)
+                    {
+                        _tickFailureLogged = true;
+                        Log($"an anchor could not be made: {ex.GetType().Name}");
+                    }
                 }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
@@ -159,7 +167,10 @@ internal sealed class AnchorService : BackgroundService
         }
     }
 
-    /// <summary>One look at the writer: the startup anchor, an anchor after 10,000 entries, or the interval's anchor.</summary>
+    /// <summary>
+    /// One look at the writer: the startup anchor, an anchor after 10,000 entries, or the interval's anchor; and the
+    /// <c>anchor_emitted</c> entry still owed, if any.
+    /// </summary>
     internal async Task TickAsync(CancellationToken cancellationToken)
     {
         if (_export is not { } export)
@@ -167,81 +178,99 @@ internal sealed class AnchorService : BackgroundService
             return;
         }
 
-        AuditSyncPoint? emitted;
-        await _gate.WaitAsync(cancellationToken);
-        try
+        cancellationToken.ThrowIfCancellationRequested();
+        Task recording;
+        lock (_gate)
         {
-            emitted = _finished ? null : Emit(export);
-        }
-        finally
-        {
-            _gate.Release();
+            if (_finished)
+            {
+                return;
+            }
+
+            Emit(export);
+            recording = RecordIfOwed();
         }
 
-        // Outside the lock, so that a write that hangs never holds up the final anchor.
-        if (emitted is not null)
+        // A write that hangs holds up neither the next tick nor the final anchor: it goes on, and the entry stays owed.
+        try
         {
-            await RecordAsync(emitted, cancellationToken);
+            await recording.WaitAsync(PollInterval, _time, cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            // The next tick looks again.
         }
     }
 
-    // Under _gate. Returns a new anchor, which then needs its anchor_emitted entry (ANC-4), or null.
-    private AuditSyncPoint? Emit(AnchorExport export)
+    // Under _gate.
+    private void Emit(AnchorExport export)
     {
         var synced = _writer.LastSynced;
 
-        // A new anchor waits for a writer that can record it; meanwhile the interval emits the last anchor again.
-        var canWrite = _writer.State.Status == AuditWriterStatus.Ready;
+        // A new anchor waits for a writer that can record it, and for the last one's entry; meanwhile the interval
+        // emits the last anchor again.
+        var canRecord = _writer.State.IsReady && !_recordOwed;
         if (_last is null)
         {
-            return canWrite && synced is not null && _writer.GatewayStartSeq is { } start && synced.Seq >= start
-                ? EmitNew(export, synced)
-                : null;
+            if (canRecord
+                && synced is not null
+                && _writer.GatewayStartSeq is { } start
+                && synced.Seq >= start
+                && !IntervalPending())
+            {
+                EmitNew(export, synced);
+            }
+
+            return;
         }
 
         var isNew = synced is not null && IsNewSince(_last, synced);
-        if (canWrite && isNew && synced!.Seq >= Math.Max(_last.Seq, _lastDroppedSeq) + EntriesPerAnchor)
+        if (canRecord && isNew && synced!.Seq >= Math.Max(_last.Seq, _lastDroppedSeq) + EntriesPerAnchor)
         {
-            return EmitNew(export, synced);
+            EmitNew(export, synced);
+            return;
         }
 
-        // The last tick before the interval would be over, so that anchors are never more than the interval apart.
-        if (_time.GetElapsedTime(_lastEmittedAt) <= Interval - PollInterval)
+        if (IntervalPending())
         {
-            return null;
+            return;
         }
 
-        if (canWrite && isNew)
+        if (canRecord && isNew)
         {
-            return EmitNew(export, synced!);
+            EmitNew(export, synced!);
+            return;
         }
 
         // ANC-5: the same anchor again, without an anchor_emitted entry, which would itself be a new entry.
         NoteDrop(export.Emit(_last));
-        _lastEmittedAt = _time.GetTimestamp();
-        return null;
+        _lastTriedAt = _time.GetTimestamp();
     }
+
+    // Until the last tick before the interval is over, so that anchors are never more than the interval apart.
+    private bool IntervalPending() =>
+        _lastTriedAt is { } triedAt && _time.GetElapsedTime(triedAt) <= Interval - PollInterval;
 
     // Whether an entry other than the last anchor's own anchor_emitted has been synced since that anchor.
     private bool IsNewSince(AuditSyncPoint last, AuditSyncPoint synced) =>
         synced.Seq > last.Seq && !(synced.Seq == last.Seq + 1 && synced.Seq == _lastEntrySeq);
 
-    // Null when the anchor was dropped. A drop still counts as an anchor for the schedule, so that a full queue costs
-    // one drop per interval or 10,000 entries, not one per tick.
-    private AuditSyncPoint? EmitNew(AnchorExport export, AuditSyncPoint anchor)
+    // A drop still counts as a try for the schedule, so that a full queue costs one drop per interval or 10,000
+    // entries, not one per tick.
+    private void EmitNew(AnchorExport export, AuditSyncPoint anchor)
     {
-        _lastEmittedAt = _time.GetTimestamp();
+        _lastTriedAt = _time.GetTimestamp();
         var emitted = export.Emit(anchor);
         NoteDrop(emitted);
         if (!emitted)
         {
             _lastDroppedSeq = anchor.Seq;
-            return null;
+            return;
         }
 
         _last = anchor;
         _lastEntrySeq = null;
-        return anchor;
+        _recordOwed = true;
     }
 
     // Under _gate. Logs the first drop after an anchor was handed over; the metric counts each one.
@@ -254,22 +283,46 @@ internal sealed class AnchorService : BackgroundService
         else if (!_dropLogged)
         {
             _dropLogged = true;
-            Log("an anchor was dropped: the export queue is full (ANC-5)");
+            Log("an anchor was dropped: the export queue is full or the export has stopped (ANC-5)");
         }
     }
 
-    // Written after the anchor was emitted (ANC-4): the entry says it was handed over, not that it arrived.
-    private async Task RecordAsync(AuditSyncPoint anchor, CancellationToken cancellationToken)
+    // Under _gate. Starts the owed write unless one is under way; one at a time, and only while the writer can take it,
+    // which it never can after gateway_stop (section 7.7).
+    private Task RecordIfOwed()
     {
-        var result = await _writer.AppendAsync(AuditEntries.AnchorEmitted(anchor), cancellationToken);
-        await _gate.WaitAsync(cancellationToken);
+        if (_recordOwed && _recording.IsCompleted && _writer.State.IsReady)
+        {
+            _recording = RecordAsync(_last!);
+        }
+
+        return _recording;
+    }
+
+    // Written after the anchor was emitted (ANC-4): the entry says it was handed over, not that it arrived. Never
+    // throws.
+    private async Task RecordAsync(AuditSyncPoint anchor)
+    {
+        AuditAppendResult result;
         try
+        {
+            // Not the stop's token: an anchor emitted is still recorded when the stop begins. Once gateway_stop has
+            // been asked for, the writer answers Stopped at once.
+            result = await _writer.AppendAsync(AuditEntries.AnchorEmitted(anchor), CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            result = AuditAppendResult.NotWritten(AuditAppendStatus.Failed);
+        }
+
+        lock (_gate)
         {
             if (result.IsWritten)
             {
                 if (ReferenceEquals(_last, anchor))
                 {
                     _lastEntrySeq = result.Seq;
+                    _recordOwed = false;
                 }
 
                 _appendFailureLogged = false;
@@ -279,12 +332,9 @@ internal sealed class AnchorService : BackgroundService
                 _appendFailureLogged = true;
                 Log(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"anchor_emitted for seq {anchor.Seq} was not written ({result.Status}); the anchor was emitted (ANC-4)"));
+                    $"anchor_emitted for seq {anchor.Seq} was not written ({result.Status}); the anchor was emitted, "
+                    + $"and the entry is tried again (ANC-4)"));
             }
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
