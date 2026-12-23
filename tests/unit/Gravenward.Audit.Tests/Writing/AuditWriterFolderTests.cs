@@ -188,11 +188,12 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
     }
 
-    // Only the first log file can be left empty by an interrupted first start.
+    // Section 7.5: an empty or cut-off highest-numbered file is not ready; only an empty first file alone is an
+    // unfinished first start.
     [Theory]
     [InlineData("")]
     [InlineData("{\"hash\":\"0f8f")]
-    public async Task InstanceIdWithOnlyTheSecondLogFileKeepsTheWriterNotReady(string contents)
+    public async Task EmptyOrCutOffSecondLogFileAloneKeepsTheWriterNotReady(string contents)
     {
         _folder.WriteText("instance_id", _otherInstanceId + "\n");
         _folder.WriteText("audit-000002.jsonl", contents);

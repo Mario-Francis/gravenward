@@ -185,6 +185,24 @@ public sealed class AuditWriterStartTests : IDisposable
         Assert.False(File.Exists(_folder.FirstLogPath));
     }
 
+    // Section 7.5: lower-numbered files may have been removed for retention, so a valid highest-numbered file alone is
+    // continued; a missing file is the verify tool's to report.
+    [Fact]
+    public async Task ValidSecondLogFileAloneWithInstanceIdContinuesTheChain()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var instanceId = _folder.ReadText("instance_id");
+        _folder.Move("audit-000001.jsonl", "audit-000002.jsonl");
+
+        await TestWriters.RunOnceAsync(_folder.Root);
+
+        Assert.Equal(instanceId, _folder.ReadText("instance_id"));
+        Assert.Equal("audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+        var entries = ReadChain(_folder.PathOf("audit-000002.jsonl"));
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(entries));
+        Assert.Equal(2L, Number(entries[^1], "seq"));
+    }
+
     [Fact]
     public async Task LastLineIsFoundAcrossReadChunks()
     {
