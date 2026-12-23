@@ -72,6 +72,17 @@ public sealed class AuditWriter : IAsyncDisposable
     // them again; these are written by the next recovery, in the order the moves were made.
     private readonly List<MovedPartial> _recovered = [];
 
+    // Section 7.6, used only by the background task: fsyncs that failed in this run, and how many of them a written
+    // chain_recovered with reason fsync_failed covers. While more have failed than are covered, the next recovery writes
+    // one such entry, however many failed meanwhile; one that is not written stays owed, as a partial move does.
+    private long _fsyncFailures;
+    private long _fsyncFailuresRecorded;
+
+    // Section 7.6: the seq of the last complete entry in the folder when the writer first read it, or null when it held
+    // none (an empty folder or an unfinished first start). Set once, by the first inspection.
+    private bool _folderRead;
+    private long? _lastSeqAtStart;
+
     private volatile AuditWriterState _state = AuditWriterState.NotStarted;
     private volatile AuditSyncPoint? _lastSynced;
     private Task? _run;
@@ -489,9 +500,12 @@ public sealed class AuditWriter : IAsyncDisposable
     }
 
     // A start until gateway_start has been written, and a recovery after a fault (proposal 6) after that: checks that the
-    // folder is writable, recovers it (AUD-12), opens the log file, and writes the writer's own entries: chain_start on a
-    // first start, chain_recovered for each partly written line moved and not yet recorded, gateway_start on a start. A
-    // problem in the folder fails the writer for good; any other error leaves it faulted, to try again.
+    // folder is writable, recovers it (AUD-12), opens the log file, and writes the writer's own entries, in this order:
+    // chain_start on a first start; file_rotated where the log file is an empty highest file (added before the first
+    // entry of the batch); chain_recovered with reason fsync_failed after a failed fsync not yet recorded (section 7.6);
+    // chain_recovered with reason partial_line for each partly written line moved and not yet recorded, in file order;
+    // gateway_start on a start. A problem in the folder fails the writer for good; any other error leaves it faulted, to
+    // try again.
     private async Task OpenChainAsync()
     {
         var isStart = !_startWritten;
@@ -502,6 +516,8 @@ public sealed class AuditWriter : IAsyncDisposable
         }
 
         List<(MovedPartial Moved, PendingEntry Entry)> recovered = [];
+        PendingEntry? fsyncRecovered = null;
+        var fsyncFailuresCovered = _fsyncFailures;
         try
         {
             var found = AuditFolder.Inspect(_folder);
@@ -509,6 +525,13 @@ public sealed class AuditWriter : IAsyncDisposable
             {
                 Fail(problem);
                 return;
+            }
+
+            // Only the first inspection: a later one may find lines that this run wrote and never synced.
+            if (!_folderRead)
+            {
+                _folderRead = true;
+                _lastSeqAtStart = found.IsEmpty || found.IsUnfinishedFirstStart ? null : found.NextSeq - 1;
             }
 
             // The last point at which a stop writes nothing.
@@ -561,6 +584,13 @@ public sealed class AuditWriter : IAsyncDisposable
                 MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
             }
 
+            // Section 7.6: one chain_recovered for the fsyncs that failed since the last one was written.
+            if (fsyncFailuresCovered > _fsyncFailuresRecorded)
+            {
+                fsyncRecovered = new PendingEntry(FsyncFailedEntry());
+                _own.Enqueue(fsyncRecovered);
+            }
+
             // A chain_recovered for every move not yet recorded, in the order the moves were made, so one that an earlier
             // recovery made but could not write comes first.
             foreach (var moved in _recovered)
@@ -603,10 +633,16 @@ public sealed class AuditWriter : IAsyncDisposable
         await WriteBatchAsync(_own);
         foreach (var (moved, entry) in recovered)
         {
-            if (entry.Completion.Task is { IsCompletedSuccessfully: true, Result.IsWritten: true })
+            if (IsWritten(entry))
             {
                 _recovered.Remove(moved);
             }
+        }
+
+        // Only the failures counted before the entry was made: one during this batch, as at a rotation, is still owed.
+        if (fsyncRecovered is not null && IsWritten(fsyncRecovered))
+        {
+            _fsyncFailuresRecorded = fsyncFailuresCovered;
         }
 
         if (_phase != Phase.Ready)
@@ -646,9 +682,36 @@ public sealed class AuditWriter : IAsyncDisposable
     private static JsonObject ChainRecoveredEntry(MovedPartial moved) => new()
     {
         [AuditFields.Type] = AuditFields.ChainRecovered,
+        [AuditFields.Reason] = AuditFields.PartialLineReason,
         [AuditFields.PartialFile] = moved.PartialFile,
         [AuditFields.PartialBytes] = moved.PartialBytes,
     };
+
+    // Section 7.6: after a failed fsync the entries written since the last good one may be gone from the disk, so the
+    // recovery records the last entry known to be there. That is the last one this writer synced; when it has synced
+    // none (its start sync failed), the last complete entry the folder held when the writer first read it, which a
+    // restart had read back from the file.
+    private JsonObject FsyncFailedEntry()
+    {
+        var entry = new JsonObject
+        {
+            [AuditFields.Type] = AuditFields.ChainRecovered,
+            [AuditFields.Reason] = AuditFields.FsyncFailedReason,
+        };
+
+        // In a new chain (an empty folder or an unfinished first start) whose first sync failed no entry is known to be
+        // on disk, not even chain_start, so last_synced_seq is left out: a field with no value is never written as null
+        // (section 7.3), and -1 is not a seq.
+        if ((_lastSynced?.Seq ?? _lastSeqAtStart) is { } lastSyncedSeq)
+        {
+            entry[AuditFields.LastSyncedSeq] = lastSyncedSeq;
+        }
+
+        return entry;
+    }
+
+    private static bool IsWritten(PendingEntry entry) =>
+        entry.Completion.Task is { IsCompletedSuccessfully: true, Result.IsWritten: true };
 
     // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
     // entry, in the first log file. instance_id is written before the log file is opened, so a crash in between leaves
@@ -1025,7 +1088,8 @@ public sealed class AuditWriter : IAsyncDisposable
 
     // ANC-6. After a failed fsync the system may have dropped the written pages and marked them clean, so a later fsync
     // that succeeds says nothing about them. The lines written before any failure are therefore never recorded as synced:
-    // LastSynced stays where it was, and moves on only for a line written after the failure and then synced.
+    // LastSynced stays where it was, and moves on only for a line written after the failure and then synced. Every
+    // failure is counted, so that the recovery after it records it (section 7.6).
     private void ForceToDisk()
     {
         try
@@ -1046,6 +1110,7 @@ public sealed class AuditWriter : IAsyncDisposable
         {
             _lastWritten = null;
             _unsynced = false;
+            _fsyncFailures++;
             throw;
         }
 
