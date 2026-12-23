@@ -28,6 +28,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Audit test vectors match their script
+        # T10: the reference implementation regenerates docs/audit-format.md and the C# test vectors.
+        run: python3 -I scripts/audit-vectors.py --check
+
       - name: Restore
         run: dotnet restore Gravenward.slnx
 
