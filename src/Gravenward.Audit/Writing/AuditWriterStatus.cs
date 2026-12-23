@@ -1,0 +1,22 @@
+namespace Gravenward.Audit.Writing;
+
+public enum AuditWriterStatus
+{
+    /// <summary><see cref="AuditWriter.Start"/> has not been called.</summary>
+    NotStarted,
+
+    /// <summary>Taking the lock and reading the folder.</summary>
+    Starting,
+
+    /// <summary>Another process holds the lock (AUD-13); the writer tries again every second.</summary>
+    WaitingForLock,
+
+    /// <summary>The lock is held, the chain is open and the last write succeeded.</summary>
+    Ready,
+
+    /// <summary>The folder could not be used or a write failed; nothing more is written. The lock stays held.</summary>
+    Failed,
+
+    /// <summary>The writer has been disposed.</summary>
+    Stopped,
+}

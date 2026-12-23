@@ -1,0 +1,254 @@
+using System.Text.Json.Nodes;
+using Gravenward.Audit.Tests.Support;
+using Gravenward.Audit.Writing;
+using static Gravenward.Audit.Tests.Support.AuditChain;
+
+namespace Gravenward.Audit.Tests.Writing;
+
+// T11: AUD-8, one writer fed by a queue, and AUD-9 "cannot write" outcomes (queue full, write failure).
+public sealed class AuditWriterAppendTests : IDisposable
+{
+    private const int _concurrentCallers = 200;
+
+    private readonly TestAuditFolder _folder = new();
+
+    public void Dispose()
+    {
+        _folder.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    [Fact]
+    public async Task AppendCompletesWithSeqAndHashOnceTheLineIsInTheFile()
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+
+        var result = await writer.AppendAsync(
+            new JsonObject { ["type"] = "test", ["route_id"] = "records", ["roles"] = new JsonArray("a", "b") },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(AuditAppendStatus.Written, result.Status);
+        Assert.Equal(2, result.Seq);
+        var entries = ReadChain(_folder.FirstLogPath);
+        var written = entries[^1];
+        Assert.Equal(result.Hash, Text(written, "hash"));
+        Assert.Equal("records", Text(written, "route_id"));
+        Assert.Equal("a,b", Joined(written["roles"]!.AsArray().Select(role => role!.GetValue<string>())));
+    }
+
+    [Theory]
+    [InlineData("v")]
+    [InlineData("seq")]
+    [InlineData("ts")]
+    [InlineData("instance_id")]
+    [InlineData("prev_hash")]
+    [InlineData("hash")]
+    public async Task ReservedFieldsAreRefused(string name)
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+        var entry = new JsonObject { ["type"] = "test", [name] = "x" };
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(
+            async () => await writer.AppendAsync(entry, TestContext.Current.CancellationToken));
+
+        Assert.Equal("entryFields", ex.ParamName);
+        Assert.Contains(name, ex.Message, StringComparison.Ordinal);
+        Assert.Equal(2, ReadChain(_folder.FirstLogPath).Count);
+    }
+
+    [Fact]
+    public async Task EntryNeedsAStringType()
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        foreach (var entry in new[]
+        {
+            new JsonObject { ["route_id"] = "records" },
+            new JsonObject { ["type"] = 1 },
+            new JsonObject { ["type"] = "" },
+            new JsonObject { ["type"] = new JsonObject() },
+        })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(async () => await writer.AppendAsync(entry, cancellationToken));
+        }
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () => await writer.AppendAsync(null!, cancellationToken));
+        Assert.Equal(2, ReadChain(_folder.FirstLogPath).Count);
+    }
+
+    [Fact]
+    public async Task EntryWithNoCanonicalFormIsRefusedAndTheWriterStaysReady()
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        var fraction = await writer.AppendAsync(new JsonObject { ["type"] = "test", ["n"] = 1.5 }, cancellationToken);
+        var nullValue = await writer.AppendAsync(new JsonObject { ["type"] = "test", ["sub"] = null }, cancellationToken);
+        var loneSurrogate = await writer.AppendAsync(new JsonObject { ["type"] = "test", ["sub"] = "\ud800" }, cancellationToken);
+        var tooLong = await writer.AppendAsync(
+            new JsonObject { ["type"] = "test", ["text"] = new string('x', AuditWriter.MaxLineBytes) },
+            cancellationToken);
+        var next = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken);
+
+        Assert.Equal(AuditAppendStatus.InvalidEntry, fraction.Status);
+        Assert.Equal(AuditAppendStatus.InvalidEntry, nullValue.Status);
+        Assert.Equal(AuditAppendStatus.InvalidEntry, loneSurrogate.Status);
+        Assert.Equal(AuditAppendStatus.InvalidEntry, tooLong.Status);
+        Assert.Equal(AuditAppendResult.Written(2, next.Hash!), next);
+        Assert.Equal(AuditWriterStatus.Ready, writer.State.Status);
+        Assert.Equal(3, ReadChain(_folder.FirstLogPath).Count);
+    }
+
+    [Fact]
+    public async Task UnicodeNoncharactersAreWritten()
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+
+        var result = await writer.AppendAsync(
+            new JsonObject { ["type"] = "test", ["sub"] = "\uFFFE\uFDD0" },
+            TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsWritten);
+        Assert.Equal("\uFFFE\uFDD0", Text(ReadChain(_folder.FirstLogPath)[^1], "sub"));
+    }
+
+    [Fact]
+    public async Task TwoHundredConcurrentCallersGiveOneValidChain()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var callers = Enumerable.Range(0, _concurrentCallers)
+            .Select(caller => Task.Run(
+                async () =>
+                {
+                    await go.Task;
+                    var entry = new JsonObject { ["type"] = "test", ["caller"] = caller };
+                    return (Caller: caller, Result: await writer.AppendAsync(entry, cancellationToken));
+                },
+                cancellationToken))
+            .ToArray();
+        go.SetResult();
+        var results = await Task.WhenAll(callers);
+
+        Assert.All(results, outcome => Assert.Equal(AuditAppendStatus.Written, outcome.Result.Status));
+        var entries = ReadChain(_folder.FirstLogPath);
+        Assert.Equal(_concurrentCallers + 2, entries.Count);
+        Assert.Equal(
+            Enumerable.Range(2, _concurrentCallers).Select(seq => (long)seq),
+            results.Select(outcome => outcome.Result.Seq).Order());
+        foreach (var (caller, result) in results)
+        {
+            var entry = entries[(int)result.Seq];
+            Assert.Equal(caller, Number(entry, "caller"));
+            Assert.Equal(result.Hash, Text(entry, "hash"));
+        }
+    }
+
+    [Fact]
+    public async Task FullQueueFailsAtOnce()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ControlledStream? log = null;
+        var options = TestWriters.Options(_folder.Root, queueCapacity: 1, openLog: path => log = new ControlledStream(path));
+        await using var writer = await TestWriters.StartAsync(options);
+
+        log!.Hold();
+        var first = writer.AppendAsync(new JsonObject { ["type"] = "first" }, cancellationToken).AsTask();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        var second = writer.AppendAsync(new JsonObject { ["type"] = "second" }, cancellationToken).AsTask();
+        var third = await writer.AppendAsync(new JsonObject { ["type"] = "third" }, cancellationToken);
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull), third);
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(AuditWriterStatus.Ready, writer.State.Status);
+
+        log.Release();
+        Assert.Equal(2, (await first).Seq);
+        Assert.Equal(3, (await second).Seq);
+        Assert.Equal("chain_start,gateway_start,first,second", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    [Fact]
+    public async Task WriteFailureFailsTheWriterAndLaterAppendsFailAtOnce()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var operatingLog = new TestLog();
+        ControlledStream? log = null;
+        var options = TestWriters.Options(_folder.Root, log: operatingLog, openLog: path => log = new ControlledStream(path));
+        await using var writer = await TestWriters.StartAsync(options);
+
+        log!.Fault = new IOException("No space left on device");
+        var failed = await writer.AppendAsync(new JsonObject { ["type"] = "test", ["sub"] = "secret-subject" }, cancellationToken);
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), failed);
+        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.False(writer.State.IsReady);
+        Assert.Contains("No space left on device", writer.State.Reason, StringComparison.Ordinal);
+
+        // Fails fast: nothing more reaches the file, even once the disk would take it again.
+        log.Fault = null;
+        var later = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), later);
+        Assert.Equal(2, ReadChain(_folder.FirstLogPath).Count);
+
+        // The reason and the operating log never hold entry contents (AUD-11).
+        Assert.DoesNotContain("secret-subject", writer.State.Reason, StringComparison.Ordinal);
+        var line = Assert.Single(operatingLog.Lines);
+        Assert.StartsWith("gravenward: audit: not ready: cannot write to ", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-subject", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AppendBeforeTheWriterIsReadyIsNotWritten()
+    {
+        await using var writer = new AuditWriter(TestWriters.Options(_folder.Root));
+
+        var result = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), result);
+        Assert.Equal(AuditWriterStatus.NotStarted, writer.State.Status);
+
+        // Nothing in the folder is touched before Start.
+        Assert.Empty(_folder.FileNames());
+    }
+
+    [Fact]
+    public async Task DisposeWritesQueuedEntriesThenRefusesMore()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ControlledStream? log = null;
+        var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, openLog: path => log = new ControlledStream(path)));
+
+        log!.Hold();
+        var first = writer.AppendAsync(new JsonObject { ["type"] = "first" }, cancellationToken).AsTask();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        var second = writer.AppendAsync(new JsonObject { ["type"] = "second" }, cancellationToken).AsTask();
+        var disposing = writer.DisposeAsync().AsTask();
+
+        Assert.Equal(AuditWriterStatus.Stopped, writer.State.Status);
+        var refused = await writer.AppendAsync(new JsonObject { ["type"] = "third" }, cancellationToken);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Stopped), refused);
+
+        log.Release();
+        await disposing.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.True((await first).IsWritten);
+        Assert.True((await second).IsWritten);
+        Assert.Equal("chain_start,gateway_start,first,second", Types(ReadChain(_folder.FirstLogPath)));
+
+        // The lock is released.
+        await using var lockFile = new FileStream(_folder.LockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        await writer.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task StartTwiceIsRefused()
+    {
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+
+        Assert.Throws<InvalidOperationException>(writer.Start);
+    }
+}

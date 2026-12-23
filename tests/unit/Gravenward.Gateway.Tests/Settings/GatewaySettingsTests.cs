@@ -239,6 +239,39 @@ public sealed class GatewaySettingsTests
         Assert.Equal($"GRAVENWARD_TRUSTED_PROXIES has an empty entry between commas (got '{value}')", ex.Message);
     }
 
+    [Fact]
+    public void AuditDirectoryDefaultsToVarLibGravenward()
+    {
+        var expected = Path.GetFullPath("/var/lib/gravenward/audit");
+
+        Assert.Equal(expected, GatewaySettings.Read(_ => null).AuditDirectory);
+        Assert.Equal(expected, GatewaySettings.Read(_ => " ").AuditDirectory);
+        Assert.Equal(expected, new GatewaySettings(120, allowHttpIssuers: false).AuditDirectory);
+    }
+
+    [Theory]
+    [InlineData("/data/audit")]
+    [InlineData("/data/with space/audit/")]
+    [InlineData("relative/audit")]
+    public void AuditDirectoryIsResolvedToAFullPath(string value)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.AuditDirectoryVariable, value));
+
+        Assert.Equal(Path.GetFullPath(value), settings.AuditDirectory);
+        Assert.True(Path.IsPathFullyQualified(settings.AuditDirectory));
+    }
+
+    [Fact]
+    public void AuditDirectoryThatIsNotAPathStopsStartup()
+    {
+        const string value = "/data/\0audit";
+
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.AuditDirectoryVariable, value)));
+
+        Assert.Equal($"GRAVENWARD_AUDIT_DIR must be a folder path (got '{value}')", ex.Message);
+    }
+
     private static Func<string, string?> Only(string variable, string value) =>
         name => string.Equals(name, variable, StringComparison.Ordinal) ? value : null;
 

@@ -3,4 +3,7 @@
   <PropertyGroup>
     <RootNamespace>Gravenward.Audit</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gravenward.Audit.Tests" />
+  </ItemGroup>
 </Project>

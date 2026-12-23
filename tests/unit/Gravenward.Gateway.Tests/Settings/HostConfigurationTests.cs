@@ -42,6 +42,7 @@ public sealed class HostConfigurationTests
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var logs = new CapturingLoggerProvider();
+        using var audit = new TempAuditFolder();
         using var environment = new EnvironmentVariables();
 
         // Ports[0] main, Ports[1] health, Ports[2] the endpoint only the environment asks for.
@@ -57,7 +58,8 @@ public sealed class HostConfigurationTests
                     allowHttpIssuers: false,
                     new IPEndPoint(IPAddress.Loopback, ports[0]),
                     new IPEndPoint(IPAddress.Loopback, ports[1]),
-                    []);
+                    [],
+                    audit.Folder);
                 return GatewayHost.Build(_policy, settings, services => services.AddSingleton<ILoggerProvider>(logs));
             },
             cancellationToken);

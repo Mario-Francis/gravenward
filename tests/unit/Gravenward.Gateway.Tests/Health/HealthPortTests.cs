@@ -1,4 +1,7 @@
 using System.Net;
+using System.Text;
+using Gravenward.Audit.Canonical;
+using Gravenward.Audit.Writing;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
@@ -37,11 +40,13 @@ public sealed class HealthPortTests : IDisposable
 
     private readonly TestKey _key = TestKey.Rsa("k1");
     private readonly HttpClient _client = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = _timeout };
+    private readonly TempAuditFolder _audit = new();
 
     public void Dispose()
     {
         _client.Dispose();
         _key.Dispose();
+        _audit.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -93,8 +98,64 @@ public sealed class HealthPortTests : IDisposable
         Assert.Equal("""{"status":"not_ready"}""", ready.Body);
     }
 
+    // T11: OPS-2, AUD-13. Not ready while another holder has the audit lock, even with every issuer loaded; ready once
+    // the lock is free, with the chain started.
+    [Fact]
+    public async Task NotReadyUntilTheAuditLockIsFree()
+    {
+        var held = new FileStream(Path.Combine(_audit.Folder, "gravenward.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var idp = new FakeIdentityProvider("idp", _authority, _key);
+            await using var host = await StartAsync(idp);
+            var health = host.Ports[1];
+            var registry = host.App.Services.GetRequiredService<IssuerRegistry>();
+            var writer = host.App.Services.GetRequiredService<AuditWriter>();
+            Assert.True(await WaitUntilAsync(() => registry.AllLoaded), "the issuer did not load");
+            Assert.True(await WaitUntilAsync(() => writer.State.Status == AuditWriterStatus.WaitingForLock), "the writer is not waiting");
+
+            Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/live")).Status);
+            var ready = await GetAsync(health, "/healthz/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.Status);
+            Assert.Equal("""{"status":"not_ready"}""", ready.Body);
+            Assert.False(File.Exists(_audit.FirstLogPath));
+
+            await held.DisposeAsync();
+            Assert.True(await WaitUntilReadyAsync(health), "the gateway did not become ready");
+            Assert.Equal(2, CheckedLineCount(_audit.FirstLogPath));
+        }
+        finally
+        {
+            await held.DisposeAsync();
+        }
+    }
+
+    // Every line of the log is a valid entry (section 7.3).
+    private static int CheckedLineCount(string path)
+    {
+        var lines = File.ReadAllLines(path);
+        Assert.All(lines, line => Assert.Equal(AuditLineStatus.Ok, EntryHash.CheckLine(Encoding.UTF8.GetBytes(line), out _)));
+        return lines.Length;
+    }
+
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + _timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        return true;
+    }
+
     // Ports[0] is the main port, Ports[1] the health port.
-    private static Task<LoopbackHost> StartAsync(FakeIdentityProvider idp) =>
+    private Task<LoopbackHost> StartAsync(FakeIdentityProvider idp) =>
         LoopbackHost.StartAsync(
             2,
             ports =>
@@ -104,7 +165,8 @@ public sealed class HealthPortTests : IDisposable
                     allowHttpIssuers: false,
                     new IPEndPoint(IPAddress.Loopback, ports[0]),
                     new IPEndPoint(IPAddress.Loopback, ports[1]),
-                    []);
+                    [],
+                    _audit.Folder);
                 IssuerDocumentRetrieverFactory retrievers = _ => idp;
                 return GatewayHost.Build(_policy, settings, services => services.AddSingleton(retrievers));
             },
