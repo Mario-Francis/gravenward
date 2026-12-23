@@ -11,5 +11,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />
+    <InternalsVisibleTo Include="Gravenward.Cli.Tests" />
   </ItemGroup>
 </Project>

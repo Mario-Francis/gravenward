@@ -28,14 +28,16 @@ internal sealed class PolicyParser
     private const int _maxYamlMessageLength = 200;
 
     private readonly string _filePath;
+    private readonly bool _checkUpstreamCaFiles;
 
     // Routes and rules share one ID namespace (section 6.2).
     private readonly HashSet<string> _ids = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IssuerPolicy> _issuers = new(StringComparer.Ordinal);
 
-    public PolicyParser(string filePath)
+    public PolicyParser(string filePath, bool checkUpstreamCaFiles)
     {
         _filePath = filePath;
+        _checkUpstreamCaFiles = checkUpstreamCaFiles;
     }
 
     public GatewayPolicy Parse(string text, string sha256)
@@ -226,7 +228,10 @@ internal sealed class PolicyParser
                 throw Fail(caNode, "'upstream_ca_file' is only allowed when upstream starts with https://");
             }
 
-            CheckCaFile(caNode, caFile);
+            if (_checkUpstreamCaFiles)
+            {
+                CheckCaFile(caNode, caFile);
+            }
         }
 
         var timeout = fields.TryGetValue("timeout_seconds", out var timeoutNode)

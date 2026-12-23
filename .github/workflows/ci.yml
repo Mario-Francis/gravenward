@@ -146,6 +146,68 @@ jobs:
           printf '%s\n' "$cli" \
             | grep -qE "^gravenward [^ ]+ \(commit $commit, built [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\)$"
 
+      - name: Policy test on the sample policy
+        run: |
+          # POL-10: each section 6.1 rule and at least one deny per route, with --expect, then exit codes 1 and 2.
+          policy=samples/policies/example.yaml
+          check() {
+            expected=$1
+            shift
+            echo "--- gravenward $* (expect exit $expected)"
+            set +e
+            dotnet src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll "$@"
+            code=$?
+            set -e
+            if [ "$code" -ne "$expected" ]; then
+              echo "exit code $code, expected $expected"
+              exit 1
+            fi
+          }
+          soap() {
+            expected=$1
+            shift
+            check "$expected" policy test --policy "$policy" --host permits.example.local --method POST \
+              --path /PermitService.asmx "$@"
+          }
+          records() {
+            expected=$1
+            shift
+            check "$expected" policy test --policy "$policy" --method GET "$@"
+          }
+
+          # permits-soap
+          soap 0 --soap-operation SubmitPermit --issuer keycloak --role ContractorPortal --expect allow
+          soap 0 --soap-operation GetPermitStatus --issuer entra --role ContractorPortal --expect allow
+          soap 0 --soap-operation GetPermit --issuer keycloak --role VendorSupport --expect allow
+          soap 0 --soap-operation ListPermits --issuer keycloak --role VendorSupport --expect allow
+          soap 0 --soap-operation DeletePermit --issuer entra --role PermitsSupervisor --expect allow
+          soap 0 --soap-operation DeletePermit --issuer keycloak --role VendorSupport --expect deny
+          soap 0 --soap-operation DeletePermit --issuer entra --role PermitsSupervisor --role ContractorPortal --expect deny
+          soap 0 --soap-operation GetPermit --issuer keycloak --client permits-sync-app --expect allow
+          soap 0 --soap-operation DeletePermit --issuer keycloak --role PermitsSupervisor --expect deny
+          soap 0 --soap-operation GetPermit --expect deny --json
+
+          # records-rest
+          records 0 --path /api/records/health --expect allow
+          records 0 --path /api/records/R-2001 --issuer entra --scope records.read --expect allow
+          records 0 --path /api/records/R-2001 --expect deny
+          records 0 --path /api/records/R-2001 --issuer keycloak --scope records.write --expect deny --json
+          records 0 --path /api/records/../health --expect deny
+
+          # Exit 1: the decision differs from --expect.
+          records 1 --path /api/records/health --expect deny
+          # Exit 2: a usage error, and a SOAP route without --soap-operation.
+          records 2 --path /api/records/health --expect maybe
+          soap 2 --issuer keycloak --role VendorSupport --expect allow
+
+          # The decision lines themselves.
+          out=$(dotnet src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll policy test --policy "$policy" \
+            --host permits.example.local --method POST --path /PermitService.asmx --soap-operation DeletePermit \
+            --issuer keycloak --role VendorSupport --expect deny 2> /dev/null)
+          expected=$(printf '%s\n' 'decision: deny' 'reason: explicit_deny' 'status: 403' 'route: permits-soap' \
+            'rule: no-delete-for-apps' 'operation: DeletePermit' 'caller: keycloak')
+          test "$out" = "$expected" || { echo "unexpected output:"; echo "$out"; exit 1; }
+
   samples-docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15

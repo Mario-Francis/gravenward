@@ -48,7 +48,7 @@ public sealed class VersionOutputTests
 
             Assert.Equal(2, CliApp.Run(args, stdout, stderr));
             Assert.Empty(stdout.ToString());
-            Assert.Equal("gravenward: no commands are available yet." + Environment.NewLine, stderr.ToString());
+            Assert.Equal(CliApp.NoCommandMessage + Environment.NewLine, stderr.ToString());
         }
     }
 }

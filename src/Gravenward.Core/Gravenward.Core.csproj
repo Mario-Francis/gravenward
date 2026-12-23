@@ -10,6 +10,8 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Gravenward.Core.Tests" />
+    <!-- The CLI's assembly: POL-10 sets DecisionRequest.SoapOperation, which the gateway must not be able to set. -->
+    <InternalsVisibleTo Include="gravenward" />
   </ItemGroup>
 
   <!-- A target, so git runs before the assembly attributes are collected. -->

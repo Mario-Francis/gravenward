@@ -1,4 +1,6 @@
 using System.Net;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Gravenward.Core.Decisions;
 using Gravenward.Core.Policy;
@@ -37,6 +39,24 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
                 public: true
         """,
         "test-policy.yaml");
+
+    // A public rule for GetPermit only, so a request decided on any other operation is not allowed.
+    private static readonly GatewayPolicy _soapPolicy = PolicyLoader.Parse(
+        """
+        version: 1
+        routes:
+          - id: permits
+            match:
+              path_prefix: /PermitService.asmx
+            upstream: http://permits.invalid:8080
+            protocol: soap
+            rules:
+              - id: status
+                effect: allow
+                soap_operation: [GetPermit]
+                public: true
+        """,
+        "test-soap-policy.yaml");
 
     private readonly RecordingOutcomes _outcomes = new();
     private readonly ServiceProvider _services;
@@ -260,6 +280,44 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         Assert.Equal("no_route", outcome.Decision?.Reason);
     }
 
+    // POL-10: only `gravenward policy test` may name the SOAP operation. The gateway assembly cannot set it, because the
+    // property is internal to Core and Core does not open its internals to the gateway.
+    [Fact]
+    public void GatewayCannotSetTheGivenSoapOperation()
+    {
+        var property = typeof(DecisionRequest).GetProperty("SoapOperation", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(property);
+        Assert.NotNull(property.SetMethod);
+        Assert.True(property.SetMethod.IsAssembly);
+
+        string[] friends = [.. typeof(DecisionRequest).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>().Select(friend => friend.AssemblyName)];
+        var gateway = typeof(GatewayPipeline).Assembly.GetName().Name;
+        Assert.NotNull(gateway);
+        Assert.Contains("gravenward", friends);
+        Assert.DoesNotContain(gateway, friends);
+    }
+
+    // Headers that name an operation do not change it: the gateway decides on the Body element.
+    [Fact]
+    public async Task SoapOperationAlwaysComesFromTheBody()
+    {
+        await using var services = Services(policy: _soapPolicy);
+        var context = NewContext("POST", "/PermitService.asmx");
+        context.Request.ContentType = "text/xml; charset=utf-8";
+        context.Request.Headers["SoapOperation"] = "GetPermit";
+        context.Request.Headers["X-Soap-Operation"] = "GetPermit";
+        context.Request.Headers["X-Gravenward-Soap-Operation"] = "GetPermit";
+        context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(
+            """<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><m:DeletePermit xmlns:m="urn:permits"/></soap:Body></soap:Envelope>"""));
+
+        await services.GetRequiredService<GatewayPipeline>().HandleAsync(context);
+
+        AssertError(context, 401, "missing_token");
+        var decision = Assert.Single(_outcomes.All).Decision;
+        Assert.Equal("permits", decision?.Route?.Id);
+        Assert.Equal("DeletePermit", decision?.Operation);
+    }
+
     [Theory]
     [InlineData(ForwarderError.Request, 502, "upstream_error")]
     [InlineData(ForwarderError.RequestBodyDestination, 502, "upstream_error")]
@@ -362,7 +420,7 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
     }
 
     // configure runs before the gateway's services are added, so what it registers is used in their place.
-    private ServiceProvider Services(Action<IServiceCollection>? configure = null)
+    private ServiceProvider Services(Action<IServiceCollection>? configure = null, GatewayPolicy? policy = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -372,7 +430,7 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         services.AddSingleton<IRequestOutcomeSink>(_outcomes);
         configure?.Invoke(services);
         var settings = new GatewaySettings(GatewaySettings.DefaultClockSkewSeconds, allowHttpIssuers: false);
-        GatewayHost.AddGatewayServices(services, _policy, settings);
+        GatewayHost.AddGatewayServices(services, policy ?? _policy, settings);
         return services.BuildServiceProvider();
     }
 

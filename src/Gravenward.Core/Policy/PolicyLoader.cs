@@ -9,9 +9,13 @@ public static class PolicyLoader
     private static readonly UTF8Encoding _strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     /// <exception cref="PolicyLoadException">The file cannot be read or fails a check.</exception>
-    public static GatewayPolicy Load(string path)
+    public static GatewayPolicy Load(string path) => Load(path, PolicyLoadOptions.Default);
+
+    /// <exception cref="PolicyLoadException">The file cannot be read or fails a check.</exception>
+    internal static GatewayPolicy Load(string path, PolicyLoadOptions options)
     {
         ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(options);
 
         byte[] bytes;
         try
@@ -27,7 +31,7 @@ public static class PolicyLoader
             throw new PolicyLoadException(path, null, "the file cannot be read", ex);
         }
 
-        return Parse(bytes, path);
+        return Parse(bytes, path, options);
     }
 
     /// <summary>
@@ -39,10 +43,10 @@ public static class PolicyLoader
     {
         ArgumentNullException.ThrowIfNull(yamlText);
         ArgumentNullException.ThrowIfNull(displayPath);
-        return Parse(Encoding.UTF8.GetBytes(yamlText), displayPath);
+        return Parse(Encoding.UTF8.GetBytes(yamlText), displayPath, PolicyLoadOptions.Default);
     }
 
-    private static GatewayPolicy Parse(byte[] bytes, string filePath)
+    private static GatewayPolicy Parse(byte[] bytes, string filePath, PolicyLoadOptions options)
     {
         // AUD-5 policy_hash: SHA-256 over the raw bytes, before any decoding.
         var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -68,6 +72,6 @@ public static class PolicyLoader
             throw new PolicyLoadException(filePath, null, "the file is not valid UTF-8", ex);
         }
 
-        return new PolicyParser(filePath).Parse(text, sha256);
+        return new PolicyParser(filePath, options.CheckUpstreamCaFiles).Parse(text, sha256);
     }
 }
