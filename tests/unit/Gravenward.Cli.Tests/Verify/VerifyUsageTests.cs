@@ -171,9 +171,9 @@ public sealed class VerifyUsageTests : IDisposable
         ];
         Assert.Equal(expected, result.Stdout.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
         Assert.Equal(0, json.ExitCode);
-        var expectedJson = JsonNode.Parse($$"""
+        var expectedJson = JsonNode.Parse($$$"""
             {"result":"ok","warnings":[],"warning_count":0,"note":"no log files yet",
-             "checked":{"files":0,"entries":0,"instance_id":"{{TestChain.InstanceId}}"}}
+             "checked":{"files":0,"entries":0,"instance_id":"{{{TestChain.InstanceId}}}"}}
             """);
         Assert.True(JsonNode.DeepEquals(expectedJson, JsonNode.Parse(json.Text)), json.Text);
     }
@@ -248,9 +248,9 @@ public sealed class VerifyUsageTests : IDisposable
         var json = VerifyAsJson(_folder);
 
         Assert.Equal(0, json.ExitCode);
-        var expected = JsonNode.Parse($$"""
+        var expected = JsonNode.Parse($$$"""
             {"result":"ok","warnings":[],"warning_count":0,
-             "checked":{"files":3,"entries":12,"first_seq":0,"last_seq":11,"instance_id":"{{TestChain.InstanceId}}"}}
+             "checked":{"files":3,"entries":12,"first_seq":0,"last_seq":11,"instance_id":"{{{TestChain.InstanceId}}}"}}
             """);
         Assert.True(JsonNode.DeepEquals(expected, JsonNode.Parse(json.Text)), json.Text);
         Assert.Single(json.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries));
@@ -267,14 +267,14 @@ public sealed class VerifyUsageTests : IDisposable
         var json = VerifyAsJson(_folder, "--anchors", anchors);
 
         Assert.Equal(1, json.ExitCode);
-        var expected = JsonNode.Parse($$"""
+        var expected = JsonNode.Parse($$$"""
             {"result":"problem",
              "problem":{"type":"missing_entry","file":"audit-000002.jsonl","line":3,"seq":8,"detail":"seq 7 is missing (AUD-4)"},
              "warnings":[],"warning_count":0,
              "anchors":{"matched":1,"hash_differs":0,"missing_from_chain":0,"outside_retained_log":0,"outside_checked_file":0,"not_checked":1,
                         "other_instance":0,"log_missing":0,"problems":[],"problem_count":0,"other_instances":[],
                         "other_instance_count":0,"all_instances":false},
-             "checked":{"files":2,"entries":7,"first_seq":0,"last_seq":6,"instance_id":"{{TestChain.InstanceId}}"}}
+             "checked":{"files":2,"entries":7,"first_seq":0,"last_seq":6,"instance_id":"{{{TestChain.InstanceId}}}"}}
             """);
         Assert.True(JsonNode.DeepEquals(expected, JsonNode.Parse(json.Text)), json.Text);
     }
