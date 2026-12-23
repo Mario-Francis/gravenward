@@ -273,6 +273,12 @@ public sealed class AuditWriter : IAsyncDisposable
         CheckFields(entryFields);
         cancellationToken.ThrowIfCancellationRequested();
 
+        // Once the last entry was asked for, every append is Stopped, whatever state the writer is in.
+        if (Volatile.Read(ref _closing))
+        {
+            return AuditAppendResult.NotWritten(AuditAppendStatus.Stopped);
+        }
+
         var state = _state;
         if (state.Status != AuditWriterStatus.Ready)
         {

@@ -185,7 +185,7 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         var entries = await WaitForEntriesAsync(2 + 1 + 9 + 2 + 1);
         var decisions = entries.Where(entry => Text(entry, "type") == "decision").ToList();
         Assert.Equal(Joined([.. Enumerable.Repeat("deny", 9), "allow"]), Joined(decisions.Select(entry => Text(entry, "decision"))));
-        var requestId = allowed.Response.Headers["X-Request-Id"].ToString();
+        var requestId = Text(Assert.Single(decisions, entry => Text(entry, "decision") == "allow"), "request_id");
         Assert.Equal("decision,completion", Types(entries.Where(entry => entry.ContainsKey("request_id") && Text(entry, "request_id") == requestId)));
         var dropped = Assert.Single(entries, entry => Text(entry, "type") == "denies_dropped");
         Assert.Equal(6, Number(dropped, "count"));
@@ -297,10 +297,13 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         await pipeline.HandleAsync(context);
 
         Assert.Equal(201, context.Response.StatusCode);
-        var requestId = context.Response.Headers["X-Request-Id"].ToString();
         var entries = await WaitForEntriesAsync(4);
         Assert.Equal("chain_start,gateway_start,decision,completion", Types(entries));
         var (decision, completion) = (entries[2], entries[3]);
+
+        // The X-Request-Id header is set when the response starts, which a DefaultHttpContext never does.
+        var requestId = Text(decision, "request_id");
+        Assert.NotEmpty(requestId);
         Assert.Equal(requestId, Text(decision, "request_id"));
         Assert.Equal("allow", Text(decision, "decision"));
         Assert.Equal(requestId, Text(completion, "request_id"));
