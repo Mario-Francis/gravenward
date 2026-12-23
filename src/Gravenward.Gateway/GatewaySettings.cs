@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using Gravenward.Audit.Writing;
+using OpenTelemetry.Exporter;
 
 namespace Gravenward.Gateway;
 
@@ -18,6 +19,11 @@ internal sealed class GatewaySettings
     public const string AuditDirectoryVariable = "GRAVENWARD_AUDIT_DIR";
     public const string DefaultAuditDirectory = "/var/lib/gravenward/audit";
     public const string AuditRotateVariable = "GRAVENWARD_AUDIT_ROTATE_MB";
+    public const string AnchorIntervalVariable = "GRAVENWARD_ANCHOR_INTERVAL_S";
+    public const string OtlpEndpointVariable = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    public const string OtlpProtocolVariable = "OTEL_EXPORTER_OTLP_PROTOCOL";
+    public const int DefaultAnchorIntervalSeconds = 300;
+    public const int MaxAnchorIntervalSeconds = 300;
     public const int DefaultClockSkewSeconds = 120;
     public const int MaxClockSkewSeconds = 120;
     public const int DefaultListenPort = 8080;
@@ -42,7 +48,10 @@ internal sealed class GatewaySettings
         IPEndPoint healthListen,
         IReadOnlyList<IPNetwork> trustedProxies,
         string? auditDirectory = null,
-        int auditRotateMegabytes = AuditWriter.DefaultRotateMegabytes)
+        int auditRotateMegabytes = AuditWriter.DefaultRotateMegabytes,
+        int anchorIntervalSeconds = DefaultAnchorIntervalSeconds,
+        Uri? otlpEndpoint = null,
+        OtlpExportProtocol? otlpProtocol = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(clockSkewSeconds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(clockSkewSeconds, MaxClockSkewSeconds);
@@ -53,6 +62,13 @@ internal sealed class GatewaySettings
         ArgumentOutOfRangeException.ThrowIfZero(healthListen.Port);
         ArgumentOutOfRangeException.ThrowIfLessThan(auditRotateMegabytes, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(auditRotateMegabytes, AuditWriter.MaxRotateMegabytes);
+        ArgumentOutOfRangeException.ThrowIfLessThan(anchorIntervalSeconds, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(anchorIntervalSeconds, MaxAnchorIntervalSeconds);
+        if (otlpEndpoint is not null && !IsOtlpEndpoint(otlpEndpoint))
+        {
+            throw new ArgumentException("The OTLP endpoint must be an absolute http or https URL.", nameof(otlpEndpoint));
+        }
+
         if (listen.Port == healthListen.Port)
         {
             throw new ArgumentException("The health endpoint needs a port of its own.", nameof(healthListen));
@@ -66,6 +82,9 @@ internal sealed class GatewaySettings
         TrustedProxies = Array.AsReadOnly(_trustedProxies);
         AuditDirectory = Path.GetFullPath(auditDirectory ?? DefaultAuditDirectory);
         AuditRotateMegabytes = auditRotateMegabytes;
+        AnchorIntervalSeconds = anchorIntervalSeconds;
+        OtlpEndpoint = otlpEndpoint;
+        OtlpProtocol = otlpProtocol;
     }
 
     /// <summary>IDN-3.</summary>
@@ -93,6 +112,20 @@ internal sealed class GatewaySettings
     /// <summary>AUD-7: the rotation size, in mebibytes of 1,048,576 bytes.</summary>
     public int AuditRotateMegabytes { get; }
 
+    /// <summary>ANC-1: the most time between two anchors.</summary>
+    public int AnchorIntervalSeconds { get; }
+
+    public TimeSpan AnchorInterval => TimeSpan.FromSeconds(AnchorIntervalSeconds);
+
+    /// <summary>
+    /// ANC-3: where anchors are exported, the OTLP base URL; null when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is not set, and
+    /// anchoring is then off (TEL-4). Never logged: an endpoint URL can carry a key.
+    /// </summary>
+    public Uri? OtlpEndpoint { get; }
+
+    /// <summary><c>OTEL_EXPORTER_OTLP_PROTOCOL</c>; null leaves the OpenTelemetry SDK's default (gRPC).</summary>
+    public OtlpExportProtocol? OtlpProtocol { get; }
+
     /// <exception cref="GatewaySettingsException">A variable holds a value that is not allowed.</exception>
     public static GatewaySettings Read(Func<string, string?> getVariable)
     {
@@ -114,7 +147,10 @@ internal sealed class GatewaySettings
             healthListen,
             ReadTrustedProxies(getVariable(TrustedProxiesVariable)),
             ReadAuditDirectory(getVariable(AuditDirectoryVariable)),
-            ReadAuditRotate(getVariable(AuditRotateVariable)));
+            ReadAuditRotate(getVariable(AuditRotateVariable)),
+            ReadAnchorInterval(getVariable(AnchorIntervalVariable)),
+            ReadOtlpEndpoint(getVariable(OtlpEndpointVariable)),
+            ReadOtlpProtocol(getVariable(OtlpProtocolVariable)));
     }
 
     /// <summary>RTE-6. An IPv4-mapped IPv6 peer counts as its IPv4 address.</summary>
@@ -268,6 +304,71 @@ internal sealed class GatewaySettings
         }
 
         return megabytes;
+    }
+
+    private static int ReadAnchorInterval(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return DefaultAnchorIntervalSeconds;
+        }
+
+        if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
+            || seconds < 1
+            || seconds > MaxAnchorIntervalSeconds)
+        {
+            throw new GatewaySettingsException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{AnchorIntervalVariable} must be a whole number of seconds from 1 to {MaxAnchorIntervalSeconds} (got '{value}')"));
+        }
+
+        return seconds;
+    }
+
+    // The value is not repeated in the message: an endpoint URL can carry a key in its query or user info.
+    private static Uri? ReadOtlpEndpoint(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        if (char.IsWhiteSpace(value[0])
+            || char.IsWhiteSpace(value[^1])
+            || !Uri.TryCreate(value, UriKind.Absolute, out var endpoint)
+            || !IsOtlpEndpoint(endpoint))
+        {
+            throw new GatewaySettingsException(
+                $"{OtlpEndpointVariable} must be an absolute http:// or https:// URL, such as http://localhost:4317");
+        }
+
+        return endpoint;
+    }
+
+    private static bool IsOtlpEndpoint(Uri endpoint) =>
+        endpoint.IsAbsoluteUri
+        && endpoint.Scheme is "http" or "https"
+        && endpoint.Host.Length > 0;
+
+    // The values of the OpenTelemetry specification that the .NET exporter supports; http/json is not one.
+    private static OtlpExportProtocol? ReadOtlpProtocol(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        if (string.Equals(value, "grpc", StringComparison.OrdinalIgnoreCase))
+        {
+            return OtlpExportProtocol.Grpc;
+        }
+
+        if (string.Equals(value, "http/protobuf", StringComparison.OrdinalIgnoreCase))
+        {
+            return OtlpExportProtocol.HttpProtobuf;
+        }
+
+        throw new GatewaySettingsException($"{OtlpProtocolVariable} must be grpc or http/protobuf (got '{value}')");
     }
 
     private static IPEndPoint ReadEndPoint(string variable, string? value, int defaultPort)

@@ -10,11 +10,14 @@ namespace Gravenward.Gateway.IntegrationTests;
 // T13 with the built gateway as its own process, as it runs in a container. OPS-3: after SIGTERM the request in flight
 // finishes, its completion entry is written, and the last entry is gateway_stop. Deferred from T07, IDN-12 end to end:
 // an http:// issuer with GRAVENWARD_ALLOW_HTTP_ISSUERS=true prints the startup warning, gateway_start records the
-// setting, and its tokens are checked and recorded.
+// setting, and its tokens are checked and recorded. T15: without an OTLP endpoint, the warning that anchoring is off.
 public sealed class ProcessAuditTests : IAsyncLifetime
 {
     private const string _httpIssuersWarning =
         "gravenward: warning: GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests";
+
+    private const string _anchoringOffWarning =
+        "gravenward: warning: anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)";
 
     private readonly TempAuditFolder _audit = new();
     private LegacyRecordsServer? _records;
@@ -102,6 +105,23 @@ public sealed class ProcessAuditTests : IAsyncLifetime
         var decision = AuditLog.Decision(AuditLog.OfRequest(entries, requestId));
         Assert.Equal(HttpIdentityProvider.Name, Text(decision["caller"]!.AsObject(), "issuer"));
         Assert.Equal("allow", Text(decision, "decision"));
+    }
+
+    // T15, ANC-3 and TEL-4: without OTEL_EXPORTER_OTLP_ENDPOINT the gateway works, says that anchoring is off, and
+    // writes no anchor_emitted entry.
+    [Fact]
+    public async Task GatewayWithoutAnOtlpEndpointSaysThatAnchoringIsOff()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var environment = new Dictionary<string, string> { ["OTEL_EXPORTER_OTLP_ENDPOINT"] = string.Empty };
+        await using var gateway = await GatewayProcess.StartReadyAsync(Policy(issuers: string.Empty), _audit.Folder, cancellationToken, environment);
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = gateway.Address, Timeout = TimeSpan.FromSeconds(30) };
+
+        using var response = await client.GetAsync(new Uri("/api/records/slow?delay_ms=0", UriKind.Relative), cancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains(_anchoringOffWarning, gateway.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain(AuditLog.Read(_audit.Folder), entry => Text(entry, "type") == "anchor_emitted");
     }
 
     private string Policy(string issuers) =>

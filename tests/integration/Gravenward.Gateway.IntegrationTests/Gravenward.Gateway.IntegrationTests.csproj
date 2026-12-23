@@ -25,6 +25,7 @@
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestKey.cs" Link="Shared/TestKey.cs" />
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestTokens.cs" Link="Shared/TestTokens.cs" />
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TempAuditFolder.cs" Link="Shared/TempAuditFolder.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\UnresponsiveCollector.cs" Link="Shared/UnresponsiveCollector.cs" />
     <Compile Include="..\..\unit\Gravenward.Audit.Tests\Support\AuditChain.cs" Link="Shared/AuditChain.cs" />
   </ItemGroup>
   <ItemGroup>

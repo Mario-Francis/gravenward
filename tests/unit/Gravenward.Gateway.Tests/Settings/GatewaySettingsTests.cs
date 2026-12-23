@@ -1,9 +1,11 @@
 using System.Net;
+using OpenTelemetry.Exporter;
 
 namespace Gravenward.Gateway.Tests.Settings;
 
 // T07: section 8 settings read by token validation (IDN-3, IDN-12). T08: listen addresses (OPS-2) and trusted proxies (RTE-6).
-// T11: the audit folder. T12: the rotation size (AUD-7).
+// T11: the audit folder. T12: the rotation size (AUD-7). T15: the anchor interval (ANC-1) and the OTLP endpoint and
+// protocol (ANC-3).
 public sealed class GatewaySettingsTests
 {
     private const string _endPointRule =
@@ -333,6 +335,108 @@ public sealed class GatewaySettingsTests
         Assert.Equal(
             $"GRAVENWARD_AUDIT_ROTATE_MB must be a whole number of mebibytes (1,048,576 bytes each) from 1 to 10240 (got '{value}')",
             ex.Message);
+    }
+
+    [Fact]
+    public void AnchorIntervalDefaultsTo300Seconds()
+    {
+        Assert.Equal(300, GatewaySettings.Read(_ => null).AnchorIntervalSeconds);
+        Assert.Equal(TimeSpan.FromMinutes(5), GatewaySettings.Read(_ => " ").AnchorInterval);
+        Assert.Equal(300, new GatewaySettings(120, allowHttpIssuers: false).AnchorIntervalSeconds);
+    }
+
+    [Theory]
+    [InlineData("1", 1)]
+    [InlineData("60", 60)]
+    [InlineData("300", 300)]
+    public void AnchorIntervalFrom1To300IsAccepted(string value, int expected)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.AnchorIntervalVariable, value));
+
+        Assert.Equal(expected, settings.AnchorIntervalSeconds);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("301")]
+    [InlineData("-1")]
+    [InlineData("+5")]
+    [InlineData(" 5")]
+    [InlineData("1.5")]
+    [InlineData("5s")]
+    [InlineData("abc")]
+    [InlineData("99999999999")]
+    public void OtherAnchorIntervalsStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.AnchorIntervalVariable, value)));
+
+        Assert.Equal($"GRAVENWARD_ANCHOR_INTERVAL_S must be a whole number of seconds from 1 to 300 (got '{value}')", ex.Message);
+    }
+
+    // TEL-4: export is off by default.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void NoOtlpEndpointLeavesAnchoringOff(string? value)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.OtlpEndpointVariable, value!));
+
+        Assert.Null(settings.OtlpEndpoint);
+        Assert.Null(settings.OtlpProtocol);
+    }
+
+    [Theory]
+    [InlineData("http://collector:4317")]
+    [InlineData("https://otel.example.test:4318/base/")]
+    [InlineData("http://[::1]:4317")]
+    public void OtlpEndpointIsRead(string value)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.OtlpEndpointVariable, value));
+
+        Assert.Equal(new Uri(value), settings.OtlpEndpoint);
+    }
+
+    // The value is left out of the message: an endpoint can carry a key.
+    [Theory]
+    [InlineData("collector:4317")]
+    [InlineData("ftp://collector:4317")]
+    [InlineData("/v1/logs")]
+    [InlineData("http://")]
+    [InlineData(" http://collector:4317")]
+    [InlineData("http://collector:4317 ")]
+    public void OtherOtlpEndpointsStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.OtlpEndpointVariable, value)));
+
+        Assert.Equal("OTEL_EXPORTER_OTLP_ENDPOINT must be an absolute http:// or https:// URL, such as http://localhost:4317", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("grpc", OtlpExportProtocol.Grpc)]
+    [InlineData("http/protobuf", OtlpExportProtocol.HttpProtobuf)]
+    [InlineData("HTTP/PROTOBUF", OtlpExportProtocol.HttpProtobuf)]
+    public void OtlpProtocolIsRead(string value, OtlpExportProtocol expected)
+    {
+        var settings = GatewaySettings.Read(Vars(
+            (GatewaySettings.OtlpEndpointVariable, "http://collector:4318"),
+            (GatewaySettings.OtlpProtocolVariable, value)));
+
+        Assert.Equal(expected, settings.OtlpProtocol);
+    }
+
+    [Theory]
+    [InlineData("http/json")]
+    [InlineData("http")]
+    [InlineData("grpc ")]
+    public void OtherOtlpProtocolsStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.OtlpProtocolVariable, value)));
+
+        Assert.Equal($"OTEL_EXPORTER_OTLP_PROTOCOL must be grpc or http/protobuf (got '{value}')", ex.Message);
     }
 
     private static Func<string, string?> Only(string variable, string value) =>

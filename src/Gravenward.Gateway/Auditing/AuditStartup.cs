@@ -1,5 +1,6 @@
 using System.Globalization;
 using Gravenward.Audit.Writing;
+using Gravenward.Gateway.Anchoring;
 using Gravenward.Gateway.Pipeline;
 
 namespace Gravenward.Gateway.Auditing;
@@ -11,7 +12,8 @@ namespace Gravenward.Gateway.Auditing;
 /// the web server, which stops before this service, takes no new ones. Those still running are then aborted, and each
 /// records itself as <c>shutdown_aborted</c>; one that has not handed over its entry <see cref="AbortGrace"/> later has
 /// it handed over for it. Then <c>gateway_stop</c> is written as the writer's last entry, and the writer forces
-/// everything to disk, closes the log file and releases the lock.
+/// everything to disk, closes the log file and releases the lock. Last, the final anchor names the newest synced entry,
+/// <c>gateway_stop</c> after a clean stop, and the anchors still queued get a few seconds to be exported (T15).
 /// </summary>
 internal sealed class AuditStartup : IHostedLifecycleService
 {
@@ -21,9 +23,10 @@ internal sealed class AuditStartup : IHostedLifecycleService
     /// <summary>How long aborted requests get to hand over their last entry before the stop hands it over for them.</summary>
     public static readonly TimeSpan DefaultAbortGrace = TimeSpan.FromSeconds(3);
 
-    // Each step has its own limit, so a stop never waits for ever: 30 s for requests, 3 s after the abort (and 3 s more
-    // for any the server let in meanwhile), 5 s for gateway_stop and the writer's own 10 s for a write that hangs stay
-    // inside DEP-2's 60 s grace.
+    // Each step has its own limit, so a stop never waits for ever. At worst: 30 s for requests, 3 s after the abort and
+    // 3 s more for any the server let in meanwhile, 5 s for gateway_stop, the writer's own 10 s for a write that hangs,
+    // and 5 s for the last anchors' export (AnchorExport.FlushTimeout): 56 s, inside DEP-2's 60 s grace. The anchor
+    // service, which stops before this one, only cancels its waits.
     internal static readonly TimeSpan StopEntryTimeout = TimeSpan.FromSeconds(5);
 
     private const string _logPrefix = "gravenward: audit: ";
@@ -31,9 +34,11 @@ internal sealed class AuditStartup : IHostedLifecycleService
     private readonly AuditWriter _writer;
     private readonly InFlightRequests _inFlight;
     private readonly TextWriter _log;
+    private readonly AnchorService? _anchors;
     private Task? _drain;
 
-    public AuditStartup(AuditWriter writer, InFlightRequests inFlight, TextWriter log)
+    /// <param name="anchors">Emits the final anchor once the writer has stopped; null in tests of the stop alone.</param>
+    public AuditStartup(AuditWriter writer, InFlightRequests inFlight, TextWriter log, AnchorService? anchors = null)
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(inFlight);
@@ -41,6 +46,7 @@ internal sealed class AuditStartup : IHostedLifecycleService
         _writer = writer;
         _inFlight = inFlight;
         _log = log;
+        _anchors = anchors;
     }
 
     /// <summary><see cref="DefaultDrainTimeout"/>; a test can make it shorter.</summary>
@@ -68,7 +74,7 @@ internal sealed class AuditStartup : IHostedLifecycleService
 
     // The host's token is not used: each step is bounded here, and gateway_stop and the final sync are what OPS-3 asks
     // for even once the host's time is up.
-    // Whatever fails before, gateway_stop is still tried and the writer still disposed.
+    // Whatever fails before, gateway_stop is still tried, the writer still disposed and the final anchor still emitted.
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         try
@@ -90,7 +96,18 @@ internal sealed class AuditStartup : IHostedLifecycleService
             }
             finally
             {
-                await _writer.DisposeAsync();
+                try
+                {
+                    await _writer.DisposeAsync();
+                }
+                finally
+                {
+                    // After the dispose, which forces gateway_stop to disk, so the final anchor can name it (ANC-6).
+                    if (_anchors is not null)
+                    {
+                        await _anchors.FinishAsync();
+                    }
+                }
             }
         }
     }

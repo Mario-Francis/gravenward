@@ -65,6 +65,21 @@ public static class AuditFields
     /// <summary><c>chain_recovered</c>: how many bytes were moved.</summary>
     public const string PartialBytes = "partial_bytes";
 
+    /// <summary>
+    /// ANC-4: an anchor was handed to the OpenTelemetry exporter. Emitted, not sent: delivery is never confirmed. It names
+    /// the anchored entry in <see cref="AnchorSeq"/>, <see cref="AnchorHash"/> and <see cref="AnchorTs"/>.
+    /// </summary>
+    public const string AnchorEmitted = "anchor_emitted";
+
+    /// <summary><c>anchor_emitted</c>: the anchored entry's <c>seq</c>.</summary>
+    public const string AnchorSeq = "anchor_seq";
+
+    /// <summary><c>anchor_emitted</c>: the anchored entry's <c>hash</c>.</summary>
+    public const string AnchorHash = "anchor_hash";
+
+    /// <summary><c>anchor_emitted</c>: the anchored entry's <c>ts</c>.</summary>
+    public const string AnchorTs = "anchor_ts";
+
     /// <summary>The fields the writer adds to every entry; a caller must not supply them.</summary>
     public static IReadOnlyList<string> Reserved { get; } = [Version, Seq, Timestamp, InstanceId, PrevHash, Hash];
 }

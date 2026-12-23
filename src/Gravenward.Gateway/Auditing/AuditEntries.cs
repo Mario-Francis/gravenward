@@ -5,9 +5,10 @@ using Gravenward.Gateway.Pipeline;
 namespace Gravenward.Gateway.Auditing;
 
 /// <summary>
-/// The member sets of <c>decision</c>, <c>completion</c> and <c>gateway_stop</c> entries (sections 7.1, 7.2); the writer
-/// adds the common fields. A member with no value, or an empty string, is left out (section 7.3). Every string has its
-/// unpaired surrogates replaced with U+FFFD first, so caller-supplied text can never make the writer refuse an entry.
+/// The member sets of <c>decision</c>, <c>completion</c>, <c>gateway_stop</c> and <c>anchor_emitted</c> entries
+/// (sections 7.1, 7.2); the writer adds the common fields. A member with no value, or an empty string, is left out
+/// (section 7.3). Every string has its unpaired surrogates replaced with U+FFFD first, so caller-supplied text can never
+/// make the writer refuse an entry.
 /// </summary>
 internal static class AuditEntries
 {
@@ -64,6 +65,19 @@ internal static class AuditEntries
     }
 
     public static JsonObject GatewayStop() => new() { [AuditFields.Type] = AuditFields.GatewayStop };
+
+    /// <summary>ANC-4: the anchor just emitted, naming the entry it anchors.</summary>
+    public static JsonObject AnchorEmitted(AuditSyncPoint anchor)
+    {
+        ArgumentNullException.ThrowIfNull(anchor);
+        return new JsonObject
+        {
+            [AuditFields.Type] = AuditFields.AnchorEmitted,
+            [AuditFields.AnchorSeq] = anchor.Seq,
+            [AuditFields.AnchorHash] = anchor.Hash,
+            [AuditFields.AnchorTs] = anchor.Timestamp,
+        };
+    }
 
     /// <summary>
     /// The one place that turns a caller into its audit form: <c>"anonymous"</c>, or an object of <c>issuer</c>,
