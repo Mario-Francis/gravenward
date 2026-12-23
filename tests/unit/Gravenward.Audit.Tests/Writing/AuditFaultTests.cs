@@ -10,10 +10,16 @@ namespace Gravenward.Audit.Tests.Writing;
 // T12: AUD-9 and proposal 6. A write, sync, rotation or folder check that fails makes the writer faulted: not ready, and
 // every append fails at once. Each retry closes the log file, recovers the folder as a start does (AUD-12) and reopens
 // it; once one succeeds the writer is ready again. A problem in the folder itself fails it for good. The retry and the
-// check run every 5 s; the tests use shorter times.
+// check run every 5 s; the tests use shorter times, or a clock that moves only when the test moves it.
 public sealed class AuditFaultTests : IDisposable
 {
     private static readonly TimeSpan _shortRetry = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan _second = TimeSpan.FromSeconds(1);
+
+    // Part of an entry, as a crash part way through a write leaves it.
+    private static readonly byte[] _partial = Encoding.UTF8.GetBytes("{\"hash\":\"0f8f");
+
+    private readonly FakeTime _time = new();
 
     private readonly TestAuditFolder _folder = new();
     private readonly TestLog _operatingLog = new();
@@ -33,7 +39,7 @@ public sealed class AuditFaultTests : IDisposable
     [Fact]
     public async Task WriteFailureIsRetriedAndTheWriterIsReadyAgain()
     {
-        await using var writer = await StartAsync(retryInterval: TimeSpan.FromSeconds(1));
+        await using var writer = await StartAsync(retryInterval: _second, time: _time);
         var faultedLog = _log!;
         faultedLog.Fault = new IOException("No space left on device");
 
@@ -42,6 +48,10 @@ public sealed class AuditFaultTests : IDisposable
         Assert.False(writer.State.IsReady);
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "refused"));
 
+        // Not before the retry interval has passed.
+        await WaitForRetryAsync(_second);
+        Assert.Equal(AuditWriterStatus.Faulted, writer.State.Status);
+        _time.Advance(_second);
         await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
         Assert.True(faultedLog.IsDisposed);
         Assert.Equal(2, (await AppendAsync(writer, "after")).Seq);
@@ -101,21 +111,29 @@ public sealed class AuditFaultTests : IDisposable
     [Fact]
     public async Task FaultLastsUntilARetrySucceeds()
     {
-        await using var writer = await StartAsync(retryInterval: TimeSpan.FromMilliseconds(50));
+        await using var writer = await StartAsync(retryInterval: _second, time: _time);
         _cannotOpen = true;
         _log!.Fault = new IOException("No space left on device");
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "lost"));
 
-        await Task.Delay(500, TestContext.Current.CancellationToken);
+        // Two retries fail; after each the next one waits.
+        for (var retry = 1; retry <= 2; retry++)
+        {
+            await WaitForRetryAsync(retry * _second);
+            _time.Advance(_second);
+        }
+
+        await WaitForRetryAsync(3 * _second);
         Assert.Equal(AuditWriterStatus.Faulted, writer.State.Status);
         Assert.Equal($"cannot open the audit chain in {_folder.Root}: Input/output error", writer.State.Reason);
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "refused"));
         Assert.Equal(
-            $"gravenward: audit: not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 0.05 s (AUD-9)"
+            $"gravenward: audit: not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 1 s (AUD-9)"
                 + $"|gravenward: audit: still not ready: cannot open the audit chain in {_folder.Root}: Input/output error",
             string.Join("|", _operatingLog.Lines));
 
         _cannotOpen = false;
+        _time.Advance(_second);
         await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
         Assert.True((await AppendAsync(writer, "after")).IsWritten);
     }
@@ -155,18 +173,91 @@ public sealed class AuditFaultTests : IDisposable
     [Fact]
     public async Task ChangedLastLineFoundByARetryFailsTheWriterForGood()
     {
-        await using var writer = await StartAsync(retryInterval: TimeSpan.FromSeconds(1));
+        await using var writer = await StartAsync(retryInterval: _second, time: _time);
         _log!.Fault = new IOException("No space left on device");
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "lost"));
-        await Task.Delay(200, TestContext.Current.CancellationToken);
+
+        // The retry waits with the log file closed; the last line changes meanwhile.
+        await WaitForRetryAsync(_second);
+        Assert.True(_log!.IsDisposed);
         var text = Encoding.UTF8.GetString(_folder.ReadBytes("audit-000001.jsonl"))
             .Replace("\"commit\":\"", "\"commit\":\"x", StringComparison.Ordinal);
         _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes(text));
+        _time.Advance(_second);
 
         await TestWriters.WaitForAsync(() => writer.State.Status == AuditWriterStatus.Failed, () => $"{writer.State}");
         Assert.Contains("is not a valid entry (HashMismatch)", writer.State.Reason, StringComparison.Ordinal);
-        await Task.Delay(1500, TestContext.Current.CancellationToken);
+
+        // No retry is waiting, and none comes however long the clock runs.
+        Assert.Equal(0, _time.PendingTimerCount);
+        _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(0, _time.PendingTimerCount);
         Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "refused"));
+    }
+
+    // QA (AUD-12): the bytes of a partly written line are gone from the log file once moved, so when the write of the
+    // chain_recovered recording the move fails, the retry still writes it, though it finds nothing left to move. A write
+    // that fails part way leaves another part, which the retry moves and records after the first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChainRecoveredIsWrittenByTheRetryWhenTheRecoveryWriteFails(bool partWay)
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.AppendBytes("audit-000001.jsonl", _partial);
+        var opens = 0;
+        Stream OpenLog(string path)
+        {
+            var stream = new ControlledStream(path);
+            if (Interlocked.Increment(ref opens) == 1)
+            {
+                var fault = new IOException("No space left on device");
+                if (partWay)
+                {
+                    stream.FailPartWay(20, fault);
+                }
+                else
+                {
+                    stream.Fault = fault;
+                }
+            }
+
+            _log = stream;
+            return stream;
+        }
+
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, _time, _operatingLog, openLog: OpenLog, retryInterval: _second),
+            AuditWriterStatus.Faulted);
+
+        // Moved, and the log file cut back, before the write failed.
+        Assert.Equal(_partial, _folder.ReadBytes("audit-000001.jsonl.partial"));
+        Assert.Equal("chain_start,gateway_start", Types(ReadEntries(_folder.FirstLogPath, out var left)));
+        Assert.Equal(partWay ? 20 : 0, left.Length);
+
+        await WaitForRetryAsync(_second);
+        _time.Advance(_second);
+        await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
+
+        var entries = ReadChain(_folder.FirstLogPath);
+        var recovered = entries.Skip(2).Where(entry => Text(entry, "type") == "chain_recovered").ToList();
+        Assert.Equal(
+            "chain_start,gateway_start,chain_recovered," + (partWay ? "chain_recovered," : string.Empty) + "gateway_start",
+            Types(entries));
+        Assert.Equal("audit-000001.jsonl.partial", Text(recovered[0], "partial_file"));
+        Assert.Equal(_partial.Length, Number(recovered[0], "partial_bytes"));
+        if (partWay)
+        {
+            Assert.Equal("audit-000001.jsonl.partial.2", Text(recovered[1], "partial_file"));
+            Assert.Equal(20L, Number(recovered[1], "partial_bytes"));
+            Assert.Equal(20, _folder.ReadBytes("audit-000001.jsonl.partial.2").Length);
+        }
+
+        // Recorded once: a later start finds nothing more to record.
+        await writer.DisposeAsync();
+        await TestWriters.RunOnceAsync(_folder.Root);
+        Assert.Equal(recovered.Count, ReadChain(_folder.FirstLogPath).Count(entry => Text(entry, "type") == "chain_recovered"));
     }
 
     // A first start whose write fails part way is retried as a start: the part of chain_start is moved and the first
@@ -308,11 +399,17 @@ public sealed class AuditFaultTests : IDisposable
         }
     }
 
+    // The writer computes its waits from the clock, so the clock may move only once the retry waits on a timer at that
+    // time from the start.
+    private async Task WaitForRetryAsync(TimeSpan at) =>
+        await TestWriters.WaitForAsync(() => _time.HasTimerDueAt(at), () => $"no retry due at {at}; the clock is at {_time.Elapsed}");
+
     // A writer whose log stream the test controls, whose reopening can be made to fail, and whose folder check can be
-    // made to fail.
-    private Task<AuditWriter> StartAsync(TimeSpan? retryInterval = null, TimeSpan? writeCheckInterval = null) =>
+    // made to fail; its timers are the system's unless the test gives a clock.
+    private Task<AuditWriter> StartAsync(TimeSpan? retryInterval = null, TimeSpan? writeCheckInterval = null, TimeProvider? time = null) =>
         TestWriters.StartAsync(TestWriters.Options(
             _folder.Root,
+            time,
             log: _operatingLog,
             openLog: path =>
             {

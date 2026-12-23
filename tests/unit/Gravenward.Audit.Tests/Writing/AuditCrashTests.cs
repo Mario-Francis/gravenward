@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -11,7 +12,8 @@ namespace Gravenward.Audit.Tests.Writing;
 // T12: AUD-10, AUD-12, ANC-6. A writer in a process of its own (tests/tools/Gravenward.AuditStress) appends entries from
 // several tasks, rotating at 1 MiB, and is killed (SIGKILL on Unix), so it has no chance to stop. Every complete line
 // still verifies, the chain reaches at least the last entry the process reported as forced to disk, and a new writer on
-// the folder moves any partly written line aside and continues the chain.
+// the folder moves any partly written line aside and continues the chain. The tool's standard input is a pipe from this
+// test, so the tool also stops if the test dies before it kills it.
 public sealed class AuditCrashTests : IDisposable
 {
     private const string _stressDllKey = "GravenwardAuditStressDll";
@@ -63,6 +65,11 @@ public sealed class AuditCrashTests : IDisposable
             }
         }
 
+        // The page cache survives a SIGKILL, so lines written after the last sync are still in the files here: this test
+        // shows that LastSynced never names an entry that was not written, that every complete line verifies and that a
+        // restart recovers. That the writer forces the files to disk is shown by the SyncCount tests (AuditSyncTests,
+        // AuditRotationTests), since only a power loss would lose the lines that were not.
+        //
         // Every line up to the last complete one verifies, across the rotated files, and covers what was reported synced.
         var reported = Interlocked.Read(ref _lastSynced);
         var entries = ReadFolderChain(_folder.Root, out var partial);
@@ -103,6 +110,7 @@ public sealed class AuditCrashTests : IDisposable
         {
             WorkingDirectory = Path.GetDirectoryName(stressDll)!,
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -122,6 +130,16 @@ public sealed class AuditCrashTests : IDisposable
         }
         catch
         {
+            // A process that started must not be left running, writing to a folder that is about to be deleted.
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                // It never started, has already exited, or cannot be killed; the first error is the one to report.
+            }
+
             process.Dispose();
             throw;
         }

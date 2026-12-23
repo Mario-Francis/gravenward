@@ -67,6 +67,11 @@ public sealed class AuditWriter : IAsyncDisposable
     private readonly List<(PendingEntry Entry, AuditAppendResult Result)> _buffered = [];
     private readonly Queue<PendingEntry> _own = new();
 
+    // AUD-12, used only by the background task: partly written lines already moved aside whose chain_recovered entries
+    // are not written yet. The bytes are gone from the log file once moved, so a retry after a failed write cannot find
+    // them again; these are written by the next recovery, in the order the moves were made.
+    private readonly List<MovedPartial> _recovered = [];
+
     private volatile AuditWriterState _state = AuditWriterState.NotStarted;
     private volatile AuditSyncPoint? _lastSynced;
     private Task? _run;
@@ -112,6 +117,7 @@ public sealed class AuditWriter : IAsyncDisposable
     private Phase _phase;
     private bool _startWritten;
     private bool _faultLogged;
+    private bool _folderSyncFailureLogged;
 
     public AuditWriter(AuditWriterOptions options)
     {
@@ -484,8 +490,8 @@ public sealed class AuditWriter : IAsyncDisposable
 
     // A start until gateway_start has been written, and a recovery after a fault (proposal 6) after that: checks that the
     // folder is writable, recovers it (AUD-12), opens the log file, and writes the writer's own entries: chain_start on a
-    // first start, chain_recovered when a partly written line was moved, gateway_start on a start. A problem in the folder
-    // fails the writer for good; any other error leaves it faulted, to try again.
+    // first start, chain_recovered for each partly written line moved and not yet recorded, gateway_start on a start. A
+    // problem in the folder fails the writer for good; any other error leaves it faulted, to try again.
     private async Task OpenChainAsync()
     {
         var isStart = !_startWritten;
@@ -495,6 +501,7 @@ public sealed class AuditWriter : IAsyncDisposable
             return;
         }
 
+        List<(MovedPartial Moved, PendingEntry Entry)> recovered = [];
         try
         {
             var found = AuditFolder.Inspect(_folder);
@@ -519,10 +526,12 @@ public sealed class AuditWriter : IAsyncDisposable
                 return;
             }
 
+            var createLog = false;
             if (found.IsEmpty)
             {
                 var firstLog = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
-                StartChain(AuditFolder.CreateInstanceId(_folder), firstLog);
+                StartChain(AuditFolder.CreateInstanceId(_folder, SyncFolder), firstLog);
+                createLog = true;
             }
             else if (found.IsUnfinishedFirstStart)
             {
@@ -530,6 +539,7 @@ public sealed class AuditWriter : IAsyncDisposable
                 Log($"warning: {instancePath} exists but no audit entry was written yet: "
                     + "finishing a first start that was interrupted, with the same instance_id (section 7.5)");
                 StartChain(found.InstanceId!, found.LogPath!);
+                createLog = !File.Exists(found.LogPath);
             }
             else
             {
@@ -551,6 +561,15 @@ public sealed class AuditWriter : IAsyncDisposable
                 MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
             }
 
+            // A chain_recovered for every move not yet recorded, in the order the moves were made, so one that an earlier
+            // recovery made but could not write comes first.
+            foreach (var moved in _recovered)
+            {
+                var entry = new PendingEntry(ChainRecoveredEntry(moved));
+                recovered.Add((moved, entry));
+                _own.Enqueue(entry);
+            }
+
             _rotatedFrom = found.PreviousLogPath is { } previous ? Path.GetFileName(previous) : null;
             if (_rotatedFrom is not null)
             {
@@ -560,6 +579,13 @@ public sealed class AuditWriter : IAsyncDisposable
             if (isStart)
             {
                 _own.Enqueue(new PendingEntry(GatewayStartEntry()));
+            }
+
+            // Section 7.5: a first log file that is not there yet is created, and the folder forced to disk, before it is
+            // opened, as a rotation creates the next one.
+            if (createLog)
+            {
+                AuditFolder.CreateLogFile(_logPath, SyncFolder);
             }
 
             _log = OpenLog(_logPath);
@@ -575,6 +601,14 @@ public sealed class AuditWriter : IAsyncDisposable
 
         _phase = Phase.Ready;
         await WriteBatchAsync(_own);
+        foreach (var (moved, entry) in recovered)
+        {
+            if (entry.Completion.Task is { IsCompletedSuccessfully: true, Result.IsWritten: true })
+            {
+                _recovered.Remove(moved);
+            }
+        }
+
         if (_phase != Phase.Ready)
         {
             return;
@@ -598,21 +632,23 @@ public sealed class AuditWriter : IAsyncDisposable
         _started.TrySetResult(_state);
     }
 
-    // AUD-12: the partly written line goes to a .partial file of its own, and chain_recovered records its name and length,
-    // never its bytes (AUD-11).
+    // AUD-12: the partly written line goes to a .partial file of its own, and chain_recovered is to record its name and
+    // length, never its bytes (AUD-11).
     private void MovePartial(string logPath, long completeLength, long partialBytes)
     {
-        var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes);
+        var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes, SyncFolder);
         Log(string.Create(
             CultureInfo.InvariantCulture,
             $"moved a partly written last line of {logPath} ({partialBytes} bytes) to {partialFile} (AUD-12)"));
-        _own.Enqueue(new PendingEntry(new JsonObject
-        {
-            [AuditFields.Type] = AuditFields.ChainRecovered,
-            [AuditFields.PartialFile] = partialFile,
-            [AuditFields.PartialBytes] = partialBytes,
-        }));
+        _recovered.Add(new MovedPartial(partialFile, partialBytes));
     }
+
+    private static JsonObject ChainRecoveredEntry(MovedPartial moved) => new()
+    {
+        [AuditFields.Type] = AuditFields.ChainRecovered,
+        [AuditFields.PartialFile] = moved.PartialFile,
+        [AuditFields.PartialBytes] = moved.PartialBytes,
+    };
 
     // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
     // entry, in the first log file. instance_id is written before the log file is opened, so a crash in between leaves
@@ -683,8 +719,9 @@ public sealed class AuditWriter : IAsyncDisposable
         }
     }
 
-    // Faulted (proposal 6): closes the log file and answers every entry that arrives as failed, then after the retry
-    // interval recovers the folder as a start does. A stop ends it.
+    // Faulted (proposal 6): closes the log file, after forcing to disk the lines written before the fault, and answers
+    // every entry that arrives as failed, then after the retry interval recovers the folder as a start does. A stop ends
+    // it.
     private async Task RetryAsync()
     {
         await CloseLogAsync();
@@ -954,7 +991,7 @@ public sealed class AuditWriter : IAsyncDisposable
         {
             ForceToDisk();
             await CloseLogAsync();
-            AuditFolder.CreateLogFile(nextPath);
+            AuditFolder.CreateLogFile(nextPath, SyncFolder);
             _log = OpenLog(nextPath);
         }
         catch (Exception ex)
@@ -986,18 +1023,30 @@ public sealed class AuditWriter : IAsyncDisposable
         }
     }
 
+    // ANC-6. After a failed fsync the system may have dropped the written pages and marked them clean, so a later fsync
+    // that succeeds says nothing about them. The lines written before any failure are therefore never recorded as synced:
+    // LastSynced stays where it was, and moves on only for a line written after the failure and then synced.
     private void ForceToDisk()
     {
-        switch (_log)
+        try
         {
-            case FileStream file:
-                file.Flush(flushToDisk: true);
-                break;
-            case IFlushToDisk custom:
-                custom.FlushToDisk();
-                break;
-            default:
-                throw new InvalidOperationException("The audit log stream cannot be forced to disk.");
+            switch (_log)
+            {
+                case FileStream file:
+                    file.Flush(flushToDisk: true);
+                    break;
+                case IFlushToDisk custom:
+                    custom.FlushToDisk();
+                    break;
+                default:
+                    throw new InvalidOperationException("The audit log stream cannot be forced to disk.");
+            }
+        }
+        catch
+        {
+            _lastWritten = null;
+            _unsynced = false;
+            throw;
         }
 
         _lastSyncAt = _options.TimeProvider.GetTimestamp();
@@ -1005,6 +1054,39 @@ public sealed class AuditWriter : IAsyncDisposable
         if (_lastWritten is { } written)
         {
             _lastSynced = written;
+        }
+    }
+
+    // Before the log file is closed, or left open by a writer that has failed: lines written and not yet forced to disk
+    // are forced now, so that LastSynced can name them (AUD-10). A failure here leaves them unrecorded, as ForceToDisk
+    // says; the file is closed or left all the same.
+    private void SyncBeforeClose()
+    {
+        if (!_unsynced || _log is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ForceToDisk();
+        }
+        catch (Exception ex)
+        {
+            Log($"cannot force {_logPath} to disk before closing it (AUD-10): {Describe(ex)}");
+        }
+    }
+
+    // Best effort, after a file is created or cut in the folder: a folder that cannot be forced to disk is logged once,
+    // and the writer goes on.
+    private void SyncFolder(string folder)
+    {
+        var failure = _options.SyncFolder is { } sync ? sync(folder) : AuditFolder.SyncDirectory(folder);
+        if (failure is not null && !_folderSyncFailureLogged)
+        {
+            _folderSyncFailureLogged = true;
+            Log($"warning: cannot force the folder {folder} to disk ({failure}): "
+                + "a file created or cut there may not survive a power loss; logged only once");
         }
     }
 
@@ -1152,9 +1234,11 @@ public sealed class AuditWriter : IAsyncDisposable
         _started.TrySetResult(_state);
     }
 
-    // For good: the folder cannot be used as it is, or the writer cannot go on. Nothing is tried again.
+    // For good: the folder cannot be used as it is, or the writer cannot go on. Nothing is tried again. Lines already
+    // written are forced to disk first; the log file stays open until DisposeAsync.
     private void Fail(string reason)
     {
+        SyncBeforeClose();
         lock (_gate)
         {
             if (_state.Status is not (AuditWriterStatus.Stopped or AuditWriterStatus.Failed))
@@ -1173,6 +1257,7 @@ public sealed class AuditWriter : IAsyncDisposable
     {
         if (_log is { } log)
         {
+            SyncBeforeClose();
             _log = null;
             try
             {
@@ -1212,6 +1297,8 @@ public sealed class AuditWriter : IAsyncDisposable
             // Logging never breaks the writer; the state still says why.
         }
     }
+
+    private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
 
     private sealed class PendingEntry(JsonObject fields)
     {

@@ -106,6 +106,57 @@ public sealed class AuditWriterStartTests : IDisposable
         await FinishesTheFirstStartAsync();
     }
 
+    // QA (section 7.5): a first log file that is not there yet is created on its own and the folder forced to disk before
+    // the file is opened for entries, as a rotation creates the next one, so the file is there after a power loss. In
+    // an empty folder instance_id is created, and the folder synced, first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingFirstLogFileIsCreatedAndTheFolderSyncedBeforeItIsOpened(bool unfinishedFirstStart)
+    {
+        if (unfinishedFirstStart)
+        {
+            _folder.WriteText("instance_id", _unfinishedInstanceId + "\n");
+        }
+
+        var steps = new List<string>();
+        void Step(string step)
+        {
+            lock (steps)
+            {
+                steps.Add(step);
+            }
+        }
+
+        var options = TestWriters.Options(
+            _folder.Root,
+            openLog: path =>
+            {
+                Step($"open {Path.GetFileName(path)} {(File.Exists(path) ? new FileInfo(path).Length : -1)}");
+                return new ControlledStream(path);
+            },
+            syncFolder: folder =>
+            {
+                Step($"sync {(folder == _folder.Root ? "folder" : folder)}: {Joined(_folder.FileNames())}");
+                return null;
+            });
+        await using (await TestWriters.StartAsync(options))
+        {
+        }
+
+        var createLog = "sync folder: audit-000001.jsonl,gravenward.lock,instance_id|open audit-000001.jsonl 0";
+        string[] taken;
+        lock (steps)
+        {
+            taken = [.. steps];
+        }
+
+        Assert.Equal(
+            unfinishedFirstStart ? createLog : "sync folder: gravenward.lock,instance_id|" + createLog,
+            string.Join("|", taken));
+        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

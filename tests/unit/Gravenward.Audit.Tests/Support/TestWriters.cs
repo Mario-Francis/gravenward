@@ -26,7 +26,8 @@ internal static class TestWriters
         TimeSpan? retryInterval = null,
         TimeSpan? writeCheckInterval = null,
         TimeSpan? stopTimeout = null,
-        Action<string>? checkWritable = null) => new()
+        Action<string>? checkWritable = null,
+        Func<string, string?>? syncFolder = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -42,6 +43,7 @@ internal static class TestWriters
             WriteCheckInterval = writeCheckInterval ?? AuditWriter.DefaultWriteCheckInterval,
             StopTimeout = stopTimeout ?? AuditWriter.DefaultStopTimeout,
             CheckWritable = checkWritable,
+            SyncFolder = syncFolder,
         };
 
     /// <summary>

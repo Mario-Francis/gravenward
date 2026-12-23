@@ -217,8 +217,11 @@ public static class AuditFolder
         return true;
     }
 
-    /// <summary>Creates <c>instance_id</c> with a new random UUID (AUD-6) and forces it to disk.</summary>
-    internal static string CreateInstanceId(string folder)
+    /// <summary>
+    /// Creates <c>instance_id</c> with a new random UUID (AUD-6) and forces it, and then the folder, to disk.
+    /// <paramref name="syncFolder"/> forces the folder to disk; null uses <see cref="SyncDirectory"/>.
+    /// </summary>
+    internal static string CreateInstanceId(string folder, Action<string>? syncFolder = null)
     {
         var instanceId = Guid.NewGuid().ToString("D", CultureInfo.InvariantCulture);
         using (var stream = new FileStream(Path.Combine(folder, InstanceIdFileName), new FileStreamOptions
@@ -233,12 +236,16 @@ public static class AuditFolder
             stream.Flush(flushToDisk: true);
         }
 
-        SyncDirectory(folder);
+        SyncFolder(folder, syncFolder);
         return instanceId;
     }
 
-    /// <summary>Creates an empty log file for a rotation (AUD-7); one that is already there is an error.</summary>
-    internal static void CreateLogFile(string path)
+    /// <summary>
+    /// Creates an empty log file, the first one (section 7.5) or the next one at a rotation (AUD-7), and forces the folder
+    /// to disk, so that the file is there after a power loss before any entry is written to it. One that is already there
+    /// is an error. <paramref name="syncFolder"/> is as for <see cref="CreateInstanceId"/>.
+    /// </summary>
+    internal static void CreateLogFile(string path, Action<string>? syncFolder = null)
     {
         using (new FileStream(path, new FileStreamOptions
         {
@@ -250,7 +257,7 @@ public static class AuditFolder
         {
         }
 
-        SyncDirectory(Path.GetDirectoryName(path)!);
+        SyncFolder(Path.GetDirectoryName(path)!, syncFolder);
     }
 
     /// <summary>
@@ -295,9 +302,10 @@ public static class AuditFolder
     /// AUD-12: copies the <paramref name="partialBytes"/> after the first <paramref name="completeLength"/> bytes of a
     /// log file to a new <c>.partial</c> file (<c>.partial.2</c>, <c>.partial.3</c> and on when that is taken), forces
     /// it to disk, then cuts the log file back to its whole lines and forces that to disk too. Returns the new file's
-    /// name. A crash part way leaves the bytes in the log file, in the copy, or in both.
+    /// name. A crash part way leaves the bytes in the log file, in the copy, or in both. <paramref name="syncFolder"/> is
+    /// as for <see cref="CreateInstanceId"/>.
     /// </summary>
-    internal static string MovePartial(string logPath, long completeLength, long partialBytes)
+    internal static string MovePartial(string logPath, long completeLength, long partialBytes, Action<string>? syncFolder = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(partialBytes, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(partialBytes, (long)AuditWriter.MaxLineBytes);
@@ -332,7 +340,7 @@ public static class AuditFolder
         }
 
         // The copy is on disk, under its name, before the bytes leave the log file.
-        SyncDirectory(folder);
+        SyncFolder(folder, syncFolder);
         log.SetLength(completeLength);
         log.Flush(flushToDisk: true);
         return Path.GetFileName(partialPath);
@@ -363,22 +371,38 @@ public static class AuditFolder
 
     /// <summary>
     /// Best effort: forces the folder's entries to disk, so that a file created or cut in it survives a power loss along
-    /// with its contents. Only Linux and macOS allow it; elsewhere, or when it fails, nothing happens.
+    /// with its contents. Only on Linux, and only where <see cref="CanSyncDirectory"/>; elsewhere nothing happens. Null
+    /// when it worked or was skipped; otherwise why it failed, which names no file contents.
     /// </summary>
-    internal static void SyncDirectory(string folder)
+    internal static string? SyncDirectory(string folder)
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!CanSyncDirectory)
         {
-            return;
+            return null;
         }
 
         try
         {
-            _ = NativeMethods.TrySyncDirectory(folder);
+            return NativeMethods.SyncDirectory(folder);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException)
         {
-            // Best effort, as above.
+            return ex.GetType().Name;
+        }
+    }
+
+    /// <summary>Whether <see cref="SyncDirectory"/> syncs on this system: Linux on x64, x86, Arm64 or Arm.</summary>
+    internal static bool CanSyncDirectory => NativeMethods.CanSyncDirectory;
+
+    private static void SyncFolder(string folder, Action<string>? syncFolder)
+    {
+        if (syncFolder is not null)
+        {
+            syncFolder(folder);
+        }
+        else
+        {
+            _ = SyncDirectory(folder);
         }
     }
 

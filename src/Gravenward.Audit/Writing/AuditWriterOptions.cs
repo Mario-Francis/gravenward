@@ -53,4 +53,10 @@ public sealed class AuditWriterOptions
 
     /// <summary>Checks that the folder is writable and throws if not; null creates, syncs and deletes a file there.</summary>
     internal Action<string>? CheckWritable { get; init; }
+
+    /// <summary>
+    /// Forces a folder's entries to disk after a file is created or cut there, and returns why it could not, or null;
+    /// null uses <see cref="AuditFolder.SyncDirectory"/>.
+    /// </summary>
+    internal Func<string, string?>? SyncFolder { get; init; }
 }

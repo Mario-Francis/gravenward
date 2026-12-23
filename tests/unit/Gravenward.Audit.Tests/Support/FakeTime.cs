@@ -49,6 +49,21 @@ internal sealed class FakeTime : TimeProvider
         }
     }
 
+    /// <summary>How many timers are waiting to fall due.</summary>
+    public int PendingTimerCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _timers.Count(timer => timer.IsArmed);
+            }
+        }
+    }
+
+    /// <summary>The time from the start, as <see cref="HasTimerDueAt"/> counts it.</summary>
+    public TimeSpan Elapsed => TimeSpan.FromTicks(GetTimestamp());
+
     /// <summary>Moves the clock on and runs every timer that falls due by then, once.</summary>
     public void Advance(TimeSpan by)
     {

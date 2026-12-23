@@ -6,7 +6,8 @@ namespace Gravenward.Audit.Tests.Support;
 /// The log file with test controls: <see cref="Hold"/> keeps writes waiting until <see cref="Release"/> (or
 /// <see cref="ReleaseOne"/> lets one go on at a time), <see cref="Fault"/> makes the next write throw, as a full disk
 /// would, <see cref="FailPartWay"/> makes it throw after part of it reached the file, and <see cref="SyncFault"/> makes
-/// forcing it to disk throw. <see cref="SyncCount"/> counts the times the writer forced it to disk (AUD-10).
+/// forcing it to disk throw. <see cref="SyncCount"/> counts the times the writer forced it to disk (AUD-10), and
+/// <see cref="SyncCountWhenDisposed"/> holds that count as the writer closed it.
 /// </summary>
 internal sealed class ControlledStream : Stream, IFlushToDisk
 {
@@ -20,6 +21,7 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
     private Exception? _partWayFault;
     private int _partWayBytes;
     private int _syncs;
+    private int _syncsWhenDisposed = -1;
     private volatile bool _disposed;
 
     public ControlledStream(string path)
@@ -46,6 +48,9 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
     }
 
     public int SyncCount => Volatile.Read(ref _syncs);
+
+    /// <summary><see cref="SyncCount"/> when the stream was disposed; -1 until then.</summary>
+    public int SyncCountWhenDisposed => Volatile.Read(ref _syncsWhenDisposed);
 
     public bool IsDisposed => _disposed;
 
@@ -198,8 +203,9 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !_disposed)
         {
+            Volatile.Write(ref _syncsWhenDisposed, SyncCount);
             _inner.Dispose();
             _disposed = true;
         }
