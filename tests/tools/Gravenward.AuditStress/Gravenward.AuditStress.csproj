@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- T12: appends audit entries until it is killed, for the SIGKILL test (AUD-10). Test-only; never packaged. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Gravenward.AuditStress</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Gravenward.Audit\Gravenward.Audit.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,11 +1,14 @@
+using Gravenward.Audit.Writing;
+
 namespace Gravenward.Audit.Tests.Support;
 
 /// <summary>
 /// The log file with test controls: <see cref="Hold"/> keeps writes waiting until <see cref="Release"/> (or
-/// <see cref="ReleaseOne"/> lets one go on at a time), and <see cref="Fault"/> makes the next write throw, as a full
-/// disk would.
+/// <see cref="ReleaseOne"/> lets one go on at a time), <see cref="Fault"/> makes the next write throw, as a full disk
+/// would, <see cref="FailPartWay"/> makes it throw after part of it reached the file, and <see cref="SyncFault"/> makes
+/// forcing it to disk throw. <see cref="SyncCount"/> counts the times the writer forced it to disk (AUD-10).
 /// </summary>
-internal sealed class ControlledStream : Stream
+internal sealed class ControlledStream : Stream, IFlushToDisk
 {
     private readonly FileStream _inner;
     private readonly Lock _gate = new();
@@ -13,6 +16,11 @@ internal sealed class ControlledStream : Stream
     private TaskCompletionSource _waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<int> _linesPerWrite = [];
     private volatile Exception? _fault;
+    private volatile Exception? _syncFault;
+    private Exception? _partWayFault;
+    private int _partWayBytes;
+    private int _syncs;
+    private volatile bool _disposed;
 
     public ControlledStream(string path)
     {
@@ -30,6 +38,16 @@ internal sealed class ControlledStream : Stream
         get => _fault;
         set => _fault = value;
     }
+
+    public Exception? SyncFault
+    {
+        get => _syncFault;
+        set => _syncFault = value;
+    }
+
+    public int SyncCount => Volatile.Read(ref _syncs);
+
+    public bool IsDisposed => _disposed;
 
     /// <summary>Completes when a write is waiting after <see cref="Hold"/>.</summary>
     public Task WriteWaiting
@@ -67,6 +85,27 @@ internal sealed class ControlledStream : Stream
     {
         get => throw new NotSupportedException();
         set => throw new NotSupportedException();
+    }
+
+    /// <summary>The next write puts only its first <paramref name="bytes"/> in the file, then throws.</summary>
+    public void FailPartWay(int bytes, Exception fault)
+    {
+        lock (_gate)
+        {
+            _partWayBytes = bytes;
+            _partWayFault = fault;
+        }
+    }
+
+    public void FlushToDisk()
+    {
+        if (_syncFault is { } fault)
+        {
+            throw fault;
+        }
+
+        _inner.Flush(flushToDisk: true);
+        Interlocked.Increment(ref _syncs);
     }
 
     public void Hold()
@@ -116,6 +155,20 @@ internal sealed class ControlledStream : Stream
             throw fault;
         }
 
+        Exception? partWay;
+        int partWayBytes;
+        lock (_gate)
+        {
+            (partWay, partWayBytes) = (_partWayFault, _partWayBytes);
+            _partWayFault = null;
+        }
+
+        if (partWay is not null)
+        {
+            await _inner.WriteAsync(buffer[..Math.Min(partWayBytes, buffer.Length)], cancellationToken);
+            throw partWay;
+        }
+
         await _inner.WriteAsync(buffer, cancellationToken);
         lock (_gate)
         {
@@ -148,6 +201,7 @@ internal sealed class ControlledStream : Stream
         if (disposing)
         {
             _inner.Dispose();
+            _disposed = true;
         }
 
         base.Dispose(disposing);

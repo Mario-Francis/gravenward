@@ -3,6 +3,7 @@ using System.Net;
 namespace Gravenward.Gateway.Tests.Settings;
 
 // T07: section 8 settings read by token validation (IDN-3, IDN-12). T08: listen addresses (OPS-2) and trusted proxies (RTE-6).
+// T11: the audit folder. T12: the rotation size (AUD-7).
 public sealed class GatewaySettingsTests
 {
     private const string _endPointRule =
@@ -293,6 +294,45 @@ public sealed class GatewaySettingsTests
         var settings = GatewaySettings.Read(Only(GatewaySettings.AuditDirectoryVariable, "/data/audit folder/x"));
 
         Assert.Equal(Path.GetFullPath("/data/audit folder/x"), settings.AuditDirectory);
+    }
+
+    [Fact]
+    public void AuditRotationSizeDefaultsTo100Mebibytes()
+    {
+        Assert.Equal(100, GatewaySettings.Read(_ => null).AuditRotateMegabytes);
+        Assert.Equal(100, GatewaySettings.Read(_ => " ").AuditRotateMegabytes);
+        Assert.Equal(100, new GatewaySettings(120, allowHttpIssuers: false).AuditRotateMegabytes);
+    }
+
+    [Theory]
+    [InlineData("1", 1)]
+    [InlineData("100", 100)]
+    [InlineData("10240", 10_240)]
+    public void AuditRotationSizeFrom1To10240IsAccepted(string value, int expected)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.AuditRotateVariable, value));
+
+        Assert.Equal(expected, settings.AuditRotateMegabytes);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("10241")]
+    [InlineData("-1")]
+    [InlineData("+5")]
+    [InlineData(" 5")]
+    [InlineData("1.5")]
+    [InlineData("100MB")]
+    [InlineData("abc")]
+    [InlineData("99999999999")]
+    public void OtherAuditRotationSizesStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.AuditRotateVariable, value)));
+
+        Assert.Equal(
+            $"GRAVENWARD_AUDIT_ROTATE_MB must be a whole number of mebibytes (1,048,576 bytes each) from 1 to 10240 (got '{value}')",
+            ex.Message);
     }
 
     private static Func<string, string?> Only(string variable, string value) =>

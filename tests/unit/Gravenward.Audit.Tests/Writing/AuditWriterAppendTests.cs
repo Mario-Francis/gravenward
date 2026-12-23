@@ -5,7 +5,8 @@ using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
 
-// T11: AUD-8, one writer fed by a queue, and AUD-9 "cannot write" outcomes (queue full, write failure).
+// T11: AUD-8, one writer fed by a queue, and AUD-9 "cannot write" outcomes (queue full, write failure). T12: a write
+// failure makes the writer faulted until a retry recovers it (AuditFaultTests).
 public sealed class AuditWriterAppendTests : IDisposable
 {
     private const int _concurrentCallers = 200;
@@ -246,9 +247,10 @@ public sealed class AuditWriterAppendTests : IDisposable
             string.Join("|", operatingLog.Lines));
     }
 
-    // A write failure is not a full queue: it stays failed (T12 decides on retries).
+    // A write failure is not a full queue: the writer is faulted, and appends fail at once until a retry, 5 s on, has
+    // recovered the folder.
     [Fact]
-    public async Task WriteFailureFailsTheWriterAndLaterAppendsFailAtOnce()
+    public async Task WriteFailureFaultsTheWriterAndLaterAppendsFailAtOnce()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var operatingLog = new TestLog();
@@ -260,11 +262,11 @@ public sealed class AuditWriterAppendTests : IDisposable
         var failed = await writer.AppendAsync(new JsonObject { ["type"] = "test", ["sub"] = "secret-subject" }, cancellationToken);
 
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), failed);
-        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.Equal(AuditWriterStatus.Faulted, writer.State.Status);
         Assert.False(writer.State.IsReady);
         Assert.Contains("No space left on device", writer.State.Reason, StringComparison.Ordinal);
 
-        // Fails fast: nothing more reaches the file, even once the disk would take it again.
+        // Fails fast: nothing more reaches the file before the retry, even once the disk would take it again.
         log.Fault = null;
         var later = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken);
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), later);
@@ -274,12 +276,13 @@ public sealed class AuditWriterAppendTests : IDisposable
         Assert.DoesNotContain("secret-subject", writer.State.Reason, StringComparison.Ordinal);
         var line = Assert.Single(operatingLog.Lines);
         Assert.StartsWith("gravenward: audit: not ready: cannot write to ", line, StringComparison.Ordinal);
+        Assert.EndsWith("; trying again every 5 s (AUD-9)", line, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-subject", line, StringComparison.Ordinal);
     }
 
     // Only DisposeAsync stops the writer: a cancellation from anywhere else is a write failure like any other.
     [Fact]
-    public async Task WriteThatThrowsOperationCanceledFailsTheWriter()
+    public async Task WriteThatThrowsOperationCanceledFaultsTheWriter()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         ControlledStream? log = null;
@@ -291,7 +294,7 @@ public sealed class AuditWriterAppendTests : IDisposable
             .WaitAsync(TestWriters.Timeout, cancellationToken);
 
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), failed);
-        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.Equal(AuditWriterStatus.Faulted, writer.State.Status);
         Assert.Equal($"cannot write to {_folder.FirstLogPath}: OperationCanceledException", writer.State.Reason);
         Assert.Equal(
             AuditAppendResult.NotWritten(AuditAppendStatus.Failed),

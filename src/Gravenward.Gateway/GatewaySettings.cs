@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using Gravenward.Audit.Writing;
 
 namespace Gravenward.Gateway;
 
@@ -16,6 +17,7 @@ internal sealed class GatewaySettings
     public const string TrustedProxiesVariable = "GRAVENWARD_TRUSTED_PROXIES";
     public const string AuditDirectoryVariable = "GRAVENWARD_AUDIT_DIR";
     public const string DefaultAuditDirectory = "/var/lib/gravenward/audit";
+    public const string AuditRotateVariable = "GRAVENWARD_AUDIT_ROTATE_MB";
     public const int DefaultClockSkewSeconds = 120;
     public const int MaxClockSkewSeconds = 120;
     public const int DefaultListenPort = 8080;
@@ -39,7 +41,8 @@ internal sealed class GatewaySettings
         IPEndPoint listen,
         IPEndPoint healthListen,
         IReadOnlyList<IPNetwork> trustedProxies,
-        string? auditDirectory = null)
+        string? auditDirectory = null,
+        int auditRotateMegabytes = AuditWriter.DefaultRotateMegabytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(clockSkewSeconds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(clockSkewSeconds, MaxClockSkewSeconds);
@@ -48,6 +51,8 @@ internal sealed class GatewaySettings
         ArgumentNullException.ThrowIfNull(trustedProxies);
         ArgumentOutOfRangeException.ThrowIfZero(listen.Port);
         ArgumentOutOfRangeException.ThrowIfZero(healthListen.Port);
+        ArgumentOutOfRangeException.ThrowIfLessThan(auditRotateMegabytes, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(auditRotateMegabytes, AuditWriter.MaxRotateMegabytes);
         if (listen.Port == healthListen.Port)
         {
             throw new ArgumentException("The health endpoint needs a port of its own.", nameof(healthListen));
@@ -60,6 +65,7 @@ internal sealed class GatewaySettings
         _trustedProxies = [.. trustedProxies];
         TrustedProxies = Array.AsReadOnly(_trustedProxies);
         AuditDirectory = Path.GetFullPath(auditDirectory ?? DefaultAuditDirectory);
+        AuditRotateMegabytes = auditRotateMegabytes;
     }
 
     /// <summary>IDN-3.</summary>
@@ -84,6 +90,9 @@ internal sealed class GatewaySettings
     /// <summary>AUD-6, AUD-13: the audit folder, as a full path.</summary>
     public string AuditDirectory { get; }
 
+    /// <summary>AUD-7: the rotation size, in mebibytes of 1,048,576 bytes.</summary>
+    public int AuditRotateMegabytes { get; }
+
     /// <exception cref="GatewaySettingsException">A variable holds a value that is not allowed.</exception>
     public static GatewaySettings Read(Func<string, string?> getVariable)
     {
@@ -104,7 +113,8 @@ internal sealed class GatewaySettings
             listen,
             healthListen,
             ReadTrustedProxies(getVariable(TrustedProxiesVariable)),
-            ReadAuditDirectory(getVariable(AuditDirectoryVariable)));
+            ReadAuditDirectory(getVariable(AuditDirectoryVariable)),
+            ReadAuditRotate(getVariable(AuditRotateVariable)));
     }
 
     /// <summary>RTE-6. An IPv4-mapped IPv6 peer counts as its IPv4 address.</summary>
@@ -238,6 +248,26 @@ internal sealed class GatewaySettings
         {
             throw new GatewaySettingsException($"{AuditDirectoryVariable} must be a folder path (got '{value}')", ex);
         }
+    }
+
+    // Section 8 calls the unit MB; it is a mebibyte, as for the body limits (T03).
+    private static int ReadAuditRotate(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return AuditWriter.DefaultRotateMegabytes;
+        }
+
+        if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var megabytes)
+            || megabytes < 1
+            || megabytes > AuditWriter.MaxRotateMegabytes)
+        {
+            throw new GatewaySettingsException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{AuditRotateVariable} must be a whole number of mebibytes (1,048,576 bytes each) from 1 to {AuditWriter.MaxRotateMegabytes} (got '{value}')"));
+        }
+
+        return megabytes;
     }
 
     private static IPEndPoint ReadEndPoint(string variable, string? value, int defaultPort)

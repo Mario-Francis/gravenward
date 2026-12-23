@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Canonical;
@@ -39,6 +40,9 @@ public sealed class HealthPortTests : IDisposable
         "test-policy.yaml");
 
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(10);
+
+    // The writer checks the folder every 5 s, and after a fault tries again every 5 s (T12).
+    private static readonly TimeSpan _auditCheckTimeout = TimeSpan.FromSeconds(15);
 
     private readonly TestKey _key = TestKey.Rsa("k1");
     private readonly HttpClient _client = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = _timeout };
@@ -177,6 +181,74 @@ public sealed class HealthPortTests : IDisposable
         Assert.True(writer.State.IsReady);
     }
 
+    // T12: OPS-2, AUD-9 with the gateway's own writer and its 5 s checks. The open log file could still be written after
+    // the folder becomes read-only, but the folder check fails: not ready, and appends fail. Once the folder is writable
+    // the next retry recovers it and the gateway is ready again.
+    [Fact]
+    public async Task ReadOnlyAuditFolderIsNotReadyUntilItIsWritableAgain()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes");
+        }
+        else
+        {
+            await ReadOnlyAuditFolderCoreAsync();
+        }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private async Task ReadOnlyAuditFolderCoreAsync()
+    {
+        var idp = new FakeIdentityProvider("idp", _authority, _key);
+        await using var host = await StartAsync(idp);
+        var health = host.Ports[1];
+        var writer = host.App.Services.GetRequiredService<AuditWriter>();
+        Assert.True(await WaitUntilReadyAsync(health), "the gateway did not become ready");
+
+        var folder = new DirectoryInfo(_audit.Folder);
+        try
+        {
+            folder.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserExecute;
+            if (CanCreateFile(_audit.Folder))
+            {
+                Assert.Skip("This user can write to a read-only folder (root).");
+            }
+
+            Assert.True(
+                await WaitUntilAsync(() => writer.State.Status == AuditWriterStatus.Faulted, _auditCheckTimeout),
+                $"the writer did not notice the read-only folder: {writer.State.Status}");
+            var notReady = await GetAsync(health, "/healthz/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, notReady.Status);
+            Assert.Equal("""{"status":"not_ready"}""", notReady.Body);
+            Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/live")).Status);
+            Assert.Equal(
+                AuditAppendResult.NotWritten(AuditAppendStatus.Failed),
+                await writer.AppendAsync(new JsonObject { ["type"] = "test" }, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            folder.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        }
+
+        Assert.True(await WaitUntilReadyAsync(health, _auditCheckTimeout), $"the gateway did not become ready again: {writer.State.Reason}");
+        Assert.Equal(2, CheckedLineCount(_audit.FirstLogPath));
+    }
+
+    private static bool CanCreateFile(string folder)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "probe"), string.Empty);
+            File.Delete(Path.Combine(folder, "probe"));
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     // Every line of the log is a valid entry (section 7.3).
     private static int CheckedLineCount(string path)
     {
@@ -185,9 +257,9 @@ public sealed class HealthPortTests : IDisposable
         return lines.Length;
     }
 
-    private static async Task<bool> WaitUntilAsync(Func<bool> condition)
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + _timeout;
+        var deadline = DateTime.UtcNow + (timeout ?? _timeout);
         while (!condition())
         {
             if (DateTime.UtcNow > deadline)
@@ -233,9 +305,9 @@ public sealed class HealthPortTests : IDisposable
         return (response.StatusCode, body, response.Content.Headers.ContentType?.ToString());
     }
 
-    private async Task<bool> WaitUntilReadyAsync(int healthPort)
+    private async Task<bool> WaitUntilReadyAsync(int healthPort, TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + _timeout;
+        var deadline = DateTime.UtcNow + (timeout ?? _timeout);
         while (DateTime.UtcNow < deadline)
         {
             if ((await GetAsync(healthPort, "/healthz/ready")).Status == HttpStatusCode.OK)

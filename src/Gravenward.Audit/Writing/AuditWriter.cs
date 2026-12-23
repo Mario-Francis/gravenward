@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -8,9 +9,11 @@ namespace Gravenward.Audit.Writing;
 
 /// <summary>
 /// The one writer of an audit folder (AUD-8). Callers queue entries with <see cref="AppendAsync"/>; one background task
-/// takes the lock (AUD-13), opens or continues the chain (AUD-5, AUD-6), writes <c>chain_start</c> on the first start
-/// and <c>gateway_start</c> on every start, then writes queued entries in order, each with <c>v</c>, <c>seq</c>,
-/// <c>ts</c>, <c>instance_id</c>, <c>prev_hash</c> and <c>hash</c> (section 7.3).
+/// takes the lock (AUD-13), recovers a partly written last line (AUD-12), opens or continues the chain (AUD-5, AUD-6),
+/// writes <c>chain_start</c> on the first start and <c>gateway_start</c> on every start, then writes queued entries in
+/// order, each with <c>v</c>, <c>seq</c>, <c>ts</c>, <c>instance_id</c>, <c>prev_hash</c> and <c>hash</c> (section 7.3).
+/// It starts a new log file at the rotation size (AUD-7), forces written entries to disk within a second (AUD-10), and
+/// after a write error is not ready until it has recovered (AUD-9).
 /// </summary>
 public sealed class AuditWriter : IAsyncDisposable
 {
@@ -23,16 +26,33 @@ public sealed class AuditWriter : IAsyncDisposable
     /// </summary>
     public const int MaxLineBytes = 1024 * 1024;
 
+    /// <summary>The default rotation size in mebibytes (section 8).</summary>
+    public const int DefaultRotateMegabytes = 100;
+
+    /// <summary>The largest rotation size in mebibytes.</summary>
+    public const int MaxRotateMegabytes = 10_240;
+
+    /// <summary>A mebibyte: the unit of <c>GRAVENWARD_AUDIT_ROTATE_MB</c>.</summary>
+    public const long BytesPerMegabyte = 1024 * 1024;
+
     internal const int DefaultMaxBatchEntries = 256;
 
     // A batch stops taking entries once this many bytes of lines are buffered; it always takes at least one.
     internal const int MaxBatchBytes = 1024 * 1024;
+
+    // AUD-10: a written entry is forced to disk at most this long after it was written. The requirement fixes it.
+    internal static readonly TimeSpan SyncInterval = TimeSpan.FromSeconds(1);
+
+    internal static readonly TimeSpan DefaultRetryInterval = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultWriteCheckInterval = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultStopTimeout = TimeSpan.FromSeconds(10);
 
     private const int _formatVersion = 1;
     private const string _logPrefix = "gravenward: audit: ";
 
     private readonly AuditWriterOptions _options;
     private readonly string _folder;
+    private readonly long _rotateBytes;
     private readonly Channel<PendingEntry> _queue;
     private readonly CancellationTokenSource _stopping = new();
     private readonly TaskCompletionSource<AuditWriterState> _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -41,7 +61,14 @@ public sealed class AuditWriter : IAsyncDisposable
     private readonly ArrayBufferWriter<byte> _batch = new();
     private readonly AuditWriterState _queueFullState;
 
+    // Used only by the background task: the entries taken for the batch being written, the ones of them whose lines are
+    // in _batch, and the writer's own entries (start and recovery) to write before any queued one.
+    private readonly List<PendingEntry> _inHand = [];
+    private readonly List<(PendingEntry Entry, AuditAppendResult Result)> _buffered = [];
+    private readonly Queue<PendingEntry> _own = new();
+
     private volatile AuditWriterState _state = AuditWriterState.NotStarted;
+    private volatile AuditSyncPoint? _lastSynced;
     private Task? _run;
     private bool _disposing;
 
@@ -57,9 +84,34 @@ public sealed class AuditWriter : IAsyncDisposable
     private FileStream? _lockFile;
     private Stream? _log;
     private string _logPath = string.Empty;
+    private int _logNumber;
+    private long _logSize;
+
+    // Whether the log file, with the lines in _batch, holds an entry other than its own first file_rotated (AUD-7).
+    private bool _logHasEntries;
+
+    // The file before, while the log file still needs its file_rotated entry (AUD-7).
+    private string? _rotatedFrom;
+
     private string _instanceId = string.Empty;
+
+    // The chain after the last line written, and after the last line in _batch.
     private long _nextSeq;
     private string _prevHash = EntryHash.ZeroHash;
+    private long _bufferSeq;
+    private string _bufferPrevHash = EntryHash.ZeroHash;
+    private string _bufferLastTimestamp = string.Empty;
+
+    // AUD-10: the last line written, whether it may not be on disk yet, and TimeProvider timestamps of the last sync and
+    // the last write check.
+    private AuditSyncPoint? _lastWritten;
+    private bool _unsynced;
+    private long _lastSyncAt;
+    private long _lastWriteCheckAt;
+
+    private Phase _phase;
+    private bool _startWritten;
+    private bool _faultLogged;
 
     public AuditWriter(AuditWriterOptions options)
     {
@@ -68,10 +120,17 @@ public sealed class AuditWriter : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.GatewayStart);
         ArgumentNullException.ThrowIfNull(options.TimeProvider);
         ArgumentNullException.ThrowIfNull(options.Log);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateMegabytes, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.RotateMegabytes, MaxRotateMegabytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.QueueCapacity, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxBatchEntries, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateBytes ?? 1, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.RetryInterval, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.WriteCheckInterval, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.StopTimeout, TimeSpan.Zero);
         _options = options;
         _folder = Path.GetFullPath(options.Folder);
+        _rotateBytes = options.RotateBytes ?? options.RotateMegabytes * BytesPerMegabyte;
         _queueFullState = new AuditWriterState(
             AuditWriterStatus.Ready,
             string.Create(
@@ -86,8 +145,25 @@ public sealed class AuditWriter : IAsyncDisposable
         });
     }
 
+    private enum Phase
+    {
+        Ready,
+        Faulted,
+        Done,
+    }
+
+    private enum WaitResult
+    {
+        Entries,
+        TimedOut,
+        Closed,
+    }
+
     /// <summary>The full path of the audit folder.</summary>
     public string Folder => _folder;
+
+    /// <summary>A log file that would grow past this many bytes is closed and the next one started (AUD-7).</summary>
+    public long RotateBytes => _rotateBytes;
 
     /// <summary>
     /// Ready for OPS-2 only when <see cref="AuditWriterState.IsReady"/>: <see cref="AuditWriterStatus.Ready"/> and the
@@ -103,8 +179,14 @@ public sealed class AuditWriter : IAsyncDisposable
     }
 
     /// <summary>
-    /// Completes when the start has ended: ready, failed, or stopped by <see cref="DisposeAsync"/>. It does not complete
-    /// while the writer waits for the lock.
+    /// The newest entry forced to disk (AUD-10), the only kind an anchor may name (ANC-6); null until the first sync.
+    /// Entries are synced together within a second of being written, at a rotation and when the writer stops.
+    /// </summary>
+    public AuditSyncPoint? LastSynced => _lastSynced;
+
+    /// <summary>
+    /// Completes when the start has ended: ready, faulted (and trying again), failed, or stopped by
+    /// <see cref="DisposeAsync"/>. It does not complete while the writer waits for the lock.
     /// </summary>
     public Task<AuditWriterState> Started => _started.Task;
 
@@ -126,9 +208,10 @@ public sealed class AuditWriter : IAsyncDisposable
 
     /// <summary>
     /// Queues an entry and completes once its line has been written to the file, or at once when it cannot be queued.
-    /// <paramref name="entryFields"/> holds <c>type</c> and the fields of that type; the writer adds the common fields
-    /// to it, so the caller hands it over and must not change it afterwards. A member with no value is left out, never
-    /// null. Cancelling stops the wait only: an entry already queued is still written.
+    /// It does not wait for the line to be forced to disk (AUD-10). <paramref name="entryFields"/> holds <c>type</c> and
+    /// the fields of that type; the writer adds the common fields to it, so the caller hands it over and must not change
+    /// it afterwards. A member with no value is left out, never null. Cancelling stops the wait only: an entry already
+    /// queued is still written.
     /// </summary>
     /// <exception cref="ArgumentException">A reserved field is present, or <c>type</c> is missing or not a string.</exception>
     public async ValueTask<AuditAppendResult> AppendAsync(JsonObject entryFields, CancellationToken cancellationToken)
@@ -163,8 +246,9 @@ public sealed class AuditWriter : IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes the entries already queued, then closes the log file and releases the lock. A writer still waiting for
-    /// the lock stops waiting. Calling it again waits for the first call.
+    /// Writes the entries already queued, forces them to disk, then closes the log file and releases the lock. A writer
+    /// still waiting for the lock stops waiting, and a faulted one stops trying again. A write that hangs is waited for
+    /// only so long (10 seconds); the files are then closed once it ends. Calling it again waits for the first call.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -190,16 +274,34 @@ public sealed class AuditWriter : IAsyncDisposable
             return;
         }
 
+        var ended = false;
         try
         {
             _queue.Writer.TryComplete();
             await _stopping.CancelAsync();
-            await run;
+            try
+            {
+                await run.WaitAsync(_options.StopTimeout, _options.TimeProvider);
+                ended = true;
+            }
+            catch (TimeoutException)
+            {
+                // OPS-3: a hung write must not hold up the shutdown for ever.
+                Log(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"stopped waiting for the audit writer after {_options.StopTimeout.TotalSeconds} s: a write to {_logPath} has not ended; the files are closed if it does"));
+                _ = run.ContinueWith(_ => CloseFilesAsync(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default)
+                    .Unwrap();
+            }
         }
         finally
         {
-            await CloseFilesAsync();
-            _stopping.Dispose();
+            if (ended)
+            {
+                await CloseFilesAsync();
+                _stopping.Dispose();
+            }
+
             _started.TrySetResult(_state);
             _disposed.TrySetResult();
         }
@@ -225,7 +327,7 @@ public sealed class AuditWriter : IAsyncDisposable
 
     private static AuditAppendStatus NotWrittenStatus(AuditWriterState state) => state.Status switch
     {
-        AuditWriterStatus.Failed => AuditAppendStatus.Failed,
+        AuditWriterStatus.Failed or AuditWriterStatus.Faulted => AuditAppendStatus.Failed,
         AuditWriterStatus.Stopped => AuditAppendStatus.Stopped,
         _ => AuditAppendStatus.NotReady,
     };
@@ -238,21 +340,32 @@ public sealed class AuditWriter : IAsyncDisposable
     {
         try
         {
-            if (await TakeLockAsync(_stopping.Token) && await OpenChainAsync())
+            if (await TakeLockAsync(_stopping.Token))
             {
-                SetState(AuditWriterState.Ready);
-                _started.TrySetResult(_state);
-                await WriteQueuedAsync();
+                await OpenChainAsync();
+                while (_phase != Phase.Done)
+                {
+                    if (_phase == Phase.Ready)
+                    {
+                        await WriteQueuedAsync();
+                    }
+                    else
+                    {
+                        await RetryAsync();
+                    }
+                }
             }
         }
         catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
         {
-            // Stopped by DisposeAsync while waiting for the lock.
+            // Stopped by DisposeAsync while waiting for the lock; nothing is in hand then.
+            AnswerInHand();
         }
         catch (Exception ex)
         {
-            // Any other cancellation too: only DisposeAsync stops the writer.
+            // Any other cancellation too: only DisposeAsync stops the writer. A fault nobody expected is not tried again.
             Fail(Unexpected(ex));
+            AnswerInHand();
         }
         finally
         {
@@ -358,6 +471,8 @@ public sealed class AuditWriter : IAsyncDisposable
 
     private FileStream OpenLock(string path) => _options.OpenLock is { } open ? open(path) : AuditLock.Open(path);
 
+    private Stream OpenLog(string path) => _options.OpenLog is { } open ? open(path) : OpenLogFile(path);
+
     private async Task ReleaseLockAsync()
     {
         if (_lockFile is { } lockFile)
@@ -367,36 +482,54 @@ public sealed class AuditWriter : IAsyncDisposable
         }
     }
 
-    private async Task<bool> OpenChainAsync()
+    // A start until gateway_start has been written, and a recovery after a fault (proposal 6) after that: checks that the
+    // folder is writable, recovers it (AUD-12), opens the log file, and writes the writer's own entries: chain_start on a
+    // first start, chain_recovered when a partly written line was moved, gateway_start on a start. A problem in the folder
+    // fails the writer for good; any other error leaves it faulted, to try again.
+    private async Task OpenChainAsync()
     {
-        var entries = new List<JsonObject>(2);
+        var isStart = !_startWritten;
+        _own.Clear();
+        if (!CheckWritable())
+        {
+            return;
+        }
+
         try
         {
             var found = AuditFolder.Inspect(_folder);
             if (found.Problem is { } problem)
             {
                 Fail(problem);
-                return false;
+                return;
             }
 
             // The last point at which a stop writes nothing.
             if (IsStopping)
             {
                 await ReleaseLockAsync();
-                return false;
+                _phase = Phase.Done;
+                return;
+            }
+
+            // After a start, log files that are gone are never replaced by a new chain (section 7.5).
+            if (!isStart && (found.IsEmpty || found.IsUnfinishedFirstStart))
+            {
+                Fail($"the audit log files in {_folder} are gone; a new chain is not started over them (section 7.5)");
+                return;
             }
 
             if (found.IsEmpty)
             {
                 var firstLog = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
-                entries.Add(StartChain(AuditFolder.CreateInstanceId(_folder), firstLog));
+                StartChain(AuditFolder.CreateInstanceId(_folder), firstLog);
             }
             else if (found.IsUnfinishedFirstStart)
             {
                 var instancePath = Path.Combine(_folder, AuditFolder.InstanceIdFileName);
                 Log($"warning: {instancePath} exists but no audit entry was written yet: "
                     + "finishing a first start that was interrupted, with the same instance_id (section 7.5)");
-                entries.Add(StartChain(found.InstanceId!, found.LogPath!));
+                StartChain(found.InstanceId!, found.LogPath!);
             }
             else
             {
@@ -406,48 +539,77 @@ public sealed class AuditWriter : IAsyncDisposable
                 _prevHash = found.PrevHash!;
             }
 
-            _log = _options.OpenLog is { } open ? open(_logPath) : OpenLogFile(_logPath);
+            if (found.PartialBytes > 0)
+            {
+                var partialFile = AuditFolder.MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
+                Log(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"moved a partly written last line of {_logPath} ({found.PartialBytes} bytes) to {partialFile} (AUD-12)"));
+                _own.Enqueue(new PendingEntry(new JsonObject
+                {
+                    [AuditFields.Type] = AuditFields.ChainRecovered,
+                    [AuditFields.PartialFile] = partialFile,
+                    [AuditFields.PartialBytes] = found.PartialBytes,
+                }));
+            }
+
+            _rotatedFrom = found.ContinuesFrom;
+            if (_rotatedFrom is not null)
+            {
+                Log($"{_logPath} holds no complete line: continuing the chain from the last entry of {_rotatedFrom} (AUD-7, AUD-12)");
+            }
+
+            if (isStart)
+            {
+                _own.Enqueue(new PendingEntry(GatewayStartEntry()));
+            }
+
+            _log = OpenLog(_logPath);
+            _ = AuditFolder.TryParseLogFileName(Path.GetFileName(_logPath), out _logNumber);
+            _logSize = new FileInfo(_logPath).Length;
+            _logHasEntries = _logSize > 0;
         }
         catch (Exception ex)
         {
-            Fail($"cannot open the audit chain in {_folder}: {Describe(ex)}");
-            return false;
+            Fault($"cannot open the audit chain in {_folder}: {Describe(ex)}");
+            return;
         }
 
-        entries.Add(GatewayStartEntry());
-        _batch.ResetWrittenCount();
-        var seq = _nextSeq;
-        var prevHash = _prevHash;
-        foreach (var entry in entries)
+        _phase = Phase.Ready;
+        await WriteBatchAsync(_own);
+        if (_phase != Phase.Ready)
         {
-            var line = FormatLine(entry, seq, prevHash, out var hash);
-            AddLine(line);
-            seq++;
-            prevHash = hash;
+            return;
         }
 
-        if (!await TryWriteBatchAsync())
+        _startWritten = true;
+
+        // At once, rather than within a second: a start or recovery is rare, and it leaves every line in the file on disk.
+        if (_unsynced && !SyncLog())
         {
-            // A first start that fails here leaves instance_id and perhaps an empty first log file, which the next start
-            // finishes (section 7.5); part of a line written is left for T12's recovery (AUD-12).
-            return false;
+            return;
         }
 
-        _nextSeq = seq;
-        _prevHash = prevHash;
-        return true;
+        SetState(AuditWriterState.Ready);
+        if (_faultLogged)
+        {
+            _faultLogged = false;
+            Log("ready again: the audit folder is writable and the chain is open (AUD-9)");
+        }
+
+        _started.TrySetResult(_state);
     }
 
     // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
     // entry, in the first log file. instance_id is written before the log file is opened, so a crash in between leaves
     // a first start that the next start finishes.
-    private JsonObject StartChain(string instanceId, string logPath)
+    private void StartChain(string instanceId, string logPath)
     {
         _instanceId = instanceId;
         _logPath = logPath;
         _nextSeq = 0;
         _prevHash = EntryHash.ZeroHash;
-        return new JsonObject { [AuditFields.Type] = AuditFields.ChainStart };
+        _own.Enqueue(new PendingEntry(new JsonObject { [AuditFields.Type] = AuditFields.ChainStart }));
     }
 
     private JsonObject GatewayStartEntry()
@@ -471,106 +633,241 @@ public sealed class AuditWriter : IAsyncDisposable
         return entry;
     }
 
+    // Ready: writes queued entries as they come, forces them to disk within a second (AUD-10) and checks the folder
+    // (OPS-2), until a fault, or until DisposeAsync has closed the queue and it is empty.
     private async Task WriteQueuedAsync()
     {
         var reader = _queue.Reader;
-        var maxBatchEntries = _options.MaxBatchEntries;
-        var batch = new List<(PendingEntry Entry, AuditAppendResult Result)>(maxBatchEntries);
-        PendingEntry? inHand = null;
-        var written = false;
-        try
+        while (_phase == Phase.Ready)
         {
-            while (await reader.WaitToReadAsync())
+            if (!reader.TryPeek(out _))
             {
-                batch.Clear();
-                written = false;
-                _batch.ResetWrittenCount();
-                var seq = _nextSeq;
-                var prevHash = _prevHash;
-                while (batch.Count < maxBatchEntries && _batch.WrittenCount < MaxBatchBytes && reader.TryRead(out var pending))
+                var waited = await WaitForEntriesAsync(TimeToNextCheck());
+                if (waited == WaitResult.Closed)
                 {
-                    inHand = pending;
-                    byte[] line;
-                    string hash;
-                    try
+                    // OPS-3: the last entries are on disk before the file is closed.
+                    if (!_unsynced || SyncLog())
                     {
-                        line = FormatLine(pending.Fields, seq, prevHash, out hash);
-                    }
-                    catch (Exception ex) when (ex is CanonicalJsonException or ArgumentException)
-                    {
-                        // No canonical form, or a hash member added after the entry was queued: the caller's fault, so
-                        // only this entry is refused.
-                        inHand = null;
-                        pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
-                        continue;
+                        _phase = Phase.Done;
                     }
 
-                    inHand = null;
-                    if (line.Length > MaxLineBytes)
-                    {
-                        pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
-                        continue;
-                    }
-
-                    AddLine(line);
-                    batch.Add((pending, AuditAppendResult.Written(seq, hash)));
-                    seq++;
-                    prevHash = hash;
-                }
-
-                if (batch.Count == 0)
-                {
                     continue;
                 }
 
-                if (!await TryWriteBatchAsync())
+                if (waited == WaitResult.TimedOut)
                 {
-                    CompleteInHand(batch, written: false, inHand: null);
-                    return;
-                }
-
-                written = true;
-                _nextSeq = seq;
-                _prevHash = prevHash;
-
-                // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
-                Interlocked.Increment(ref _batchesWritten);
-                QueueStillFull();
-                foreach (var (entry, result) in batch)
-                {
-                    entry.Completion.TrySetResult(result);
+                    RunChecks();
+                    continue;
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            // Nothing in hand is left waiting: the batch was written or it was not, and the queue is closed and drained.
-            Fail(Unexpected(ex));
-            CompleteInHand(batch, written, inHand);
+
+            await WriteBatchAsync(own: null);
+            if (_phase == Phase.Ready)
+            {
+                RunChecks();
+            }
         }
     }
 
-    private void CompleteInHand(List<(PendingEntry Entry, AuditAppendResult Result)> batch, bool written, PendingEntry? inHand)
+    // Faulted (proposal 6): closes the log file and answers every entry that arrives as failed, then after the retry
+    // interval recovers the folder as a start does. A stop ends it.
+    private async Task RetryAsync()
     {
-        var failed = AuditAppendResult.NotWritten(AuditAppendStatus.Failed);
-        inHand?.Completion.TrySetResult(failed);
-        foreach (var (entry, result) in batch)
+        await CloseLogAsync();
+        var faultedAt = _options.TimeProvider.GetTimestamp();
+        while (true)
         {
-            entry.Completion.TrySetResult(written ? result : failed);
+            AnswerQueued();
+            var remaining = _options.RetryInterval - _options.TimeProvider.GetElapsedTime(faultedAt);
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            if (await WaitForEntriesAsync(remaining) == WaitResult.Closed)
+            {
+                _phase = Phase.Done;
+                return;
+            }
         }
 
-        // Fail has closed the queue, so nothing more arrives.
-        while (_queue.Reader.TryRead(out var pending))
+        if (IsStopping)
         {
-            pending.Completion.TrySetResult(failed);
+            _phase = Phase.Done;
+            return;
+        }
+
+        await OpenChainAsync();
+    }
+
+    private async Task<WaitResult> WaitForEntriesAsync(TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return WaitResult.TimedOut;
+        }
+
+        using var timer = new CancellationTokenSource(timeout, _options.TimeProvider);
+        try
+        {
+            return await _queue.Reader.WaitToReadAsync(timer.Token) ? WaitResult.Entries : WaitResult.Closed;
+        }
+        catch (OperationCanceledException) when (timer.IsCancellationRequested)
+        {
+            return WaitResult.TimedOut;
         }
     }
 
-    private byte[] FormatLine(JsonObject entry, long seq, string prevHash, out string hash)
+    private TimeSpan TimeToNextCheck()
     {
+        var time = _options.TimeProvider;
+        var next = _options.WriteCheckInterval - time.GetElapsedTime(_lastWriteCheckAt);
+        if (_unsynced)
+        {
+            var sync = SyncInterval - time.GetElapsedTime(_lastSyncAt);
+            next = sync < next ? sync : next;
+        }
+
+        return next;
+    }
+
+    // AUD-10: a write more than a second after the last sync is synced at once; otherwise the sync waits until a second
+    // after the last one, so entries written meanwhile are synced together.
+    private void RunChecks()
+    {
+        var time = _options.TimeProvider;
+        if (_unsynced && time.GetElapsedTime(_lastSyncAt) >= SyncInterval && !SyncLog())
+        {
+            return;
+        }
+
+        if (time.GetElapsedTime(_lastWriteCheckAt) >= _options.WriteCheckInterval)
+        {
+            CheckWritable();
+        }
+    }
+
+    // One batch: entries are taken from own, or from the queue up to the batch limits, and their lines written in one
+    // write, or more when a rotation falls inside the batch. Every entry taken is answered, as written or not.
+    private async Task WriteBatchAsync(Queue<PendingEntry>? own)
+    {
+        var maxEntries = own is null ? _options.MaxBatchEntries : int.MaxValue;
+        _inHand.Clear();
+        _buffered.Clear();
+        _batch.ResetWrittenCount();
+        _bufferSeq = _nextSeq;
+        _bufferPrevHash = _prevHash;
+        while (_inHand.Count < maxEntries
+            && (own is not null || _batch.WrittenCount < MaxBatchBytes)
+            && TryTake(own, out var pending))
+        {
+            _inHand.Add(pending);
+            if (!await AddEntryAsync(pending))
+            {
+                AnswerInHand();
+                return;
+            }
+        }
+
+        if (!await FlushAsync())
+        {
+            AnswerInHand();
+        }
+    }
+
+    private bool TryTake(Queue<PendingEntry>? own, [MaybeNullWhen(false)] out PendingEntry pending) =>
+        own is not null ? own.TryDequeue(out pending) : _queue.Reader.TryRead(out pending);
+
+    // Adds the entry's line to the batch, after the file_rotated entry where the log file still needs one. Where the line
+    // would take a file that already holds an entry past the rotation size, the lines before it are written and the
+    // next file started first (AUD-7), so an entry larger than the size still goes into a file of its own. False when
+    // the writer can no longer write.
+    private async Task<bool> AddEntryAsync(PendingEntry pending)
+    {
+        if (_rotatedFrom is not null)
+        {
+            AddFileRotated();
+        }
+
+        if (!TryFormat(pending, out var line, out var hash, out var timestamp))
+        {
+            return true;
+        }
+
+        if (_logHasEntries && _logSize + _batch.WrittenCount + line.Length + 1 > _rotateBytes)
+        {
+            if (!await FlushAsync() || !await RotateAsync())
+            {
+                return false;
+            }
+
+            AddFileRotated();
+
+            // Again: seq and prev_hash have moved on by the file_rotated entry.
+            if (!TryFormat(pending, out line, out hash, out timestamp))
+            {
+                return true;
+            }
+        }
+
+        AddLine(line);
+        _buffered.Add((pending, AuditAppendResult.Written(_bufferSeq, hash)));
+        _bufferSeq++;
+        _bufferPrevHash = hash;
+        _bufferLastTimestamp = timestamp;
+        _logHasEntries = true;
+        return true;
+    }
+
+    // AUD-7: the first entry of a log file after a rotation, linked to the last entry of the file before.
+    private void AddFileRotated()
+    {
+        var entry = new JsonObject
+        {
+            [AuditFields.Type] = AuditFields.FileRotated,
+            [AuditFields.OldFile] = _rotatedFrom,
+            [AuditFields.OldLastHash] = _bufferPrevHash,
+        };
+        var line = FormatLine(entry, _bufferSeq, _bufferPrevHash, out var hash, out var timestamp);
+        AddLine(line);
+        _bufferSeq++;
+        _bufferPrevHash = hash;
+        _bufferLastTimestamp = timestamp;
+        _rotatedFrom = null;
+    }
+
+    // No canonical form, a hash member added after the entry was queued, or too long a line: the caller's fault, so only
+    // this entry is refused.
+    private bool TryFormat(PendingEntry pending, out byte[] line, out string hash, out string timestamp)
+    {
+        try
+        {
+            line = FormatLine(pending.Fields, _bufferSeq, _bufferPrevHash, out hash, out timestamp);
+        }
+        catch (Exception ex) when (ex is CanonicalJsonException or ArgumentException)
+        {
+            line = [];
+            hash = string.Empty;
+            timestamp = string.Empty;
+            pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
+            return false;
+        }
+
+        if (line.Length > MaxLineBytes)
+        {
+            pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
+            return false;
+        }
+
+        return true;
+    }
+
+    private byte[] FormatLine(JsonObject entry, long seq, string prevHash, out string hash, out string timestamp)
+    {
+        timestamp = FormatTimestamp(_options.TimeProvider.GetUtcNow());
         entry[AuditFields.Version] = _formatVersion;
         entry[AuditFields.Seq] = seq;
-        entry[AuditFields.Timestamp] = FormatTimestamp(_options.TimeProvider.GetUtcNow());
+        entry[AuditFields.Timestamp] = timestamp;
         entry[AuditFields.InstanceId] = _instanceId;
         entry[AuditFields.PrevHash] = prevHash;
         return EntryHash.WriteLine(entry, out hash);
@@ -583,20 +880,158 @@ public sealed class AuditWriter : IAsyncDisposable
         _batch.Advance(1);
     }
 
-    // One write of whole lines, then a flush to the operating system; fsync batching is T12 (AUD-10). After a failure
-    // the file may end in part of a line, so the writer stops writing (proposal 6).
-    private async Task<bool> TryWriteBatchAsync()
+    // One write of whole lines, then a flush to the operating system; the callers whose lines they are hear of it now,
+    // before the sync (AUD-10). After a failure the file may end in part of a line, which recovery moves aside (AUD-12).
+    private async Task<bool> FlushAsync()
     {
+        if (_batch.WrittenCount == 0)
+        {
+            return true;
+        }
+
         try
         {
             await _log!.WriteAsync(_batch.WrittenMemory);
             await _log.FlushAsync();
+        }
+        catch (Exception ex)
+        {
+            Fault($"cannot write to {_logPath}: {Describe(ex)}");
+            return false;
+        }
+
+        _logSize += _batch.WrittenCount;
+        _batch.ResetWrittenCount();
+        _nextSeq = _bufferSeq;
+        _prevHash = _bufferPrevHash;
+        _lastWritten = new AuditSyncPoint(_instanceId, _bufferSeq - 1, _bufferPrevHash, _bufferLastTimestamp);
+        _unsynced = true;
+
+        // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
+        Interlocked.Increment(ref _batchesWritten);
+        QueueStillFull();
+        foreach (var (entry, result) in _buffered)
+        {
+            entry.Completion.TrySetResult(result);
+        }
+
+        _buffered.Clear();
+        return true;
+    }
+
+    // AUD-7 (proposal 3): the old file is forced to disk and closed before the next-numbered one is created, so the new
+    // file never holds entries while the old one's last entries may not be on disk.
+    private async Task<bool> RotateAsync()
+    {
+        var oldName = Path.GetFileName(_logPath);
+        if (_logNumber >= AuditFolder.LastLogNumber)
+        {
+            Fail($"{_logPath} has reached the rotation size and no log file can follow it (AUD-7)");
+            return false;
+        }
+
+        var nextNumber = _logNumber + 1;
+        var nextPath = Path.Combine(_folder, AuditFolder.LogFileName(nextNumber));
+        try
+        {
+            ForceToDisk();
+            await CloseLogAsync();
+            AuditFolder.CreateLogFile(nextPath);
+            _log = OpenLog(nextPath);
+        }
+        catch (Exception ex)
+        {
+            Fault($"cannot start {nextPath} after {oldName} (AUD-7): {Describe(ex)}");
+            return false;
+        }
+
+        _logPath = nextPath;
+        _logNumber = nextNumber;
+        _logSize = 0;
+        _logHasEntries = false;
+        _rotatedFrom = oldName;
+        Log($"started {nextPath}: {oldName} reached the rotation size (AUD-7)");
+        return true;
+    }
+
+    private bool SyncLog()
+    {
+        try
+        {
+            ForceToDisk();
             return true;
         }
         catch (Exception ex)
         {
-            Fail($"cannot write to {_logPath}: {Describe(ex)}");
+            Fault($"cannot force {_logPath} to disk (AUD-10): {Describe(ex)}");
             return false;
+        }
+    }
+
+    private void ForceToDisk()
+    {
+        switch (_log)
+        {
+            case FileStream file:
+                file.Flush(flushToDisk: true);
+                break;
+            case IFlushToDisk custom:
+                custom.FlushToDisk();
+                break;
+            default:
+                throw new InvalidOperationException("The audit log stream cannot be forced to disk.");
+        }
+
+        _lastSyncAt = _options.TimeProvider.GetTimestamp();
+        _unsynced = false;
+        if (_lastWritten is { } written)
+        {
+            _lastSynced = written;
+        }
+    }
+
+    private bool CheckWritable()
+    {
+        try
+        {
+            if (_options.CheckWritable is { } check)
+            {
+                check(_folder);
+            }
+            else
+            {
+                AuditFolder.CheckWritable(_folder);
+            }
+        }
+        catch (Exception ex)
+        {
+            Fault($"the audit folder {_folder} is not writable: {Describe(ex)}");
+            return false;
+        }
+
+        _lastWriteCheckAt = _options.TimeProvider.GetTimestamp();
+        return true;
+    }
+
+    private void AnswerInHand()
+    {
+        var failed = AuditAppendResult.NotWritten(AuditAppendStatus.Failed);
+        foreach (var pending in _inHand)
+        {
+            pending.Completion.TrySetResult(failed);
+        }
+
+        _inHand.Clear();
+        _buffered.Clear();
+        _batch.ResetWrittenCount();
+    }
+
+    private void AnswerQueued()
+    {
+        var notWritten = AuditAppendResult.NotWritten(NotWrittenStatus(_state));
+        while (_queue.Reader.TryRead(out var pending))
+        {
+            pending.Completion.TrySetResult(notWritten);
         }
     }
 
@@ -656,7 +1091,7 @@ public sealed class AuditWriter : IAsyncDisposable
         return false;
     }
 
-    // Failed is final until the writer is disposed; Stopped is final.
+    // Failed and Stopped are final; Faulted turns back into Ready once a recovery succeeds.
     private void SetState(AuditWriterState next)
     {
         lock (_gate)
@@ -670,6 +1105,36 @@ public sealed class AuditWriter : IAsyncDisposable
         }
     }
 
+    // Proposal 6: a write, sync, rotation or write check failed. Appends fail until a retry recovers the folder.
+    private void Fault(string reason)
+    {
+        bool changed;
+        lock (_gate)
+        {
+            changed = _state.Status != AuditWriterStatus.Faulted || !string.Equals(_state.Reason, reason, StringComparison.Ordinal);
+            if (_state.Status is not (AuditWriterStatus.Stopped or AuditWriterStatus.Failed))
+            {
+                _state = new AuditWriterState(AuditWriterStatus.Faulted, reason);
+            }
+        }
+
+        _phase = Phase.Faulted;
+        if (!_faultLogged)
+        {
+            _faultLogged = true;
+            Log(string.Create(
+                CultureInfo.InvariantCulture,
+                $"not ready: {reason}; trying again every {_options.RetryInterval.TotalSeconds} s (AUD-9)"));
+        }
+        else if (changed)
+        {
+            Log($"still not ready: {reason}");
+        }
+
+        _started.TrySetResult(_state);
+    }
+
+    // For good: the folder cannot be used as it is, or the writer cannot go on. Nothing is tried again.
     private void Fail(string reason)
     {
         lock (_gate)
@@ -680,27 +1145,31 @@ public sealed class AuditWriter : IAsyncDisposable
             }
         }
 
+        _phase = Phase.Done;
         _queue.Writer.TryComplete();
         Log($"not ready: {reason}");
         _started.TrySetResult(_state);
     }
 
-    private async Task CloseFilesAsync()
+    private async Task CloseLogAsync()
     {
-        if (_log is not null)
+        if (_log is { } log)
         {
+            _log = null;
             try
             {
-                await _log.DisposeAsync();
+                await log.DisposeAsync();
             }
             catch (Exception ex)
             {
                 Log($"cannot close {_logPath}: {Describe(ex)}");
             }
-
-            _log = null;
         }
+    }
 
+    private async Task CloseFilesAsync()
+    {
+        await CloseLogAsync();
         await ReleaseLockAsync();
     }
 

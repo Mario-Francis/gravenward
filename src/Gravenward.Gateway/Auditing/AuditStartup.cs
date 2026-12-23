@@ -4,7 +4,8 @@ namespace Gravenward.Gateway.Auditing;
 
 /// <summary>
 /// Starts the audit writer in the background when the host starts, so the health port answers while it waits for the
-/// lock (AUD-13), and stops it when the host stops: queued entries are written and the lock is released.
+/// lock (AUD-13), and stops it when the host stops: queued entries are written and forced to disk (OPS-3) and the lock
+/// is released.
 /// </summary>
 internal sealed class AuditStartup : IHostedService
 {
