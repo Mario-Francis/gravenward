@@ -7,5 +7,7 @@
     <InternalsVisibleTo Include="Gravenward.Audit.Tests" />
     <!-- The writer's test seams (queue capacity, log stream), for the gateway's readiness tests. -->
     <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />
+    <!-- The same seams, for the verify tool's tests of chains the real writer wrote with dropped denies. -->
+    <InternalsVisibleTo Include="Gravenward.Cli.Tests" />
   </ItemGroup>
 </Project>

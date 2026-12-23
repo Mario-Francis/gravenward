@@ -5,10 +5,14 @@ namespace Gravenward.Cli;
 internal static class CliApp
 {
     public const int Mismatch = 1;
+
+    /// <summary>VER-4: <c>gravenward verify</c> found a problem.</summary>
+    public const int ProblemFound = 1;
+
     public const int UsageError = 2;
 
     public const string NoCommandMessage =
-        "gravenward: expected a command: --version or policy test (see 'gravenward policy test --help')";
+        "gravenward: expected a command: --version, verify or policy test (see 'gravenward verify --help' or 'gravenward policy test --help')";
 
     /// <returns>The process exit code.</returns>
     public static int Run(IReadOnlyList<string> args, TextWriter stdout, TextWriter stderr)
@@ -22,6 +26,12 @@ internal static class CliApp
         {
             stdout.WriteLine(BuildInfo.VersionLine);
             return 0;
+        }
+
+        // VER-1
+        if (args.Count >= 1 && string.Equals(args[0], "verify", StringComparison.Ordinal))
+        {
+            return VerifyCommand.Run([.. args.Skip(1)], stdout, stderr);
         }
 
         // POL-10

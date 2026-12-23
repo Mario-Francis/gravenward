@@ -36,34 +36,62 @@ public static class EntryHash
     /// </summary>
     public static AuditLineStatus CheckLine(ReadOnlySpan<byte> lineWithoutLf, out CanonicalJsonError error)
     {
+        var status = CheckLineAndParse(lineWithoutLf, out error, out var entry);
+        entry?.Dispose();
+        return status;
+    }
+
+    /// <summary>
+    /// <see cref="CheckLine"/>, which also hands back the parsed entry for every status but
+    /// <see cref="AuditLineStatus.BadJson"/>, so that a reader such as the verify tool (VER-2) need not parse the line
+    /// again. <paramref name="entry"/> is null for bad JSON; otherwise its root is a JSON object, and the caller
+    /// disposes it.
+    /// </summary>
+    public static AuditLineStatus CheckLineAndParse(
+        ReadOnlySpan<byte> lineWithoutLf,
+        out CanonicalJsonError error,
+        out JsonDocument? entry)
+    {
+        entry = null;
         if (!CanonicalJson.TryParse(lineWithoutLf, out var document, out error))
         {
             return AuditLineStatus.BadJson;
         }
 
-        using (document)
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
         {
-            var entry = document.RootElement;
-            if (entry.ValueKind != JsonValueKind.Object)
+            document.Dispose();
+            error = CanonicalJsonError.NotAnObject;
+            return AuditLineStatus.BadJson;
+        }
+
+        try
+        {
+            AuditLineStatus status;
+            if (!lineWithoutLf.SequenceEqual(CanonicalJsonWriter.Write(root, skipMember: null)))
             {
-                error = CanonicalJsonError.NotAnObject;
-                return AuditLineStatus.BadJson;
+                status = AuditLineStatus.NotCanonical;
+            }
+            else if (!root.TryGetProperty(_hashMember, out var written))
+            {
+                status = AuditLineStatus.MissingHash;
+            }
+            else
+            {
+                status = written.ValueKind == JsonValueKind.String
+                    && string.Equals(written.GetString(), Compute(root), StringComparison.Ordinal)
+                    ? AuditLineStatus.Ok
+                    : AuditLineStatus.HashMismatch;
             }
 
-            if (!lineWithoutLf.SequenceEqual(CanonicalJsonWriter.Write(entry, skipMember: null)))
-            {
-                return AuditLineStatus.NotCanonical;
-            }
-
-            if (!entry.TryGetProperty(_hashMember, out var written))
-            {
-                return AuditLineStatus.MissingHash;
-            }
-
-            return written.ValueKind == JsonValueKind.String
-                && string.Equals(written.GetString(), Compute(entry), StringComparison.Ordinal)
-                ? AuditLineStatus.Ok
-                : AuditLineStatus.HashMismatch;
+            entry = document;
+            return status;
+        }
+        catch
+        {
+            document.Dispose();
+            throw;
         }
     }
 
