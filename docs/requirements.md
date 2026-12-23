@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 17, December 2026 |
+| Status | Draft 18, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -391,9 +391,9 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Written and synced.** "Written" in AUD-9 means the entry is handed to the operating system: the application's buffers are flushed before the request is forwarded, so a gateway crash alone loses nothing. Entries are then forced to disk (fsync) at most 1 second after being written, and at rotation and shutdown, so only a machine crash or power loss can lose up to about 1 second of entries (AUD-10). The writer keeps the last synced `seq`, and only synced entries are anchored (ANC-6).
 - **Rotation size.** `GRAVENWARD_AUDIT_ROTATE_MB` is in MiB, a whole number from 1 to 10,240; any other value stops startup. A file rotates before an entry that would take it past the size; an entry larger than the size gets a new file of its own.
 - **`file_rotated`.** It is the first entry of the new file and holds `old_file` and `old_last_hash`, which equals its own `prev_hash`, so the new file can be checked on its own.
-- **Partial last line (AUD-12).** At startup, any bytes after the last LF of the highest-numbered file are moved to `audit-00000N.jsonl.partial` (then `.partial.2` and so on), the file is cut back to its last LF and synced, and `chain_recovered` records `partial_file` and `partial_bytes`, never the bytes themselves. Files ending in `.partial` are never read as logs. If this leaves a 0-byte `audit-000001.jsonl`, the unfinished first start rule (section 7.5) applies. A complete last line that fails the section 7.3 checks is a changed entry, not a crash, and keeps the gateway not ready.
+- **Partial last line (AUD-12).** At startup, any bytes after the last LF of the highest-numbered file are moved to `audit-00000N.jsonl.partial` (then `.partial.2` and so on), the file is cut back to its last LF and synced, and `chain_recovered` records `reason: "partial_line"`, `partial_file` and `partial_bytes`, never the bytes themselves. Files ending in `.partial` are never read as logs. If this leaves a 0-byte `audit-000001.jsonl`, the unfinished first start rule (section 7.5) applies. A complete last line that fails the section 7.3 checks is a changed entry, not a crash, and keeps the gateway not ready.
 - **Empty highest file.** If the highest-numbered file is empty and is not `audit-000001.jsonl`, a rotation was cut short: the gateway recovers the file before it if needed, continues from that file's last entry, and writes `file_rotated` into the empty file. If the file before it is missing, the gateway stays not ready.
-- **Write errors.** A failed write or fsync makes the writer refuse every append and the gateway report not ready. Every 5 seconds the writer reruns the startup recovery and becomes ready again once it succeeds. To notice a folder that turned read-only while idle, the writer also creates and removes `.gravenward-write-check` every 5 seconds.
+- **Write errors.** A failed write or fsync makes the writer refuse every append and the gateway report not ready. Every 5 seconds the writer reruns the startup recovery and becomes ready again once it succeeds. To notice a folder that turned read-only while idle, the writer also creates and removes `.gravenward-write-check` every 5 seconds. After a failed fsync the system may already have dropped the unsynced data, so the writer never counts those entries as synced. When it recovers from such a fault it writes `chain_recovered` with `reason: "fsync_failed"` and `last_synced_seq`. If entries after that seq are later found missing, the verify tool reports a possible loss after a recorded fsync failure, not tampering (T14). The threat model must state this limit.
 
 ---
 
