@@ -11,7 +11,10 @@ public enum AuditWriterStatus
     /// <summary>Another process holds the lock (AUD-13); the writer tries again every second.</summary>
     WaitingForLock,
 
-    /// <summary>The lock is held, the chain is open and the last write succeeded.</summary>
+    /// <summary>
+    /// The lock is held, the chain is open and the last write succeeded. Readiness also needs
+    /// <see cref="AuditWriterState.QueueFull"/> to be false.
+    /// </summary>
     Ready,
 
     /// <summary>The folder could not be used or a write failed; nothing more is written. The lock stays held.</summary>

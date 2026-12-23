@@ -30,4 +30,22 @@
   <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
+
+  <!--
+    T11: Support/GatewayProcess runs the built gateway as a second process. It runs Gravenward.Gateway.dll from the
+    gateway project's own output folder, where its runtimeconfig.json and deps.json are, so the path is recorded here as
+    assembly metadata.
+  -->
+  <Target Name="RecordGravenwardGatewayDll" DependsOnTargets="ResolveProjectReferences" BeforeTargets="GetAssemblyAttributes">
+    <ItemGroup>
+      <_GravenwardGatewayDll Include="@(_ResolvedProjectReferencePaths)" Condition="'%(_ResolvedProjectReferencePaths.Filename)%(_ResolvedProjectReferencePaths.Extension)' == 'Gravenward.Gateway.dll'" />
+    </ItemGroup>
+    <!-- Without it GatewayProcess fails with a message that says so. -->
+    <ItemGroup Condition="'@(_GravenwardGatewayDll)' != ''">
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>GravenwardGatewayDll</_Parameter1>
+        <_Parameter2>@(_GravenwardGatewayDll->'%(FullPath)')</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
 </Project>

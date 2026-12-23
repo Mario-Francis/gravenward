@@ -20,6 +20,9 @@ public sealed class AuditWriterOptions
 
     internal TimeSpan LockRetryInterval { get; init; } = TimeSpan.FromSeconds(1);
 
+    /// <summary>The most queued entries written in one write.</summary>
+    internal int MaxBatchEntries { get; init; } = AuditWriter.DefaultMaxBatchEntries;
+
     /// <summary>Opens a log file for appending; null opens the real file.</summary>
     internal Func<string, Stream>? OpenLog { get; init; }
 }

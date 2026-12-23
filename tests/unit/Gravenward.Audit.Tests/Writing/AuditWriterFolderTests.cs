@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using Gravenward.Audit.Canonical;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
 using static Gravenward.Audit.Tests.Support.AuditChain;
@@ -94,8 +95,33 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Contains("is longer than 1048576 bytes", reason, StringComparison.Ordinal);
     }
 
+    // Section 7.5: the last line is a valid entry that links to the chain, but of another instance.
     [Fact]
-    public async Task LastEntryOfAnotherInstanceKeepsTheWriterNotReady()
+    public async Task LastLineWithADifferentInstanceIdKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var last = ReadChain(_folder.FirstLogPath)[^1];
+        var foreign = new JsonObject
+        {
+            ["v"] = 1,
+            ["seq"] = Number(last, "seq") + 1,
+            ["ts"] = "2026-12-20T12:00:00.000Z",
+            ["instance_id"] = _otherInstanceId,
+            ["type"] = "gateway_start",
+            ["prev_hash"] = Text(last, "hash"),
+        };
+        var line = EntryHash.WriteLine(foreign, out _);
+        Assert.Equal(AuditLineStatus.Ok, EntryHash.CheckLine(line, out _));
+        _folder.AppendBytes("audit-000001.jsonl", [.. line, (byte)'\n']);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not have the instance_id in instance_id", reason, StringComparison.Ordinal);
+    }
+
+    // The same mismatch seen from the other side: instance_id was replaced.
+    [Fact]
+    public async Task InstanceIdFileOfAnotherInstanceKeepsTheWriterNotReady()
     {
         await TestWriters.RunOnceAsync(_folder.Root);
         _folder.WriteText("instance_id", _otherInstanceId + "\n");
@@ -122,6 +148,7 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Contains("does not hold a lowercase UUID followed by LF", reason, StringComparison.Ordinal);
     }
 
+    // Section 7.5, missing pieces: never a new chain that would hide a deleted log.
     [Fact]
     public async Task InstanceIdWithoutLogFilesKeepsTheWriterNotReady()
     {

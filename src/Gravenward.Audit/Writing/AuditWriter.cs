@@ -23,8 +23,9 @@ public sealed class AuditWriter : IAsyncDisposable
     /// </summary>
     public const int MaxLineBytes = 1024 * 1024;
 
+    internal const int DefaultMaxBatchEntries = 256;
+
     private const int _formatVersion = 1;
-    private const int _maxBatchEntries = 256;
     private const string _logPrefix = "gravenward: audit: ";
 
     private readonly AuditWriterOptions _options;
@@ -35,10 +36,19 @@ public sealed class AuditWriter : IAsyncDisposable
     private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _gate = new();
     private readonly ArrayBufferWriter<byte> _batch = new();
+    private readonly AuditWriterState _queueFullState;
 
     private volatile AuditWriterState _state = AuditWriterState.NotStarted;
     private Task? _run;
     private bool _disposing;
+
+    // Section 7.5, under _gate: set when an append finds the queue full; cleared once a batch counted after that append
+    // began has been written and the queue is below half full.
+    private bool _queueFull;
+    private long _queueFullMark;
+
+    // Batches written; AppendAsync reads it without the lock.
+    private long _batchesWritten;
 
     // Used only by the background task, and by DisposeAsync once that task has ended.
     private FileStream? _lockFile;
@@ -56,8 +66,15 @@ public sealed class AuditWriter : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.TimeProvider);
         ArgumentNullException.ThrowIfNull(options.Log);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.QueueCapacity, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxBatchEntries, 1);
         _options = options;
         _folder = Path.GetFullPath(options.Folder);
+        _queueFullState = new AuditWriterState(
+            AuditWriterStatus.Ready,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the audit queue became full ({options.QueueCapacity} entries); not ready until a write succeeds and the queue is below half full (AUD-9)"),
+            QueueFull: true);
         _queue = Channel.CreateBounded<PendingEntry>(new BoundedChannelOptions(options.QueueCapacity)
         {
             SingleReader = true,
@@ -69,8 +86,18 @@ public sealed class AuditWriter : IAsyncDisposable
     /// <summary>The full path of the audit folder.</summary>
     public string Folder => _folder;
 
-    /// <summary>Ready for OPS-2 only when <see cref="AuditWriterStatus.Ready"/>.</summary>
-    public AuditWriterState State => _state;
+    /// <summary>
+    /// Ready for OPS-2 only when <see cref="AuditWriterState.IsReady"/>: <see cref="AuditWriterStatus.Ready"/> and the
+    /// queue not left full (section 7.5).
+    /// </summary>
+    public AuditWriterState State
+    {
+        get
+        {
+            var state = _state;
+            return state.Status == AuditWriterStatus.Ready && QueueStillFull() ? _queueFullState : state;
+        }
+    }
 
     /// <summary>
     /// Completes when the start has ended: ready, failed, or stopped by <see cref="DisposeAsync"/>. It does not complete
@@ -113,13 +140,20 @@ public sealed class AuditWriter : IAsyncDisposable
             return AuditAppendResult.NotWritten(NotWrittenStatus(state));
         }
 
+        // Read before the queue is tried, so that only a batch written after this point can end a full queue.
+        var batchesBefore = Interlocked.Read(ref _batchesWritten);
         var pending = new PendingEntry(entryFields);
         if (!_queue.Writer.TryWrite(pending))
         {
             // Either the queue is full, or the writer failed or stopped and closed the queue.
             state = _state;
-            return AuditAppendResult.NotWritten(
-                state.Status == AuditWriterStatus.Ready ? AuditAppendStatus.QueueFull : NotWrittenStatus(state));
+            if (state.Status != AuditWriterStatus.Ready)
+            {
+                return AuditAppendResult.NotWritten(NotWrittenStatus(state));
+            }
+
+            MarkQueueFull(batchesBefore);
+            return AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull);
         }
 
         return await pending.Completion.Task.WaitAsync(cancellationToken);
@@ -238,7 +272,7 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Fail($"cannot create the audit folder {_folder}: {ex.Message}");
+            Fail($"cannot create the audit folder {_folder}: {Describe(ex)}");
             return false;
         }
 
@@ -267,7 +301,7 @@ public sealed class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Fail($"cannot open the lock file {lockPath}: {ex.Message}");
+                Fail($"cannot open the lock file {lockPath}: {Describe(ex)}");
                 return false;
             }
 
@@ -307,7 +341,7 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Fail($"cannot open the audit chain in {_folder}: {ex.Message}");
+            Fail($"cannot open the audit chain in {_folder}: {Describe(ex)}");
             return false;
         }
 
@@ -357,14 +391,15 @@ public sealed class AuditWriter : IAsyncDisposable
     private async Task WriteQueuedAsync()
     {
         var reader = _queue.Reader;
-        var batch = new List<(PendingEntry Entry, AuditAppendResult Result)>(_maxBatchEntries);
+        var maxBatchEntries = _options.MaxBatchEntries;
+        var batch = new List<(PendingEntry Entry, AuditAppendResult Result)>(maxBatchEntries);
         while (await reader.WaitToReadAsync())
         {
             batch.Clear();
             _batch.Clear();
             var seq = _nextSeq;
             var prevHash = _prevHash;
-            while (batch.Count < _maxBatchEntries && reader.TryRead(out var pending))
+            while (batch.Count < maxBatchEntries && reader.TryRead(out var pending))
             {
                 byte[] line;
                 string hash;
@@ -412,6 +447,10 @@ public sealed class AuditWriter : IAsyncDisposable
 
             _nextSeq = seq;
             _prevHash = prevHash;
+
+            // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
+            Interlocked.Increment(ref _batchesWritten);
+            QueueStillFull();
             foreach (var (entry, result) in batch)
             {
                 entry.Completion.TrySetResult(result);
@@ -456,7 +495,7 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Fail($"cannot write to {_logPath}: {ex.Message}");
+            Fail($"cannot write to {_logPath}: {Describe(ex)}");
             return false;
         }
     }
@@ -468,6 +507,50 @@ public sealed class AuditWriter : IAsyncDisposable
         Share = FileShare.Read,
         BufferSize = 0,
     });
+
+    // Section 7.5. The mark is the batch count read before the append that found the queue full; with several such
+    // appends the latest mark counts.
+    private void MarkQueueFull(long batchesBefore)
+    {
+        bool started;
+        lock (_gate)
+        {
+            started = !_queueFull;
+            _queueFull = true;
+            _queueFullMark = started ? batchesBefore : Math.Max(_queueFullMark, batchesBefore);
+        }
+
+        if (started)
+        {
+            Log(string.Create(
+                CultureInfo.InvariantCulture,
+                $"not ready: the audit queue is full ({_options.QueueCapacity} entries); appends are refused until there is room (AUD-9)"));
+        }
+    }
+
+    // Section 7.5: true while the queue counts as full. It clears once a batch has been written since the mark and the
+    // queue is below half full. Both the background task (after each write) and State check it: the last write may have
+    // ended just before an append marked the queue full, and then only State would see that the queue has drained.
+    private bool QueueStillFull()
+    {
+        lock (_gate)
+        {
+            if (!_queueFull)
+            {
+                return false;
+            }
+
+            if (Interlocked.Read(ref _batchesWritten) <= _queueFullMark || _queue.Reader.Count * 2L >= _options.QueueCapacity)
+            {
+                return true;
+            }
+
+            _queueFull = false;
+        }
+
+        Log("the audit queue is below half full again (AUD-9)");
+        return false;
+    }
 
     // Failed is final until the writer is disposed; Stopped is final.
     private void SetState(AuditWriterState next)
@@ -508,7 +591,7 @@ public sealed class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Log($"cannot close {_logPath}: {ex.Message}");
+                Log($"cannot close {_logPath}: {Describe(ex)}");
             }
 
             _log = null;
@@ -520,6 +603,11 @@ public sealed class AuditWriter : IAsyncDisposable
             _lockFile = null;
         }
     }
+
+    // Reasons and operating log lines name files but never hold entry contents (AUD-11, AGENTS.md): a file system error
+    // gives its message, which names the file and the cause; any other exception only its type.
+    private static string Describe(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException ? exception.Message : exception.GetType().Name;
 
     private void Log(string message)
     {

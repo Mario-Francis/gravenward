@@ -18,7 +18,8 @@ internal static class TestWriters
         TextWriter? log = null,
         bool allowHttpIssuers = false,
         int queueCapacity = AuditWriter.QueueCapacity,
-        Func<string, Stream>? openLog = null) => new()
+        Func<string, Stream>? openLog = null,
+        int maxBatchEntries = AuditWriter.DefaultMaxBatchEntries) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -27,6 +28,7 @@ internal static class TestWriters
             QueueCapacity = queueCapacity,
             LockRetryInterval = TimeSpan.FromMilliseconds(20),
             OpenLog = openLog,
+            MaxBatchEntries = maxBatchEntries,
         };
 
     /// <summary>Starts a writer and waits until its start has ended with <paramref name="expected"/>.</summary>

@@ -164,14 +164,89 @@ public sealed class AuditWriterAppendTests : IDisposable
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull), third);
         Assert.False(first.IsCompleted);
         Assert.False(second.IsCompleted);
+
+        // Section 7.5: not ready, but not failed either.
         Assert.Equal(AuditWriterStatus.Ready, writer.State.Status);
+        Assert.True(writer.State.QueueFull);
+        Assert.False(writer.State.IsReady);
 
         log.Release();
         Assert.Equal(2, (await first).Seq);
         Assert.Equal(3, (await second).Seq);
         Assert.Equal("chain_start,gateway_start,first,second", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.True(writer.State.IsReady);
     }
 
+    // Section 7.5: a refused append turns readiness false; it turns true again on its own once a write has succeeded
+    // and the queue is below half full, and not while the queue is still at or above half. One entry per write lets
+    // the test step through the queue.
+    [Fact]
+    public async Task FullQueueRecoversReadinessOnceItDrainsBelowHalf()
+    {
+        const int capacity = 4;
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var operatingLog = new TestLog();
+        ControlledStream? log = null;
+        var options = TestWriters.Options(
+            _folder.Root,
+            log: operatingLog,
+            queueCapacity: capacity,
+            openLog: path => log = new ControlledStream(path),
+            maxBatchEntries: 1);
+        await using var writer = await TestWriters.StartAsync(options);
+
+        Task<AuditAppendResult> Append(string type) =>
+            writer.AppendAsync(new JsonObject { ["type"] = type }, cancellationToken).AsTask();
+
+        log!.Hold();
+        var a = Append("a");
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Task<AuditAppendResult>[] queued = [Append("b"), Append("c"), Append("d"), Append("e")];
+
+        // A full queue alone does not change readiness; the append it refuses does.
+        Assert.True(writer.State.IsReady);
+        var refused = await Append("f");
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull), refused);
+        AssertQueueFull(writer);
+
+        // a is written; b waits in its write, and c, d and e (3 of 4) are still queued.
+        log.ReleaseOne();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.Equal(2, (await a).Seq);
+        AssertQueueFull(writer);
+
+        // b is written; d and e (2 of 4, half) are still queued.
+        log.ReleaseOne();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.Equal(3, (await queued[0]).Seq);
+        AssertQueueFull(writer);
+
+        // c is written; only e (1 of 4) is still queued: ready again, though d's write is still waiting.
+        log.ReleaseOne();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.Equal(4, (await queued[1]).Seq);
+        Assert.Equal(AuditWriterState.Ready, writer.State);
+        Assert.True(writer.State.IsReady);
+
+        // It stays ready as the queue fills past half again (3 of 4), because no append has been refused since.
+        Task<AuditAppendResult>[] more = [Append("g"), Append("h")];
+        Assert.True(writer.State.IsReady);
+
+        log.Release();
+        foreach (var pending in queued.Skip(2).Concat(more))
+        {
+            Assert.True((await pending).IsWritten);
+        }
+
+        Assert.True(writer.State.IsReady);
+        Assert.Equal("chain_start,gateway_start,a,b,c,d,e,g,h", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.Equal(
+            "gravenward: audit: not ready: the audit queue is full (4 entries); appends are refused until there is room (AUD-9)"
+                + "|gravenward: audit: the audit queue is below half full again (AUD-9)",
+            string.Join("|", operatingLog.Lines));
+    }
+
+    // A write failure is not a full queue: it stays failed (T12 decides on retries).
     [Fact]
     public async Task WriteFailureFailsTheWriterAndLaterAppendsFailAtOnce()
     {
@@ -242,6 +317,15 @@ public sealed class AuditWriterAppendTests : IDisposable
         // The lock is released.
         await using var lockFile = new FileStream(_folder.LockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         await writer.DisposeAsync();
+    }
+
+    private static void AssertQueueFull(AuditWriter writer)
+    {
+        var state = writer.State;
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.True(state.QueueFull);
+        Assert.False(state.IsReady);
+        Assert.Contains("the audit queue became full (4 entries)", state.Reason, StringComparison.Ordinal);
     }
 
     [Fact]

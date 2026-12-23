@@ -150,7 +150,7 @@ internal sealed class GatewayServer : IAsyncDisposable
     }
 
     // Bound together so the two differ; released just before the gateway binds them.
-    private static (int Main, int Health) FreeLoopbackPorts()
+    internal static (int Main, int Health) FreeLoopbackPorts()
     {
         using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);

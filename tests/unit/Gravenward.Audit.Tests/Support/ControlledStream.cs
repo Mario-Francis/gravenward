@@ -1,8 +1,9 @@
 namespace Gravenward.Audit.Tests.Support;
 
 /// <summary>
-/// The log file with two test controls: <see cref="Hold"/> keeps writes waiting until <see cref="Release"/>, and
-/// <see cref="Fault"/> makes the next write throw, as a full disk would.
+/// The log file with test controls: <see cref="Hold"/> keeps writes waiting until <see cref="Release"/> (or
+/// <see cref="ReleaseOne"/> lets one go on at a time), and <see cref="Fault"/> makes the next write throw, as a full
+/// disk would.
 /// </summary>
 internal sealed class ControlledStream : Stream
 {
@@ -69,6 +70,21 @@ internal sealed class ControlledStream : Stream
         lock (_gate)
         {
             _open.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// Lets the write that is waiting go on and keeps holding the ones after it; <see cref="WriteWaiting"/> then
+    /// completes when the next one waits. The writer has one write going at a time.
+    /// </summary>
+    public void ReleaseOne()
+    {
+        lock (_gate)
+        {
+            var open = _open;
+            _open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            open.TrySetResult();
         }
     }
 

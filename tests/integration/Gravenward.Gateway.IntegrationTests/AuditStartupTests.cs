@@ -1,14 +1,17 @@
 using System.Net;
+using Gravenward.Audit.Writing;
 using Gravenward.Core;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Gateway.Tests.Support;
+using Microsoft.Extensions.DependencyInjection;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T11 through the real host: readiness waits for the audit lock (OPS-2, AUD-13), and gateway_start records the build,
-// the policy hash and GRAVENWARD_ALLOW_HTTP_ISSUERS (AUD-5, OPS-5, IDN-12, deferred from T07).
+// T11 through the real host: readiness waits for the audit lock (OPS-2, AUD-13, section 7.5), held by another host in
+// this process or by another process, and gateway_start records the build, the policy hash and
+// GRAVENWARD_ALLOW_HTTP_ISSUERS (AUD-5, OPS-5, IDN-12, deferred from T07).
 public sealed class AuditStartupTests : IDisposable
 {
     private const string _policy = """
@@ -104,9 +107,58 @@ public sealed class AuditStartupTests : IDisposable
         }
     }
 
-    private async Task<HttpStatusCode> StatusAsync(GatewayServer gateway, string path)
+    // Section 7.5: the lock is held by another operating-system process, the built gateway run with dotnet. Killed, it
+    // has no chance to release the lock itself: the operating system does.
+    [Fact]
+    public async Task LockHeldByAnotherProcessKeepsTheGatewayNotReadyUntilThatProcessDies()
     {
-        using var response = await _client.GetAsync(new Uri(gateway.HealthAddress, path), TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var audit = new TempAuditFolder();
+        await using var other = await GatewayProcess.StartReadyAsync(_policy, audit.Folder, cancellationToken);
+        var started = ReadChain(audit.FirstLogPath);
+        Assert.Equal("gateway_start", Text(started[^1], "type"));
+
+        await using var gateway = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder);
+        var writer = gateway.Services.GetRequiredService<AuditWriter>();
+        var deadline = DateTime.UtcNow + _timeout;
+        while (writer.State.Status != AuditWriterStatus.WaitingForLock)
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"the writer is {writer.State.Status}, not waiting for the lock: {writer.State.Reason}");
+            await Task.Delay(20, cancellationToken);
+        }
+
+        deadline = DateTime.UtcNow + _secondStaysNotReady;
+        while (DateTime.UtcNow < deadline)
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, await StatusAsync(gateway.HealthAddress, "/healthz/ready"));
+            Assert.Equal(HttpStatusCode.OK, await StatusAsync(other.HealthAddress, "/healthz/ready"));
+            await Task.Delay(100, cancellationToken);
+        }
+
+        Assert.False(other.HasExited, other.Output);
+        Assert.Equal(AuditWriterStatus.WaitingForLock, writer.State.Status);
+        Assert.Equal(HttpStatusCode.OK, await StatusAsync(gateway.HealthAddress, "/healthz/live"));
+        Assert.Equal(started.Count, ReadChain(audit.FirstLogPath).Count);
+
+        await other.KillAsync(cancellationToken);
+        Assert.True(await WaitUntilReadyAsync(gateway), $"the gateway did not become ready: {writer.State.Status} {writer.State.Reason}");
+
+        // It continued the other process's chain: same instance, next seq, linked to its last entry. (ReadChain checks
+        // seq and links over the whole file.)
+        var entries = ReadChain(audit.FirstLogPath);
+        Assert.Equal(started.Count + 1, entries.Count);
+        var resumed = entries[^1];
+        Assert.Equal("gateway_start", Text(resumed, "type"));
+        Assert.Equal(Text(started[^1], "hash"), Text(resumed, "prev_hash"));
+        Assert.Equal(Number(started[^1], "seq") + 1, Number(resumed, "seq"));
+        Assert.Equal(Text(started[0], "instance_id"), Text(resumed, "instance_id"));
+    }
+
+    private Task<HttpStatusCode> StatusAsync(GatewayServer gateway, string path) => StatusAsync(gateway.HealthAddress, path);
+
+    private async Task<HttpStatusCode> StatusAsync(Uri healthAddress, string path)
+    {
+        using var response = await _client.GetAsync(new Uri(healthAddress, path), TestContext.Current.CancellationToken);
         return response.StatusCode;
     }
 

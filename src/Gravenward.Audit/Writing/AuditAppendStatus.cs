@@ -5,7 +5,10 @@ public enum AuditAppendStatus
     /// <summary>The line was written to the open file (and flushed to the operating system).</summary>
     Written,
 
-    /// <summary>The queue was full, so nothing was queued (AUD-9).</summary>
+    /// <summary>
+    /// The queue was full, so nothing was queued (AUD-9). The writer is then not ready until it has written successfully
+    /// and the queue is below half full (section 7.5).
+    /// </summary>
     QueueFull,
 
     /// <summary>The writer is not ready yet, for example while it waits for the lock.</summary>
