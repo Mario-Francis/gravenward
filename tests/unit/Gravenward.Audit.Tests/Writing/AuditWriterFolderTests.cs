@@ -9,7 +9,8 @@ namespace Gravenward.Audit.Tests.Writing;
 
 // T11: a folder the writer cannot continue keeps it not ready, with a reason, and is left as it was (section 7.5). T12
 // recovers a partly written last line and an empty highest file (AuditRecoveryTests), but a complete line that fails its
-// checks is a changed entry, not a crash, and still keeps the writer not ready.
+// checks is a changed entry, not a crash, and still keeps the writer not ready, as does an empty highest file whose file
+// before it is missing or holds no complete line (section 7.6).
 public sealed class AuditWriterFolderTests : IDisposable
 {
     private const string _otherInstanceId = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -90,37 +91,64 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Contains("too many for a partly written line (AUD-12)", reason, StringComparison.Ordinal);
     }
 
-    // Only the highest-numbered file is recovered: an empty one goes on from the file before only when that file ends
-    // in a complete, valid line.
-    [Fact]
-    public async Task EmptySecondLogFileAfterACutOffFirstFileKeepsTheWriterNotReady()
-    {
-        await TestWriters.RunOnceAsync(_folder.Root);
-        _folder.AppendBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes("{\"type\":\"te"));
-        _folder.WriteBytes("audit-000002.jsonl", []);
-
-        var reason = await FailedStartAsync();
-
-        Assert.Contains(
-            "audit-000002.jsonl is empty and the chain cannot continue from the file before it: the last line of ",
-            reason,
-            StringComparison.Ordinal);
-        Assert.EndsWith("audit-000001.jsonl has no LF", reason, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task EmptySecondLogFileAfterAChangedFirstFileKeepsTheWriterNotReady()
+    // Section 7.6: an empty highest file goes on from the file before it, recovered first if it ends in part of a line
+    // (AuditRecoveryTests), but a changed last line there is a changed entry, not a crash, whatever follows it. Nothing
+    // is moved.
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"type\":\"te")]
+    public async Task EmptySecondLogFileAfterAChangedFirstFileKeepsTheWriterNotReady(string partial)
     {
         await TestWriters.RunOnceAsync(_folder.Root);
         var text = Encoding.UTF8.GetString(_folder.ReadBytes("audit-000001.jsonl"))
             .Replace("\"commit\":\"", "\"commit\":\"x", StringComparison.Ordinal);
-        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes(text));
+        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes(text + partial));
         _folder.WriteBytes("audit-000002.jsonl", []);
 
         var reason = await FailedStartAsync();
 
         Assert.Contains("audit-000002.jsonl is empty and the chain cannot continue from the file before it", reason, StringComparison.Ordinal);
         Assert.EndsWith("audit-000001.jsonl is not a valid entry (HashMismatch)", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // Owner-required (section 7.6, empty highest file): "If the file before it is missing, the gateway stays not
+    // ready." The file before is the one numbered one lower; an older file is never used in its place, even when its
+    // last entry is valid.
+    [Fact]
+    public async Task EmptyHighestLogFileWhosePreviousFileIsMissingKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.Move("audit-000001.jsonl", "audit-000003.jsonl");
+        _folder.WriteBytes("audit-000007.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains(
+            $"audit-000007.jsonl is empty and the file before it, {_folder.PathOf("audit-000006.jsonl")}, is missing, so the chain cannot continue (section 7.6)",
+            reason,
+            StringComparison.Ordinal);
+        Assert.Equal("audit-000003.jsonl,audit-000007.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // Section 7.6: the file before an empty highest file must hold the entry file_rotated links to. Empty, or holding only
+    // part of a line, it holds none; the writer is not ready and moves nothing.
+    [Theory]
+    [InlineData("", "audit-000002.jsonl is empty")]
+    [InlineData("{\"hash\":\"0f8f", "audit-000002.jsonl holds no complete line")]
+    public async Task EmptyHighestLogFileWhosePreviousFileHoldsNoCompleteLineKeepsTheWriterNotReady(string contents, string expected)
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.WriteText("audit-000002.jsonl", contents);
+        _folder.WriteBytes("audit-000003.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains(
+            "audit-000003.jsonl is empty and the chain cannot continue from the file before it: ",
+            reason,
+            StringComparison.Ordinal);
+        Assert.EndsWith(expected, reason, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -216,9 +244,9 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Equal("audit-000001.jsonl,gravenward.lock", Joined(_folder.FileNames()));
     }
 
-    // Section 7.5: an empty or cut-off highest-numbered file goes on from the file before it (AuditRecoveryTests); with
-    // no file before it, the writer is not ready and nothing is moved. Only the first file alone is an unfinished first
-    // start.
+    // Sections 7.5 and 7.6: an empty or cut-off highest-numbered file goes on from the file before it
+    // (AuditRecoveryTests); with no file before it, the writer is not ready and nothing is moved. Only the first file
+    // alone is an unfinished first start.
     [Theory]
     [InlineData("")]
     [InlineData("{\"hash\":\"0f8f")]
@@ -231,7 +259,7 @@ public sealed class AuditWriterFolderTests : IDisposable
 
         var expected = contents.Length == 0 ? "audit-000002.jsonl is empty" : "audit-000002.jsonl holds no complete line";
         Assert.Contains(
-            expected + " and the folder has no lower-numbered audit log file to continue the chain from",
+            $"{expected} and the file before it, {_folder.FirstLogPath}, is missing, so the chain cannot continue (section 7.6)",
             reason,
             StringComparison.Ordinal);
         Assert.Equal("audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));

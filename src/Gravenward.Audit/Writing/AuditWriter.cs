@@ -539,21 +539,19 @@ public sealed class AuditWriter : IAsyncDisposable
                 _prevHash = found.PrevHash!;
             }
 
-            if (found.PartialBytes > 0)
+            // Section 7.6: the file before an empty highest file is recovered first, so after file_rotated the entries
+            // record the moves in file order.
+            if (found.PreviousPartialBytes > 0)
             {
-                var partialFile = AuditFolder.MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
-                Log(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"moved a partly written last line of {_logPath} ({found.PartialBytes} bytes) to {partialFile} (AUD-12)"));
-                _own.Enqueue(new PendingEntry(new JsonObject
-                {
-                    [AuditFields.Type] = AuditFields.ChainRecovered,
-                    [AuditFields.PartialFile] = partialFile,
-                    [AuditFields.PartialBytes] = found.PartialBytes,
-                }));
+                MovePartial(found.PreviousLogPath!, found.PreviousCompleteLength, found.PreviousPartialBytes);
             }
 
-            _rotatedFrom = found.ContinuesFrom;
+            if (found.PartialBytes > 0)
+            {
+                MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
+            }
+
+            _rotatedFrom = found.PreviousLogPath is { } previous ? Path.GetFileName(previous) : null;
             if (_rotatedFrom is not null)
             {
                 Log($"{_logPath} holds no complete line: continuing the chain from the last entry of {_rotatedFrom} (AUD-7, AUD-12)");
@@ -598,6 +596,22 @@ public sealed class AuditWriter : IAsyncDisposable
         }
 
         _started.TrySetResult(_state);
+    }
+
+    // AUD-12: the partly written line goes to a .partial file of its own, and chain_recovered records its name and length,
+    // never its bytes (AUD-11).
+    private void MovePartial(string logPath, long completeLength, long partialBytes)
+    {
+        var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes);
+        Log(string.Create(
+            CultureInfo.InvariantCulture,
+            $"moved a partly written last line of {logPath} ({partialBytes} bytes) to {partialFile} (AUD-12)"));
+        _own.Enqueue(new PendingEntry(new JsonObject
+        {
+            [AuditFields.Type] = AuditFields.ChainRecovered,
+            [AuditFields.PartialFile] = partialFile,
+            [AuditFields.PartialBytes] = partialBytes,
+        }));
     }
 
     // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
@@ -896,6 +910,10 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // Every entry of the batch is answered Failed, yet a write cut short may have put some of their lines in the
+            // file whole. Those lines stay: the writer never removes a complete line (AUD-2), and the retry continues the
+            // chain after them, so an entry answered Failed can still be in the log. Only the part of a line after them
+            // is moved aside (AUD-12).
             Fault($"cannot write to {_logPath}: {Describe(ex)}");
             return false;
         }

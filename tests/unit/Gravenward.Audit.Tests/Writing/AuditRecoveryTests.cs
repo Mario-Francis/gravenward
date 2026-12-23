@@ -6,9 +6,10 @@ using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
 
-// T12: AUD-12 and section 7.5. A start after a crash continues from the last complete entry: a partly written last line
-// is moved to a .partial file and recorded by chain_recovered, and an empty highest file goes on from the file before
-// it with file_rotated. Whole lines are never changed (AUD-2), and the moved bytes are never logged (AUD-11).
+// T12: AUD-12 and sections 7.5 and 7.6. A start after a crash continues from the last complete entry: a partly written
+// last line is moved to a .partial file and recorded by chain_recovered, and an empty highest file goes on from the file
+// numbered one lower, recovered first if needed, with file_rotated. Whole lines are never changed (AUD-2), and the moved
+// bytes are never logged (AUD-11). The cases that stay not ready are in AuditWriterFolderTests.
 public sealed class AuditRecoveryTests : IDisposable
 {
     private const string _instanceId = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
@@ -93,8 +94,8 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal(expected, Text(recovered, "partial_file"));
     }
 
-    // Section 7.5 point 5: a rotation that stopped before the new file's first line was complete leaves it holding only
-    // part of a line. The part is moved, and the file goes on from the last entry of the file before it.
+    // Section 7.6: a rotation that stopped before the new file's first line was complete leaves it holding only part of
+    // a line. The part is moved, and the file goes on from the last entry of the file before it.
     [Fact]
     public async Task SecondLogFileHoldingOnlyPartOfALineGoesOnFromTheFirst()
     {
@@ -146,44 +147,126 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal(4, ReadFolderChain(_folder.Root).Count);
     }
 
-    // The next lower file that exists, not the next number: lower files may have been removed for retention (7.5).
+    // Owner-required (section 7.6, empty highest file): a rotation cut short leaves an empty highest file, and the file
+    // before it also ends in part of a line (a write cut short before the rotation). That file is recovered first: its
+    // part is moved to its own .partial file and its whole lines are kept. The empty file then begins with file_rotated,
+    // linked to the last complete entry of the file before, followed by chain_recovered for the move, then gateway_start.
     [Fact]
-    public async Task EmptyHighestLogFileGoesOnFromTheNextLowerFileThatExists()
+    public async Task EmptyHighestLogFileWhosePreviousFileEndsInAPartialLineRecoversItAndGoesOn()
     {
         await TestWriters.RunOnceAsync(_folder.Root);
-        _folder.Move("audit-000001.jsonl", "audit-000003.jsonl");
-        _folder.WriteBytes("audit-000007.jsonl", []);
+        var firstLines = _folder.ReadBytes("audit-000001.jsonl");
+        var lastOfFirst = ReadChain(_folder.FirstLogPath)[^1];
+        _folder.AppendBytes("audit-000001.jsonl", _partial);
+        _folder.WriteBytes("audit-000002.jsonl", []);
 
-        await TestWriters.RunOnceAsync(_folder.Root);
+        using var log = new TestLog();
+        await using (var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, log: log)))
+        {
+            var after = await writer.AppendAsync(new JsonObject { ["type"] = "after" }, TestContext.Current.CancellationToken);
+            Assert.Equal(5, after.Seq);
+        }
 
-        var last = ReadEntries(_folder.PathOf("audit-000007.jsonl"));
-        Assert.Equal("file_rotated,gateway_start", Types(last));
-        Assert.Equal("audit-000003.jsonl", Text(last[0], "old_file"));
+        Assert.Equal(_partial, _folder.ReadBytes("audit-000001.jsonl.partial"));
+        Assert.Equal(firstLines, _folder.ReadBytes("audit-000001.jsonl"));
+        Assert.Equal(
+            "audit-000001.jsonl,audit-000001.jsonl.partial,audit-000002.jsonl,gravenward.lock,instance_id",
+            Joined(_folder.FileNames()));
+        var second = ReadEntries(_folder.PathOf("audit-000002.jsonl"));
+        Assert.Equal("file_rotated,chain_recovered,gateway_start,after", Types(second));
+        Assert.Equal("audit-000001.jsonl", Text(second[0], "old_file"));
+        Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "old_last_hash"));
+        Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "prev_hash"));
+        Assert.Equal("audit-000001.jsonl.partial", Text(second[1], "partial_file"));
+        Assert.Equal(_partial.Length, Number(second[1], "partial_bytes"));
+        Assert.Equal("chain_start,gateway_start,file_rotated,chain_recovered,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
+
+        Assert.Equal(
+            $"gravenward: audit: moved a partly written last line of {_folder.FirstLogPath} ({_partial.Length} bytes) to audit-000001.jsonl.partial (AUD-12)"
+                + $"|gravenward: audit: {_folder.PathOf("audit-000002.jsonl")} holds no complete line: continuing the chain from the last entry of audit-000001.jsonl (AUD-7, AUD-12)",
+            string.Join("|", log.Lines));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("secret", StringComparison.Ordinal));
     }
 
-    // Section 7.5 and AUD-12: a first start that stopped while writing chain_start leaves instance_id and a first log
-    // file holding only part of a line. No entry was complete, so none can have been anchored: the part is moved and the
-    // first start is finished with the same instance_id.
+    // Both files cut short: each part is moved to its own .partial file, and chain_recovered records each move in file
+    // order, after file_rotated.
     [Fact]
-    public async Task FirstLogFileHoldingOnlyPartOfALineFinishesTheFirstStart()
+    public async Task HighestLogFileHoldingOnlyPartOfALineAfterACutOffFileRecoversBoth()
     {
-        _folder.WriteText("instance_id", _instanceId + "\n");
-        _folder.WriteBytes("audit-000001.jsonl", _partial);
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var lastOfFirst = ReadChain(_folder.FirstLogPath)[^1];
+        var otherPart = Encoding.UTF8.GetBytes("{\"hash\":\"0f8f");
+        _folder.AppendBytes("audit-000001.jsonl", _partial);
+        _folder.WriteBytes("audit-000002.jsonl", otherPart);
+
+        await TestWriters.RunOnceAsync(_folder.Root);
+
+        Assert.Equal(_partial, _folder.ReadBytes("audit-000001.jsonl.partial"));
+        Assert.Equal(otherPart, _folder.ReadBytes("audit-000002.jsonl.partial"));
+        var second = ReadEntries(_folder.PathOf("audit-000002.jsonl"));
+        Assert.Equal("file_rotated,chain_recovered,chain_recovered,gateway_start", Types(second));
+        Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "old_last_hash"));
+        Assert.Equal("audit-000001.jsonl.partial", Text(second[1], "partial_file"));
+        Assert.Equal("audit-000002.jsonl.partial", Text(second[2], "partial_file"));
+        Assert.Equal(otherPart.Length, Number(second[2], "partial_bytes"));
+        Assert.Equal(6, ReadFolderChain(_folder.Root).Count);
+    }
+
+    // Owner-required (section 7.6, partial last line): a first start that stopped while writing chain_start leaves
+    // instance_id and an audit-000001.jsonl holding only part of chain_start. The part is moved and the file cut back to
+    // 0 bytes, so the unfinished first start rule of section 7.5 applies: the same instance_id, chain_start at seq 0 and
+    // a warning. chain_recovered then records the move, and gateway_start follows.
+    [Fact]
+    public async Task PartialChainStartBecomesAnUnfinishedFirstStart()
+    {
+        byte[] partOfChainStart;
+        string instanceId;
+        using (var other = new TestAuditFolder())
+        {
+            await TestWriters.RunOnceAsync(other.Root);
+            var bytes = other.ReadBytes("audit-000001.jsonl");
+            var firstLine = bytes[..Array.IndexOf(bytes, (byte)'\n')];
+            Assert.Equal("chain_start", Text(JsonNode.Parse(firstLine)!.AsObject(), "type"));
+            partOfChainStart = firstLine[..(firstLine.Length / 2)];
+            instanceId = other.ReadText("instance_id");
+        }
+
+        _folder.WriteText("instance_id", instanceId);
+        _folder.WriteBytes("audit-000001.jsonl", partOfChainStart);
 
         using var log = new TestLog();
         await using (await TestWriters.StartAsync(TestWriters.Options(_folder.Root, log: log)))
         {
         }
 
+        Assert.Equal(partOfChainStart, _folder.ReadBytes("audit-000001.jsonl.partial"));
+        Assert.Equal(instanceId, _folder.ReadText("instance_id"));
+        var entries = ReadChain(_folder.FirstLogPath);
+        Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
+        Assert.Equal(0L, Number(entries[0], "seq"));
+        Assert.Equal(instanceId.TrimEnd('\n'), Text(entries[0], "instance_id"));
+        Assert.Equal("audit-000001.jsonl.partial", Text(entries[1], "partial_file"));
+        Assert.Equal(partOfChainStart.Length, Number(entries[1], "partial_bytes"));
+        Assert.Equal(2, log.Lines.Count);
+        Assert.Contains("warning: ", log.Lines[0], StringComparison.Ordinal);
+        Assert.Contains("finishing a first start that was interrupted, with the same instance_id", log.Lines[0], StringComparison.Ordinal);
+        Assert.Contains("moved a partly written last line of", log.Lines[1], StringComparison.Ordinal);
+    }
+
+    // The same with a part that is not JSON at all: the bytes are never read as an entry.
+    [Fact]
+    public async Task FirstLogFileHoldingOnlyPartOfALineFinishesTheFirstStart()
+    {
+        _folder.WriteText("instance_id", _instanceId + "\n");
+        _folder.WriteBytes("audit-000001.jsonl", _partial);
+
+        await TestWriters.RunOnceAsync(_folder.Root);
+
         Assert.Equal(_partial, _folder.ReadBytes("audit-000001.jsonl.partial"));
-        Assert.Equal(_instanceId + "\n", _folder.ReadText("instance_id"));
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
         Assert.Equal(_instanceId, Text(entries[0], "instance_id"));
         Assert.Equal(_partial.Length, Number(entries[1], "partial_bytes"));
-        Assert.Equal(2, log.Lines.Count);
-        Assert.Contains("finishing a first start that was interrupted, with the same instance_id", log.Lines[0], StringComparison.Ordinal);
-        Assert.Contains("moved a partly written last line of", log.Lines[1], StringComparison.Ordinal);
     }
 
     // A part as long as a whole line can be is still a partly written line.

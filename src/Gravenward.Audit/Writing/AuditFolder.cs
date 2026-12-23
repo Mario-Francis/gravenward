@@ -9,15 +9,15 @@ namespace Gravenward.Audit.Writing;
 /// <summary>
 /// The files in the audit folder: <c>instance_id</c> (AUD-6), <c>gravenward.lock</c> (AUD-13) and the log files
 /// <c>audit-000001.jsonl</c> and on, numbered with six digits. A partly written last line moved aside goes to the log
-/// file's name with <c>.partial</c> added (AUD-12), and <c>.write-check</c> is created and deleted to check that the
-/// folder is writable (OPS-2); neither is a log file.
+/// file's name with <c>.partial</c> added (AUD-12), and <c>.gravenward-write-check</c> is created and deleted to check
+/// that the folder is writable (section 7.6); neither is a log file (<see cref="ListLogFiles"/>).
 /// </summary>
 public static class AuditFolder
 {
     public const string InstanceIdFileName = "instance_id";
     public const string LockFileName = "gravenward.lock";
     public const string PartialSuffix = ".partial";
-    public const string WriteCheckFileName = ".write-check";
+    public const string WriteCheckFileName = ".gravenward-write-check";
     public const int FirstLogNumber = 1;
     public const int LastLogNumber = 999_999;
 
@@ -67,6 +67,29 @@ public static class AuditFolder
     }
 
     /// <summary>
+    /// The full paths of the folder's log files, in number order, never by time (section 7.5). Only names that
+    /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, a <c>.partial</c> copy
+    /// and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other name are never read as
+    /// logs (section 7.6). The writer finds the highest-numbered file with it; the verify tool (T14) is to list the
+    /// files the same way.
+    /// </summary>
+    public static IReadOnlyList<string> ListLogFiles(string folder)
+    {
+        ArgumentNullException.ThrowIfNull(folder);
+        var logs = new List<(int Number, string Path)>();
+        foreach (var path in Directory.EnumerateFiles(folder))
+        {
+            if (TryParseLogFileName(Path.GetFileName(path), out var number))
+            {
+                logs.Add((number, path));
+            }
+        }
+
+        logs.Sort(static (a, b) => a.Number.CompareTo(b.Number));
+        return [.. logs.Select(static log => log.Path)];
+    }
+
+    /// <summary>
     /// Reads what a start needs, after the lock is held: nothing there yet, a first start to finish, the chain to
     /// continue and any partly written line to move aside first, or why the folder cannot be used. Nothing is changed
     /// here, so a folder that cannot be used is left as it was. A new chain is never started over log files that are
@@ -76,10 +99,10 @@ public static class AuditFolder
     {
         var instancePath = Path.Combine(folder, InstanceIdFileName);
         var hasInstanceId = File.Exists(instancePath);
-        var logs = FindLogs(folder);
+        var logs = ListLogFiles(folder);
         if (!hasInstanceId)
         {
-            return logs.Newest is null
+            return logs.Count == 0
                 ? AuditFolderInspection.Empty
                 : AuditFolderInspection.Failed($"the folder has audit log files but no {InstanceIdFileName} file ({instancePath})");
         }
@@ -94,7 +117,7 @@ public static class AuditFolder
         // and no anchor can exist for this instance_id yet.
         var firstLog = new FileInfo(Path.Combine(folder, LogFileName(FirstLogNumber)));
         var firstLogIsEmpty = firstLog.Exists && firstLog.Length == 0;
-        if (logs.Newest is null || (logs.Count == 1 && firstLogIsEmpty))
+        if (logs.Count == 0 || (logs.Count == 1 && firstLogIsEmpty))
         {
             return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog.FullName);
         }
@@ -105,7 +128,8 @@ public static class AuditFolder
             return AuditFolderInspection.Failed($"{firstLog.FullName} is empty but the folder has other audit log files");
         }
 
-        var newest = logs.Newest!;
+        var newest = logs[^1];
+        _ = TryParseLogFileName(Path.GetFileName(newest), out var newestNumber);
         var tail = ReadTail(newest);
         long seq;
         string hash;
@@ -119,49 +143,51 @@ public static class AuditFolder
             case LastLineStatus.TooLong:
                 return AuditFolderInspection.Failed(TooLongProblem(newest));
             case LastLineStatus.PartialTooLong:
-                return AuditFolderInspection.Failed(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"more than {AuditWriter.MaxLineBytes} bytes follow the last LF of {newest}, too many for a partly written line (AUD-12)"));
+                return AuditFolderInspection.Failed(PartialTooLongProblem(newest));
         }
 
         // No complete line: the file is empty, or holds only part of a line. The first log file alone is a first start
-        // that stopped while writing chain_start: no entry was complete, so none can have been anchored (section 7.5).
-        if (logs.Count == 1 && logs.NewestNumber == FirstLogNumber)
+        // that stopped while writing chain_start: no entry was complete, so none can have been anchored (section 7.5,
+        // and section 7.6 when only part of chain_start is there).
+        if (logs.Count == 1 && newestNumber == FirstLogNumber)
         {
             return AuditFolderInspection.UnfinishedFirstStart(instanceId, newest, tail);
         }
 
-        // Otherwise a rotation stopped before the new file's first entry was complete: the chain goes on from the
-        // file before (AUD-7, AUD-12).
+        // Section 7.6, empty highest file: a rotation stopped before the new file's first entry was complete. The chain
+        // goes on from the last entry of the file just before it, which is recovered first if it ends in part of a line
+        // (AUD-12). Only that file can hold the entry file_rotated links to, so with it missing, empty or holding no
+        // complete line the writer is not ready: an older file is never used in its place.
         var contents = tail.Length == 0 ? "is empty" : "holds no complete line";
-        if (logs.Lower is null)
+        var previous = Path.Combine(folder, LogFileName(newestNumber - 1));
+        if (!File.Exists(previous))
         {
             return AuditFolderInspection.Failed(
-                $"{newest} {contents} and the folder has no lower-numbered audit log file to continue the chain from");
+                $"{newest} {contents} and the file before it, {previous}, is missing, so the chain cannot continue (section 7.6)");
         }
 
-        var lower = logs.Lower!;
-        var lowerTail = ReadTail(lower);
-        string? lowerProblem;
-        if (lowerTail.Status == LastLineStatus.Ok && lowerTail.PartialBytes == 0)
+        var previousTail = ReadTail(previous);
+        string? previousProblem;
+        if (previousTail.Status == LastLineStatus.Ok)
         {
-            lowerProblem = CheckLastLine(lower, lowerTail.LastLine, instanceId, out seq, out hash);
+            // A changed last line is not a crash, whatever follows it (section 7.6).
+            previousProblem = CheckLastLine(previous, previousTail.LastLine, instanceId, out seq, out hash);
         }
         else
         {
             seq = 0;
             hash = string.Empty;
-            lowerProblem = lowerTail.Status switch
+            previousProblem = previousTail.Status switch
             {
-                LastLineStatus.TooLong => TooLongProblem(lower),
-                LastLineStatus.NoCompleteLine => $"{lower} holds no complete line",
-                _ => $"the last line of {lower} has no LF",
+                LastLineStatus.TooLong => TooLongProblem(previous),
+                LastLineStatus.PartialTooLong => PartialTooLongProblem(previous),
+                _ => previousTail.Length == 0 ? $"{previous} is empty" : $"{previous} holds no complete line",
             };
         }
 
-        return lowerProblem is null
-            ? AuditFolderInspection.ContinueInto(instanceId, newest, seq + 1, hash, Path.GetFileName(lower), tail)
-            : AuditFolderInspection.Failed($"{newest} {contents} and the chain cannot continue from the file before it: {lowerProblem}");
+        return previousProblem is null
+            ? AuditFolderInspection.ContinueInto(instanceId, newest, seq + 1, hash, previous, previousTail, tail)
+            : AuditFolderInspection.Failed($"{newest} {contents} and the chain cannot continue from the file before it: {previousProblem}");
     }
 
     internal static bool TryReadInstanceId(string path, out string instanceId)
@@ -313,9 +339,9 @@ public static class AuditFolder
     }
 
     /// <summary>
-    /// OPS-2 "folder writable": creates <c>.write-check</c>, forces it to disk and deletes it, and throws if any step
-    /// fails. An open log file can still be written after its folder becomes read-only, so a good write alone does not
-    /// show this.
+    /// OPS-2 "folder writable" (section 7.6): creates <c>.gravenward-write-check</c>, forces it to disk and deletes it,
+    /// and throws if any step fails. An open log file can still be written after its folder becomes read-only, so a good
+    /// write alone does not show this.
     /// </summary>
     internal static void CheckWritable(string folder)
     {
@@ -354,36 +380,6 @@ public static class AuditFolder
         {
             // Best effort, as above.
         }
-    }
-
-    // The two highest-numbered log files (AUD-7) and how many there are.
-    private static (string? Newest, int NewestNumber, string? Lower, int Count) FindLogs(string folder)
-    {
-        string? newest = null;
-        string? lower = null;
-        var newestNumber = 0;
-        var lowerNumber = 0;
-        var count = 0;
-        foreach (var path in Directory.EnumerateFiles(folder, _logPrefix + "*" + _logSuffix))
-        {
-            if (!TryParseLogFileName(Path.GetFileName(path), out var number))
-            {
-                continue;
-            }
-
-            count++;
-            if (number > newestNumber)
-            {
-                (lower, lowerNumber) = (newest, newestNumber);
-                (newest, newestNumber) = (path, number);
-            }
-            else if (number > lowerNumber)
-            {
-                (lower, lowerNumber) = (path, number);
-            }
-        }
-
-        return (newest, newestNumber, lower, count);
     }
 
     // The position of the last LF before end, looking back at most one line and its LF; -1 when there is none.
@@ -431,6 +427,10 @@ public static class AuditFolder
     private static string TooLongProblem(string logPath) => string.Create(
         CultureInfo.InvariantCulture,
         $"the last line of {logPath} is longer than {AuditWriter.MaxLineBytes} bytes");
+
+    private static string PartialTooLongProblem(string logPath) => string.Create(
+        CultureInfo.InvariantCulture,
+        $"more than {AuditWriter.MaxLineBytes} bytes follow the last LF of {logPath}, too many for a partly written line (AUD-12)");
 
     // Section 7.5: the line passes the section 7.3 checks, has a seq the chain can go on from and this instance's
     // instance_id. Null when it does; otherwise why not.

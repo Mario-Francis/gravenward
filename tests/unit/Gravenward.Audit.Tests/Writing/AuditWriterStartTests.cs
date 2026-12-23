@@ -203,6 +203,66 @@ public sealed class AuditWriterStartTests : IDisposable
         Assert.Equal(2L, Number(entries[^1], "seq"));
     }
 
+    // Owner-required (section 7.6): "Files ending in .partial are never read as logs." A .partial file and a .partial.2
+    // beside the highest log file are neither continued nor changed, even when one is numbered above it and holds what
+    // looks like a whole chain.
+    [Fact]
+    public async Task PartialFilesAreNotReadAsLogs()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.Move("audit-000001.jsonl", "audit-000002.jsonl");
+        var lookalike = _folder.ReadBytes("audit-000002.jsonl");
+        _folder.WriteBytes("audit-000003.jsonl.partial", lookalike);
+        _folder.WriteText("audit-000003.jsonl.partial.2", "{\"hash\":\"0f8f");
+
+        await TestWriters.RunOnceAsync(_folder.Root);
+
+        Assert.Equal(
+            "audit-000002.jsonl,audit-000003.jsonl.partial,audit-000003.jsonl.partial.2,gravenward.lock,instance_id",
+            Joined(_folder.FileNames()));
+        Assert.Equal(lookalike, _folder.ReadBytes("audit-000003.jsonl.partial"));
+        Assert.Equal("{\"hash\":\"0f8f", _folder.ReadText("audit-000003.jsonl.partial.2"));
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(ReadChain(_folder.PathOf("audit-000002.jsonl"))));
+        Assert.Equal(_folder.PathOf("audit-000002.jsonl"), Joined(AuditFolder.ListLogFiles(_folder.Root)));
+    }
+
+    // Owner-required (section 7.6): .gravenward-write-check is never reported as a log. The verify tool is T14, so this
+    // tests the folder scan it is to share with the writer (AuditFolder.ListLogFiles), and that the writer's own check
+    // uses that name: one left behind, as a crash between creating and removing it would leave it, is removed by the
+    // next check and the chain goes on as usual.
+    [Fact]
+    public async Task WriteCheckFileIsNotReportedAsALog()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        Assert.Equal(".gravenward-write-check", AuditFolder.WriteCheckFileName);
+        _folder.WriteText(".gravenward-write-check", "left behind");
+
+        Assert.Equal(_folder.FirstLogPath, Joined(AuditFolder.ListLogFiles(_folder.Root)));
+
+        await TestWriters.RunOnceAsync(_folder.Root);
+
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    // The shared folder scan lists log files by number only: dot files, .partial copies and other names are left out.
+    [Fact]
+    public void FolderScanListsOnlyLogFilesInNumberOrder()
+    {
+        foreach (var name in new[]
+        {
+            "audit-000010.jsonl", "audit-000002.jsonl", "audit-000002.jsonl.partial", "audit-000002.jsonl.partial.2",
+            ".audit-000003.jsonl", ".gravenward-write-check", "audit-000004.jsonl.tmp", "audit-0000005.jsonl", "instance_id",
+        })
+        {
+            _folder.WriteText(name, "x");
+        }
+
+        Assert.Equal(
+            Joined([_folder.PathOf("audit-000002.jsonl"), _folder.PathOf("audit-000010.jsonl")]),
+            Joined(AuditFolder.ListLogFiles(_folder.Root)));
+    }
+
     [Fact]
     public async Task LastLineIsFoundAcrossReadChunks()
     {
