@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
 using Microsoft.AspNetCore.Http;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Gravenward.Gateway.Tests.Tokens;
 
@@ -168,6 +170,28 @@ public sealed class TokenValidationOrderTests : IAsyncLifetime
     public async Task AlgNoneGivesUnsupportedAlgorithm()
     {
         TokenAssert.Rejected(TokenReasons.UnsupportedAlgorithm, await _gateway.ValidateAsync(TestTokens.Unsigned(Claims())));
+    }
+
+    // A lone surrogate in a member name makes the JSON malformed at step 1, so the first failure is invalid_token even
+    // with alg none, and the token never reaches issuer choice, signature checking or a key refresh.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LoneSurrogateMemberNameIsMalformedBeforeAlgorithmCheck(bool inHeader)
+    {
+        var exp = Now.AddMinutes(5).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        var header = inHeader ? """{"alg":"none","typ":"JWT","\ud800x":"y"}""" : """{"alg":"none","typ":"JWT"}""";
+        var extra = inHeader ? "" : ",\"\\ud800x\":\"y\"";
+        var payload = $$"""{"iss":"{{_issuer}}","aud":"{{TestTokens.Audience}}","exp":{{exp}},"sub":"s"{{extra}}}""";
+        var token = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(header)) + "."
+            + Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(payload)) + ".";
+        var keyFetches = _idp.KeyFetches;
+
+        var check = await _gateway.ValidateAsync(token);
+
+        TokenAssert.Rejected(TokenReasons.InvalidToken, check);
+        Assert.Null(check.IssuerName);
+        Assert.Equal(keyFetches, _idp.KeyFetches);
     }
 
     [Fact]
