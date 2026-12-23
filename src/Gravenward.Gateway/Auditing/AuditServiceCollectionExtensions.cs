@@ -2,6 +2,7 @@ using Gravenward.Audit.Writing;
 using Gravenward.Core;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Health;
+using Gravenward.Gateway.Pipeline;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Gravenward.Gateway.Auditing;
@@ -9,8 +10,10 @@ namespace Gravenward.Gateway.Auditing;
 internal static class AuditServiceCollectionExtensions
 {
     /// <summary>
-    /// The audit writer for <see cref="GatewaySettings.AuditDirectory"/>, started with the host, and its readiness check
-    /// (OPS-2). A test can register its own <see cref="AuditWriter"/> first.
+    /// The audit writer for <see cref="GatewaySettings.AuditDirectory"/>, started with the host and stopped after the
+    /// server with <c>gateway_stop</c> (OPS-3), its readiness check (OPS-2), and the pipeline's entries
+    /// (<see cref="AuditRecorder"/>). A test can register its own <see cref="AuditWriter"/> or
+    /// <see cref="IDecisionRecorder"/> first.
     /// </summary>
     public static IServiceCollection AddGravenwardAudit(this IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
     {
@@ -32,7 +35,13 @@ internal static class AuditServiceCollectionExtensions
             TimeProvider = provider.GetRequiredService<TimeProvider>(),
             Log = Console.Error,
         }));
-        services.AddHostedService<AuditStartup>();
+        services.TryAddSingleton<InFlightRequests>();
+        services.TryAddSingleton<IDecisionRecorder>(provider =>
+            new AuditRecorder(provider.GetRequiredService<AuditWriter>(), policy, Console.Error));
+        services.AddHostedService(provider => new AuditStartup(
+            provider.GetRequiredService<AuditWriter>(),
+            provider.GetRequiredService<InFlightRequests>(),
+            Console.Error));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, AuditReadinessCheck>());
         return services;
     }

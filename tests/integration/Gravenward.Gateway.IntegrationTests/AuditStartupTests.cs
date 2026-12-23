@@ -11,7 +11,8 @@ namespace Gravenward.Gateway.IntegrationTests;
 
 // T11 through the real host: readiness waits for the audit lock (OPS-2, AUD-13, section 7.5), held by another host in
 // this process or by another process, and gateway_start records the build, the policy hash and
-// GRAVENWARD_ALLOW_HTTP_ISSUERS (AUD-5, OPS-5, IDN-12, deferred from T07).
+// GRAVENWARD_ALLOW_HTTP_ISSUERS (AUD-5, OPS-5, IDN-12, deferred from T07). T13: a host that stops writes gateway_stop
+// last (OPS-3).
 public sealed class AuditStartupTests : IDisposable
 {
     private const string _policy = """
@@ -81,7 +82,7 @@ public sealed class AuditStartupTests : IDisposable
             // A start of the first that was tried again on other ports may have written more than one gateway_start.
             var started = ReadChain(audit.FirstLogPath);
             Assert.Equal("gateway_start", Text(started[^1], "type"));
-            await using var second = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder);
+            await using var second = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder, waitForAudit: false);
 
             // The second runs and answers live, but is never ready while the first holds the lock.
             var deadline = DateTime.UtcNow + _secondStaysNotReady;
@@ -99,12 +100,13 @@ public sealed class AuditStartupTests : IDisposable
             firstStopped = true;
             Assert.True(await WaitUntilReadyAsync(second), "the second gateway did not become ready");
 
-            // The second wrote one gateway_start, continuing the first's chain.
+            // The first wrote gateway_stop as it stopped (OPS-3), and the second one gateway_start, continuing the chain.
             var entries = ReadChain(audit.FirstLogPath);
             Assert.Equal("chain_start", Text(entries[0], "type"));
-            Assert.Equal(started.Count + 1, entries.Count);
+            Assert.Equal(started.Count + 2, entries.Count);
+            Assert.Equal("gateway_stop", Text(entries[^2], "type"));
+            Assert.Equal(Text(started[^1], "hash"), Text(entries[^2], "prev_hash"));
             Assert.Equal("gateway_start", Text(entries[^1], "type"));
-            Assert.Equal(Text(started[^1], "hash"), Text(entries[^1], "prev_hash"));
         }
         finally
         {
@@ -126,7 +128,7 @@ public sealed class AuditStartupTests : IDisposable
         var started = ReadChain(audit.FirstLogPath);
         Assert.Equal("gateway_start", Text(started[^1], "type"));
 
-        await using var gateway = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder);
+        await using var gateway = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder, waitForAudit: false);
         var writer = gateway.Services.GetRequiredService<AuditWriter>();
         var deadline = DateTime.UtcNow + _timeout;
         while (writer.State.Status != AuditWriterStatus.WaitingForLock)

@@ -6,11 +6,13 @@ using System.Text;
 using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Testing;
 using Microsoft.AspNetCore.Http;
+using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: RTE-9 and RTE-18 with max_body_mb: 1. The completion entry itself comes in T13; here the outcome it is written
-// from is checked.
+// T08: RTE-9 and RTE-18 with max_body_mb: 1. T13 (deferred from T08): a Content-Length over the limit is one deny entry
+// and nothing is forwarded; a chunked body over the limit is forwarded until it passes it, and its completion entry
+// records body_too_large, before and after the response started.
 public sealed class BodyLimitTests : IAsyncLifetime
 {
     private const int _limit = 1024 * 1024;
@@ -107,6 +109,15 @@ public sealed class BodyLimitTests : IAsyncLifetime
         Assert.Equal(0, Counting.Requests);
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("body_too_large", outcome.Reason);
+
+        // The rules allow it, but it is refused before forwarding: its one entry is a deny, with no completion.
+        var entries = await AuditLog.ForRequestAsync(Gateway.AuditDirectory, requestId, completes: false, cancellationToken);
+        var decision = Assert.Single(entries);
+        Assert.Equal("decision", Text(decision, "type"));
+        Assert.Equal("deny", Text(decision, "decision"));
+        Assert.Equal("body_too_large", Text(decision, "reason"));
+        Assert.Equal("counting", Text(decision, "route_id"));
+        Assert.False(decision.ContainsKey("rule_id"));
     }
 
     // RTE-9: exactly the limit is fine.
@@ -136,6 +147,9 @@ public sealed class BodyLimitTests : IAsyncLifetime
         var requestId = await GatewayErrors.AssertAsync(response, HttpStatusCode.RequestEntityTooLarge, "body_too_large", cancellationToken);
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("body_too_large", outcome.Reason);
+        var entries = await AuditLog.ForRequestAsync(Gateway.AuditDirectory, requestId, completes: true, cancellationToken);
+        Assert.Equal("allow", Text(AuditLog.Decision(entries), "decision"));
+        Assert.Equal("body_too_large", Text(AuditLog.Completion(entries), "reason"));
     }
 
     // RTE-18: once the older system's response has reached the caller, passing the limit closes the connection. Sent
@@ -184,6 +198,9 @@ public sealed class BodyLimitTests : IAsyncLifetime
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("body_too_large", outcome.Reason);
         Assert.Equal(200, outcome.UpstreamStatus);
+        var completion = AuditLog.Completion(await AuditLog.ForRequestAsync(Gateway.AuditDirectory, requestId, completes: true, cancellationToken));
+        Assert.Equal("body_too_large", Text(completion, "reason"));
+        Assert.Equal(200, Number(completion, "upstream_status"));
     }
 
     private static async Task RespondBeforeReadingTheBodyAsync(HttpContext context)

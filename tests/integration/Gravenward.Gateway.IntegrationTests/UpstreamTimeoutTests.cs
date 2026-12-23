@@ -4,11 +4,12 @@ using System.Net.Http.Headers;
 using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Testing;
 using Microsoft.AspNetCore.Http;
+using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: RTE-8 and RTE-17. Slow headers give 504; a body that stalls after the headers closes the caller's connection. The
-// completion entry itself comes in T13; here the outcome it is written from is checked. The records route's 3 s leaves room
+// T08: RTE-8 and RTE-17. Slow headers give 504; a body that stalls after the headers closes the caller's connection. T13
+// (deferred from T08): the completion entry records upstream_timeout in both cases. The records route's 3 s leaves room
 // on both sides on a slow machine: a 100 ms answer is in time, and a 6 s one is cut off well before it comes. The stalling
 // route's is 2 s, as that test waits for all of it.
 public sealed class UpstreamTimeoutTests : IAsyncLifetime
@@ -84,6 +85,9 @@ public sealed class UpstreamTimeoutTests : IAsyncLifetime
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("upstream_timeout", outcome.Reason);
         Assert.Null(outcome.UpstreamStatus);
+        var completion = AuditLog.Completion(await AuditLog.ForRequestAsync(Gateway.AuditDirectory, requestId, completes: true, cancellationToken));
+        Assert.Equal("upstream_timeout", Text(completion, "reason"));
+        Assert.False(completion.ContainsKey("upstream_status"));
     }
 
     // The same route answers in time. The first request also opens the connection to the older system, so it is not
@@ -120,6 +124,14 @@ public sealed class UpstreamTimeoutTests : IAsyncLifetime
         var outcome = await Gateway.Outcomes.WaitForAsync(requestId, cancellationToken);
         Assert.Equal("upstream_timeout", outcome.Reason);
         Assert.Equal(200, outcome.UpstreamStatus);
+
+        // RTE-17: the caller only sees the connection close; the completion entry says why.
+        var entries = await AuditLog.ForRequestAsync(Gateway.AuditDirectory, requestId, completes: true, cancellationToken);
+        Assert.Equal("allow", Text(AuditLog.Decision(entries), "decision"));
+        var completion = AuditLog.Completion(entries);
+        Assert.Equal("upstream_timeout", Text(completion, "reason"));
+        Assert.Equal(200, Number(completion, "upstream_status"));
+        Assert.Equal("stalling", Text(completion, "route_id"));
     }
 
     private static async Task StallAfterHeadersAsync(HttpContext context)

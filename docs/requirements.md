@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 18, December 2026 |
+| Status | Draft 19, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -147,7 +147,7 @@ Inside the gateway, in this order:
 
 | ID | Requirement | Test |
 |---|---|---|
-| AUD-1 | One entry for every decision, every completion, and every gateway event: `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated`. Format in section 7. | Counts match the test run. |
+| AUD-1 | One entry for every decision, except deny entries dropped under section 7.7, which are counted in a `denies_dropped` entry; every completion; and every gateway event: `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated`, `denies_dropped`. Format in section 7. | Counts match the test run, where denied requests equal the deny entries written plus the counts in `denies_dropped` entries. |
 | AUD-2 | Entries are JSON Lines (UTF-8), written to files opened in append mode. The gateway never rewrites a written line, except removing a partly written last line during recovery (AUD-12). | Files parse line by line. |
 | AUD-3 | Each entry has `prev_hash` (the previous entry's `hash`) and its own `hash`, computed as in section 7.3. | Recompute all hashes; all match. |
 | AUD-4 | `seq` increases by exactly 1 per entry within an instance's chain, starting at 0. | Verify tool catches gaps and repeats. |
@@ -191,7 +191,7 @@ An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To
 | ID | Requirement | Test |
 |---|---|---|
 | TEL-1 | OpenTelemetry traces per request, continuing an incoming W3C `traceparent` and passing it on to the older system. | Trace spans both. |
-| TEL-2 | Metrics: requests by route, decision and reason; request duration; upstream duration; audit write duration; audit write failures; audit queue length; free disk space in the audit folder; anchor export failures; issuer key refresh failures. | Visible in the collector. |
+| TEL-2 | Metrics: requests by route, decision and reason; request duration; upstream duration; audit write duration; audit write failures; audit queue length; free disk space in the audit folder; anchor export failures; issuer key refresh failures; dropped deny entries. | Visible in the collector. |
 | TEL-3 | Operating logs (separate from the audit log) as structured JSON on the console. | Container logs parse. |
 | TEL-4 | All telemetry export can be turned off; the gateway works without a collector. | Run without one. |
 
@@ -338,7 +338,7 @@ routes:
 |---|---|
 | `v` | Format version, `1` |
 | `seq`, `ts`, `instance_id` | Position, UTC time (RFC 3339, milliseconds), instance |
-| `type` | `decision`, `completion`, `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated` |
+| `type` | `decision`, `completion`, `chain_start`, `gateway_start`, `gateway_stop`, `chain_recovered`, `anchor_emitted`, `file_rotated`, `denies_dropped` |
 | `request_id`, `trace_id` | Gateway request ID (RTE-10); OpenTelemetry trace ID if any |
 | `route_id`, `method`, `path`, `operation` | What was asked for (path without query string) |
 | `caller` | Issuer name, subject, client ID, roles and scopes used; `anonymous` for public rules |
@@ -375,6 +375,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 | `upstream_error` | 502 |
 | `audit_unavailable`, `issuer_unavailable`, `internal_error` | 503 |
 | `upstream_timeout` | 504 |
+| `client_aborted`, `shutdown_aborted` | (audit only; no response is sent) |
 
 ### 7.5 Audit folder and startup
 
@@ -394,6 +395,17 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Partial last line (AUD-12).** At startup, any bytes after the last LF of the highest-numbered file are moved to `audit-00000N.jsonl.partial` (then `.partial.2` and so on), the file is cut back to its last LF and synced, and `chain_recovered` records `reason: "partial_line"`, `partial_file` and `partial_bytes`, never the bytes themselves. Files ending in `.partial` are never read as logs. If this leaves a 0-byte `audit-000001.jsonl`, the unfinished first start rule (section 7.5) applies. A complete last line that fails the section 7.3 checks is a changed entry, not a crash, and keeps the gateway not ready.
 - **Empty highest file.** If the highest-numbered file is empty and is not `audit-000001.jsonl`, a rotation was cut short: the gateway recovers the file before it if needed, continues from that file's last entry, and writes `file_rotated` into the empty file. If the file before it is missing, the gateway stays not ready.
 - **Write errors.** A failed write or fsync makes the writer refuse every append and the gateway report not ready. Every 5 seconds the writer reruns the startup recovery and becomes ready again once it succeeds. To notice a folder that turned read-only while idle, the writer also creates and removes `.gravenward-write-check` every 5 seconds. After a failed fsync the system may already have dropped the unsynced data, so the writer never counts those entries as synced. When it recovers from such a fault it writes `chain_recovered` with `reason: "fsync_failed"` and `last_synced_seq`. If entries after that seq are later found missing, the verify tool reports a possible loss after a recorded fsync failure, not tampering (T14). The threat model must state this limit.
+
+### 7.7 Request entries
+
+- **Which requests.** Every request on the main port gets one `decision` entry, allow or deny, including requests refused before any other check (for example `upgrade_not_supported` or `invalid_host`). Every forwarded request also gets a `completion` entry. Requests on the health port get none.
+- **Waiting.** An allowed request waits for its decision entry (AUD-9). A deny is answered without waiting, and a deny entry that could not be written is noted in the operating log. Once the queue is 90% full, deny entries are dropped instead of queued and counted, so that denies cannot crowd out allowed requests; when space returns, the writer records the count in one `denies_dropped` entry, and a metric counts dropped entries (TEL-2).
+- **`caller`.** It holds `issuer`, `sub`, `client`, `roles` and `scopes`, each left out when empty. It is `anonymous` for a request allowed by a public rule, holds only `issuer` for a failed token once an issuer was chosen (IDN-11), and is left out when no token was checked.
+- **Size.** Claims are recorded as they are. Entry size is bounded by the web server's limit on total request header size (32 KB by default), which the gateway must not raise.
+- **`path` and `method`.** Written as received: the decoded path without the query string. Any character that canonical JSON cannot hold (section 7.3) becomes U+FFFD; this can only happen for requests rejected by POL-7.
+- **`trace_id`.** Taken from a valid incoming `traceparent`, and left out otherwise.
+- **`completion`.** Holds `request_id`, `trace_id`, `route_id`, `method`, `path`, `operation`, `upstream_status` (left out when no response arrived), `duration_ms` in whole milliseconds, and `reason`.
+- **Shutdown (OPS-3).** The gateway stops accepting requests, lets in-flight ones finish for up to 30 seconds, gives any still running a `completion` with reason `shutdown_aborted`, then writes `gateway_stop` with the common fields only, forces the log to disk and exits. The final anchor is added in T15.
 
 ---
 

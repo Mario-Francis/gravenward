@@ -24,7 +24,9 @@ public enum AuditAppendStatus
     /// </summary>
     Failed,
 
-    /// <summary>The writer has been disposed.</summary>
+    /// <summary>
+    /// The writer has been disposed, or its last entry has been handed to <see cref="AuditWriter.AppendLastAsync"/>.
+    /// </summary>
     Stopped,
 
     /// <summary>
@@ -32,4 +34,11 @@ public enum AuditAppendStatus
     /// longer than <see cref="AuditWriter.MaxLineBytes"/>. Nothing was written and the writer stays ready.
     /// </summary>
     InvalidEntry,
+
+    /// <summary>
+    /// The entry was handed to <see cref="AuditWriter.AppendDroppableAsync"/> while the queue held at least 90% of its
+    /// capacity, so it was not queued but counted (section 7.7). The count goes into the next <c>denies_dropped</c>
+    /// entry. The writer stays ready.
+    /// </summary>
+    Dropped,
 }

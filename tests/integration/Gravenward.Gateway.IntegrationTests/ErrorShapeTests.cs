@@ -288,7 +288,14 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
 
     private sealed class RefusingRecorder : IDecisionRecorder
     {
-        public ValueTask<bool> TryRecordAsync(GatewayRequest request, Decision decision, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(false);
+        public AllowHandOver RecordAllow(DecisionRecord decision) => AllowHandOver.Refused(DecisionEntryResult.NotWritten);
+
+        public void RecordDeny(DecisionRecord decision)
+        {
+        }
+
+        public void RecordCompletion(CompletionRecord completion)
+        {
+        }
     }
 }
