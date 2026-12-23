@@ -23,6 +23,13 @@
       "sha256": "3939efec9da374e464bf21e916fb79740c8bb669d43464f0f0ba635f9f5689b0"
     },
     {
+      "name": "noncharacters",
+      "description": "Unicode noncharacters are accepted, a deliberate departure from strict I-JSON (section 7.3, AUD-9): U+FFFE, U+FFFF, U+FDD0, U+FDEF and U+1FFFE, written escaped (U+1FFFE as the surrogate pair D83F DFFE) and raw, in values and in member names. They come out as raw UTF-8.",
+      "input": "{\"escaped\":\"\\ufffe\\uFFFF\\ufdd0\\uFDEF\\uD83F\\uDFFE\",\"raw\":\"\ufffe\uffff\ufdd0\ufdef\ud83f\udffe\",\"\\ufffe\":\"escaped name\",\"\ufdd0\":\"raw name\",\"\ud83f\udffe\":\"astral name\"}",
+      "canonical": "{\"escaped\":\"\ufffe\uffff\ufdd0\ufdef\ud83f\udffe\",\"raw\":\"\ufffe\uffff\ufdd0\ufdef\ud83f\udffe\",\"\ud83f\udffe\":\"astral name\",\"\ufdd0\":\"raw name\",\"\ufffe\":\"escaped name\"}",
+      "sha256": "2e8f96c2a41d496c2e3f6c34f77ca27b9d239a31c0329eba9099ca9c5b44595c"
+    },
+    {
       "name": "quotes_and_backslash",
       "description": "Quotes and backslashes are escaped; an escaped solidus comes out as a plain `/`.",
       "input": "{\"q\":\"say \\\"hi\\\"\",\"b\":\"C:\\\\path\\\\file\",\"s\":\"a\\/b\",\"mix\":\"\\\\\\\"\"}",

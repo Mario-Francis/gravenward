@@ -60,13 +60,14 @@ internal sealed class BearerTokenValidator
         if (header is null
             || payloadDocument is null
             || !header.RootElement.TryGetProperty("alg", out var algorithm)
-            || algorithm.ValueKind != JsonValueKind.String)
+            || algorithm.ValueKind != JsonValueKind.String
+            || !TryReadText(algorithm, out var algorithmName))
         {
             return TokenCheck.Fail(TokenReasons.InvalidToken);
         }
 
         // (2)
-        if (!TokenAlgorithms.IsAllowed(algorithm.GetString()!))
+        if (!TokenAlgorithms.IsAllowed(algorithmName))
         {
             return TokenCheck.Fail(TokenReasons.UnsupportedAlgorithm);
         }
@@ -75,7 +76,7 @@ internal sealed class BearerTokenValidator
         var payload = payloadDocument.RootElement;
         if (!payload.TryGetProperty("iss", out var issuerClaim)
             || issuerClaim.ValueKind != JsonValueKind.String
-            || issuerClaim.GetString() is not { } issuerValue)
+            || !TryReadText(issuerClaim, out var issuerValue))
         {
             return TokenCheck.Fail(TokenReasons.InvalidToken);
         }
@@ -99,6 +100,7 @@ internal sealed class BearerTokenValidator
         if (signature.Exception is SecurityTokenSignatureKeyNotFoundException
             && header.RootElement.TryGetProperty("kid", out var keyId)
             && keyId.ValueKind == JsonValueKind.String
+            && TryReadText(keyId, out _)
             && await issuer.RefreshAsync(cancellationToken) is { } refreshed)
         {
             signature = await ValidateSignatureAsync(token, issuer, issuerValue, refreshed);
@@ -121,13 +123,18 @@ internal sealed class BearerTokenValidator
             return TokenCheck.Fail(TokenReasons.WrongAudience, issuer.Name);
         }
 
+        // A mapped claim that cannot be read fails the token instead of being dropped, so no caller is mapped from
+        // only part of its claims. This runs after step 6, so the IDN-10 order is unchanged.
         var claims = issuer.Policy.Claims;
-        return TokenCheck.Success(
-            issuer.Name,
-            ReadString(payload, claims.Subject),
-            ReadString(payload, claims.Client),
-            ReadList(payload, claims.Roles),
-            ReadList(payload, claims.Scopes));
+        if (!TryReadString(payload, claims.Subject, out var subject)
+            || !TryReadString(payload, claims.Client, out var client)
+            || !TryReadList(payload, claims.Roles, out var roles)
+            || !TryReadList(payload, claims.Scopes, out var scopes))
+        {
+            return TokenCheck.Fail(TokenReasons.InvalidToken, issuer.Name);
+        }
+
+        return TokenCheck.Success(issuer.Name, subject, client, roles, scopes);
     }
 
     /// <returns>Null with the token, or the reason there is none to validate.</returns>
@@ -174,18 +181,42 @@ internal sealed class BearerTokenValidator
         {
             document = JsonDocument.Parse(bytes.AsMemory(), _jsonOptions);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // System.Text.Json reports a name it cannot unescape, such as an escaped lone surrogate, with
+            // InvalidOperationException.
             return null;
         }
 
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        if (document.RootElement.ValueKind != JsonValueKind.Object || !HasReadableNames(document.RootElement))
         {
             document.Dispose();
             return null;
         }
 
         return document;
+    }
+
+    // TryGetProperty unescapes the names it compares and throws on one it cannot read, so such a header or payload is
+    // not well-formed (step 1), as with duplicate names.
+    private static bool HasReadableNames(JsonElement root)
+    {
+        try
+        {
+            foreach (var member in root.EnumerateObject())
+            {
+                if (HasUnpairedSurrogate(member.Name))
+                {
+                    return false;
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private Task<TokenValidationResult> ValidateSignatureAsync(
@@ -251,14 +282,16 @@ internal sealed class BearerTokenValidator
 
         if (audience.ValueKind == JsonValueKind.String)
         {
-            return Contains(allowed, audience.GetString());
+            return TryReadText(audience, out var value) && Contains(allowed, value);
         }
 
         if (audience.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in audience.EnumerateArray())
             {
-                if (item.ValueKind == JsonValueKind.String && Contains(allowed, item.GetString()))
+                if (item.ValueKind == JsonValueKind.String
+                    && TryReadText(item, out var value)
+                    && Contains(allowed, value))
                 {
                     return true;
                 }
@@ -268,7 +301,7 @@ internal sealed class BearerTokenValidator
         return false;
     }
 
-    private static bool Contains(IReadOnlyList<string> values, string? value)
+    private static bool Contains(IReadOnlyList<string> values, string value)
     {
         for (var i = 0; i < values.Count; i++)
         {
@@ -281,23 +314,41 @@ internal sealed class BearerTokenValidator
         return false;
     }
 
-    // Section 6.2: the first claim present is used. A present claim that is not a string gives no value.
-    private static string? ReadString(JsonElement payload, IReadOnlyList<string> claimNames)
+    // Section 6.2: the first claim present is used. A present claim that is not a string gives no value. False only
+    // when the string that would be used cannot be read.
+    private static bool TryReadString(JsonElement payload, IReadOnlyList<string> claimNames, out string? value)
     {
+        value = null;
         for (var i = 0; i < claimNames.Count; i++)
         {
             if (payload.TryGetProperty(claimNames[i], out var claim))
             {
-                return claim.ValueKind == JsonValueKind.String ? claim.GetString() : null;
+                if (claim.ValueKind != JsonValueKind.String)
+                {
+                    return true;
+                }
+
+                if (!TryReadText(claim, out var text))
+                {
+                    return false;
+                }
+
+                value = text;
+                return true;
             }
         }
 
-        return null;
+        return true;
     }
 
-    // Section 6.2: a string is split on spaces; an array is used as is, keeping only its strings.
-    private static IReadOnlyList<string> ReadList(JsonElement payload, IReadOnlyList<string> claimNames)
+    // Section 6.2: a string is split on spaces; an array is used as is, keeping only its strings. False only when a
+    // string that would be used cannot be read.
+    private static bool TryReadList(
+        JsonElement payload,
+        IReadOnlyList<string> claimNames,
+        out IReadOnlyList<string> values)
     {
+        values = Array.Empty<string>();
         for (var i = 0; i < claimNames.Count; i++)
         {
             if (!payload.TryGetProperty(claimNames[i], out var claim))
@@ -307,26 +358,80 @@ internal sealed class BearerTokenValidator
 
             if (claim.ValueKind == JsonValueKind.String)
             {
-                return claim.GetString()!.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (!TryReadText(claim, out var text))
+                {
+                    return false;
+                }
+
+                values = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                return true;
             }
 
             if (claim.ValueKind == JsonValueKind.Array)
             {
-                var values = new List<string>(claim.GetArrayLength());
+                var list = new List<string>(claim.GetArrayLength());
                 foreach (var item in claim.EnumerateArray())
                 {
-                    if (item.ValueKind == JsonValueKind.String)
+                    if (item.ValueKind != JsonValueKind.String)
                     {
-                        values.Add(item.GetString()!);
+                        continue;
                     }
+
+                    if (!TryReadText(item, out var text))
+                    {
+                        return false;
+                    }
+
+                    list.Add(text);
                 }
 
-                return values.AsReadOnly();
+                values = list.AsReadOnly();
             }
 
-            return Array.Empty<string>();
+            return true;
         }
 
-        return Array.Empty<string>();
+        return true;
+    }
+
+    // For a string element. GetString throws for an escaped lone surrogate; the check after it keeps an unpaired
+    // surrogate out even if a later System.Text.Json returns one instead.
+    private static bool TryReadText(JsonElement element, out string text)
+    {
+        text = string.Empty;
+        string? value;
+        try
+        {
+            value = element.GetString();
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+
+        if (value is null || HasUnpairedSurrogate(value))
+        {
+            return false;
+        }
+
+        text = value;
+        return true;
+    }
+
+    private static bool HasUnpairedSurrogate(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                i++;
+            }
+            else if (char.IsSurrogate(text[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

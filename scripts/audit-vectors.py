@@ -55,6 +55,14 @@ VECTORS = [
         '"\\ufeff"]',
     ),
     (
+        "noncharacters",
+        "Unicode noncharacters are accepted, a deliberate departure from strict I-JSON (section 7.3, AUD-9): U+FFFE, "
+        "U+FFFF, U+FDD0, U+FDEF and U+1FFFE, written escaped (U+1FFFE as the surrogate pair D83F DFFE) and raw, in "
+        "values and in member names. They come out as raw UTF-8.",
+        '{"escaped":"\\ufffe\\uFFFF\\ufdd0\\uFDEF\\uD83F\\uDFFE","raw":"\ufffe\uffff\ufdd0\ufdef\U0001FFFE",'
+        '"\\ufffe":"escaped name","\ufdd0":"raw name","\U0001FFFE":"astral name"}',
+    ),
+    (
         "quotes_and_backslash",
         "Quotes and backslashes are escaped; an escaped solidus comes out as a plain `/`.",
         '{"q":"say \\"hi\\"","b":"C:\\\\path\\\\file","s":"a\\/b","mix":"\\\\\\""}',

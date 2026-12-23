@@ -90,6 +90,10 @@ and the verify tool reports a line that holds it as bad JSON (VER-2).
   value but whitespace.
 - The UTF-8 is valid: no stray or truncated bytes, no overlong forms, no encoded surrogates.
 - Strings and member names hold no unpaired surrogates, written raw or escaped (such as `"\ud800"`).
+- Unicode noncharacters, such as U+FFFE, U+FFFF, U+FDD0 to U+FDEF and U+1FFFE, are allowed in strings and member
+  names, raw or escaped, and are written raw like any other non-ASCII character. This is a deliberate departure from
+  strict I-JSON (RFC 7493), which forbids them, so that text a caller supplies can always be logged and can never make
+  the writer fail (AUD-9). The `noncharacters` vector shows them.
 - No object has two members with the same name, compared after unescaping (`"a"` and `"\u0061"` are the same).
 - There is no `null`, at the top, as a member value or as an array item.
 - Numbers are integers from -(2^53 - 1) to 2^53 - 1, that is -9007199254740991 to 9007199254740991, because RFC 8785
@@ -180,6 +184,36 @@ Canonical, UTF-8 bytes in hex:
 ```
 
 SHA-256 of the canonical bytes: `3939efec9da374e464bf21e916fb79740c8bb669d43464f0f0ba635f9f5689b0`
+
+#### `noncharacters`
+
+Unicode noncharacters are accepted, a deliberate departure from strict I-JSON (section 7.3, AUD-9): U+FFFE, U+FFFF, U+FDD0, U+FDEF and U+1FFFE, written escaped (U+1FFFE as the surrogate pair D83F DFFE) and raw, in values and in member names. They come out as raw UTF-8.
+
+Input:
+
+```json
+{"escaped":"\ufffe\uFFFF\ufdd0\uFDEF\uD83F\uDFFE","raw":"⟨U+FFFE⟩⟨U+FFFF⟩⟨U+FDD0⟩⟨U+FDEF⟩⟨U+1FFFE⟩","\ufffe":"escaped name","⟨U+FDD0⟩":"raw name","⟨U+1FFFE⟩":"astral name"}
+```
+
+Input, UTF-8 bytes in hex:
+
+```
+7b 22 65 73 63 61 70 65 64 22 3a 22 5c 75 66 66 66 65 5c 75 46 46 46 46 5c 75 66 64 64 30 5c 75 46 44 45 46 5c 75 44 38 33 46 5c 75 44 46 46 45 22 2c 22 72 61 77 22 3a 22 ef bf be ef bf bf ef b7 90 ef b7 af f0 9f bf be 22 2c 22 5c 75 66 66 66 65 22 3a 22 65 73 63 61 70 65 64 20 6e 61 6d 65 22 2c 22 ef b7 90 22 3a 22 72 61 77 20 6e 61 6d 65 22 2c 22 f0 9f bf be 22 3a 22 61 73 74 72 61 6c 20 6e 61 6d 65 22 7d
+```
+
+Canonical:
+
+```json
+{"escaped":"⟨U+FFFE⟩⟨U+FFFF⟩⟨U+FDD0⟩⟨U+FDEF⟩⟨U+1FFFE⟩","raw":"⟨U+FFFE⟩⟨U+FFFF⟩⟨U+FDD0⟩⟨U+FDEF⟩⟨U+1FFFE⟩","⟨U+1FFFE⟩":"astral name","⟨U+FDD0⟩":"raw name","⟨U+FFFE⟩":"escaped name"}
+```
+
+Canonical, UTF-8 bytes in hex:
+
+```
+7b 22 65 73 63 61 70 65 64 22 3a 22 ef bf be ef bf bf ef b7 90 ef b7 af f0 9f bf be 22 2c 22 72 61 77 22 3a 22 ef bf be ef bf bf ef b7 90 ef b7 af f0 9f bf be 22 2c 22 f0 9f bf be 22 3a 22 61 73 74 72 61 6c 20 6e 61 6d 65 22 2c 22 ef b7 90 22 3a 22 72 61 77 20 6e 61 6d 65 22 2c 22 ef bf be 22 3a 22 65 73 63 61 70 65 64 20 6e 61 6d 65 22 7d
+```
+
+SHA-256 of the canonical bytes: `2e8f96c2a41d496c2e3f6c34f77ca27b9d239a31c0329eba9099ca9c5b44595c`
 
 #### `quotes_and_backslash`
 

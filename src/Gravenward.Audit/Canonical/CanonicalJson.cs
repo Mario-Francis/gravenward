@@ -7,7 +7,8 @@ namespace Gravenward.Audit.Canonical;
 
 /// <summary>
 /// RFC 8785 canonical JSON for audit entries (section 7.3), limited to I-JSON with integers from -(2^53 - 1) to
-/// 2^53 - 1. docs/audit-format.md gives the rules and the test vectors.
+/// 2^53 - 1, except that Unicode noncharacters are accepted. docs/audit-format.md gives the rules and the test
+/// vectors.
 /// </summary>
 public static class CanonicalJson
 {
