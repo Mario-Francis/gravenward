@@ -13,7 +13,9 @@ namespace Gravenward.Audit.Writing;
 /// writes <c>chain_start</c> on the first start and <c>gateway_start</c> on every start, then writes queued entries in
 /// order, each with <c>v</c>, <c>seq</c>, <c>ts</c>, <c>instance_id</c>, <c>prev_hash</c> and <c>hash</c> (section 7.3).
 /// It starts a new log file at the rotation size (AUD-7), forces written entries to disk within a second (AUD-10), and
-/// after a write error is not ready until it has recovered (AUD-9).
+/// after a write error is not ready until it has recovered (AUD-9). Deny entries handed to
+/// <see cref="AppendDroppableAsync"/> are dropped and counted once the queue is 90% full, and the count recorded in a
+/// <c>denies_dropped</c> entry (section 7.7).
 /// </summary>
 public sealed class AuditWriter : IAsyncDisposable
 {
@@ -61,6 +63,9 @@ public sealed class AuditWriter : IAsyncDisposable
     private readonly ArrayBufferWriter<byte> _batch = new();
     private readonly AuditWriterState _queueFullState;
 
+    // Section 7.7: a droppable append is dropped once the queue holds this many entries, 90% of its capacity.
+    private readonly int _dropThreshold;
+
     // Used only by the background task: the entries taken for the batch being written, the ones of them whose lines are
     // in _batch, and the writer's own entries (start and recovery) to write before any queued one.
     private readonly List<PendingEntry> _inHand = [];
@@ -95,6 +100,16 @@ public sealed class AuditWriter : IAsyncDisposable
 
     // Batches written; AppendAsync reads it without the lock.
     private long _batchesWritten;
+
+    // OPS-3, under _gate: set by AppendLastAsync. Every append after it is refused, so nothing follows the last entry.
+    private bool _closing;
+
+    // Section 7.7: droppable entries dropped in this run, raised under _gate; and, used only by the background task, how
+    // many of them a written denies_dropped entry covers, and whether the last entry has been taken, after which the
+    // writer writes nothing of its own.
+    private long _deniesDropped;
+    private long _deniesDroppedRecorded;
+    private bool _lastTaken;
 
     // Used only by the background task, and by DisposeAsync once that task has ended.
     private FileStream? _lockFile;
@@ -154,6 +169,7 @@ public sealed class AuditWriter : IAsyncDisposable
                 CultureInfo.InvariantCulture,
                 $"the audit queue became full ({options.QueueCapacity} entries); not ready until a write succeeds and the queue is below half full (AUD-9)"),
             QueueFull: true);
+        _dropThreshold = Math.Max(1, options.QueueCapacity * 9 / 10);
         _queue = Channel.CreateBounded<PendingEntry>(new BoundedChannelOptions(options.QueueCapacity)
         {
             SingleReader = true,
@@ -202,6 +218,12 @@ public sealed class AuditWriter : IAsyncDisposable
     public AuditSyncPoint? LastSynced => _lastSynced;
 
     /// <summary>
+    /// How many entries <see cref="AppendDroppableAsync"/> has dropped since the writer was made (section 7.7), for the
+    /// metric of dropped entries (TEL-2).
+    /// </summary>
+    public long DeniesDropped => Interlocked.Read(ref _deniesDropped);
+
+    /// <summary>
     /// Completes when the start has ended: ready, faulted (and trying again), failed, or stopped by
     /// <see cref="DisposeAsync"/>. It does not complete while the writer waits for the lock.
     /// </summary>
@@ -231,7 +253,21 @@ public sealed class AuditWriter : IAsyncDisposable
     /// queued is still written.
     /// </summary>
     /// <exception cref="ArgumentException">A reserved field is present, or <c>type</c> is missing or not a string.</exception>
-    public async ValueTask<AuditAppendResult> AppendAsync(JsonObject entryFields, CancellationToken cancellationToken)
+    public ValueTask<AuditAppendResult> AppendAsync(JsonObject entryFields, CancellationToken cancellationToken) =>
+        AppendCoreAsync(entryFields, droppable: false, cancellationToken);
+
+    /// <summary>
+    /// <see cref="AppendAsync"/> for an entry that may be dropped: the decision entry of a deny (section 7.7). Once the
+    /// queue holds 90% of its capacity the entry is not queued but counted, and answered
+    /// <see cref="AuditAppendStatus.Dropped"/> at once. A drop never marks the queue full (section 7.5), so denies cannot
+    /// crowd out allowed requests. Once the queue is below 90% again, the writer records how many were dropped in one
+    /// <c>denies_dropped</c> entry with <c>count</c>, before any last entry (<see cref="AppendLastAsync"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">As for <see cref="AppendAsync"/>.</exception>
+    public ValueTask<AuditAppendResult> AppendDroppableAsync(JsonObject entryFields, CancellationToken cancellationToken) =>
+        AppendCoreAsync(entryFields, droppable: true, cancellationToken);
+
+    private async ValueTask<AuditAppendResult> AppendCoreAsync(JsonObject entryFields, bool droppable, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(entryFields);
         CheckFields(entryFields);
@@ -246,17 +282,79 @@ public sealed class AuditWriter : IAsyncDisposable
         // Read before the queue is tried, so that only a batch written after this point can end a full queue.
         var batchesBefore = Interlocked.Read(ref _batchesWritten);
         var pending = new PendingEntry(entryFields);
-        if (!_queue.Writer.TryWrite(pending))
+        bool queued;
+
+        // Under the lock, so that an append either comes before the last entry in the queue or is refused, and so that
+        // the background task sees every drop counted while the queue still holds the entries that caused it.
+        lock (_gate)
+        {
+            if (_closing)
+            {
+                return AuditAppendResult.NotWritten(AuditAppendStatus.Stopped);
+            }
+
+            queued = !(droppable && _queue.Reader.Count >= _dropThreshold) && _queue.Writer.TryWrite(pending);
+            if (!queued && droppable && _state.Status == AuditWriterStatus.Ready)
+            {
+                Interlocked.Increment(ref _deniesDropped);
+                return AuditAppendResult.NotWritten(AuditAppendStatus.Dropped);
+            }
+        }
+
+        if (!queued)
         {
             // Either the queue is full, or the writer failed or stopped and closed the queue.
             state = _state;
-            if (state.Status != AuditWriterStatus.Ready)
+            if (droppable || state.Status != AuditWriterStatus.Ready)
             {
                 return AuditAppendResult.NotWritten(NotWrittenStatus(state));
             }
 
             MarkQueueFull(batchesBefore);
             return AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull);
+        }
+
+        return await pending.Completion.Task.WaitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Queues the writer's last entry, such as <c>gateway_stop</c> (OPS-3), after every entry already queued, and
+    /// completes as <see cref="AppendAsync"/> does. From the moment it is called every other append, and a second call,
+    /// is answered <see cref="AuditAppendStatus.Stopped"/>, so no entry can follow it in the log, even one queued while
+    /// <see cref="DisposeAsync"/> waits for a write that hangs. A full queue is waited on rather than refused, as it only
+    /// drains from then on. A writer that is not ready answers as it would an append, and still refuses the rest.
+    /// </summary>
+    /// <exception cref="ArgumentException">As for <see cref="AppendAsync"/>.</exception>
+    public async ValueTask<AuditAppendResult> AppendLastAsync(JsonObject entryFields, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(entryFields);
+        CheckFields(entryFields);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_closing)
+            {
+                return AuditAppendResult.NotWritten(AuditAppendStatus.Stopped);
+            }
+
+            _closing = true;
+        }
+
+        var state = _state;
+        if (state.Status != AuditWriterStatus.Ready)
+        {
+            return AuditAppendResult.NotWritten(NotWrittenStatus(state));
+        }
+
+        var pending = new PendingEntry(entryFields, isLast: true);
+        try
+        {
+            await _queue.Writer.WriteAsync(pending, cancellationToken);
+        }
+        catch (ChannelClosedException)
+        {
+            // The writer failed or was disposed meanwhile.
+            return AuditAppendResult.NotWritten(NotWrittenStatus(_state));
         }
 
         return await pending.Completion.Task.WaitAsync(cancellationToken);
@@ -747,12 +845,19 @@ public sealed class AuditWriter : IAsyncDisposable
     }
 
     // Ready: writes queued entries as they come, forces them to disk within a second (AUD-10) and checks the folder
-    // (OPS-2), until a fault, or until DisposeAsync has closed the queue and it is empty.
+    // (OPS-2), until a fault, or until DisposeAsync has closed the queue and it is empty. Before each batch, and before
+    // each wait, it records denies dropped since the last such entry (section 7.7).
     private async Task WriteQueuedAsync()
     {
         var reader = _queue.Reader;
         while (_phase == Phase.Ready)
         {
+            await RecordDroppedAsync();
+            if (_phase != Phase.Ready)
+            {
+                break;
+            }
+
             if (!reader.TryPeek(out _))
             {
                 var waited = await WaitForEntriesAsync(TimeToNextCheck());
@@ -873,6 +978,7 @@ public sealed class AuditWriter : IAsyncDisposable
         _bufferPrevHash = _prevHash;
         while (_inHand.Count < maxEntries
             && (own is not null || _batch.WrittenCount < MaxBatchBytes)
+            && !EndsBeforeLast(own)
             && TryTake(own, out var pending))
         {
             _inHand.Add(pending);
@@ -889,8 +995,62 @@ public sealed class AuditWriter : IAsyncDisposable
         }
     }
 
-    private bool TryTake(Queue<PendingEntry>? own, [MaybeNullWhen(false)] out PendingEntry pending) =>
-        own is not null ? own.TryDequeue(out pending) : _queue.Reader.TryRead(out pending);
+    private bool TryTake(Queue<PendingEntry>? own, [MaybeNullWhen(false)] out PendingEntry pending)
+    {
+        if (own is not null)
+        {
+            return own.TryDequeue(out pending);
+        }
+
+        if (!_queue.Reader.TryRead(out pending))
+        {
+            return false;
+        }
+
+        _lastTaken |= pending.IsLast;
+        return true;
+    }
+
+    // A batch from the queue ends before the last entry while drops are still to be recorded, so that RecordDroppedAsync
+    // writes denies_dropped before it.
+    private bool EndsBeforeLast(Queue<PendingEntry>? own) =>
+        own is null
+        && _inHand.Count > 0
+        && _queue.Reader.TryPeek(out var next)
+        && next.IsLast
+        && Interlocked.Read(ref _deniesDropped) > _deniesDroppedRecorded;
+
+    // Section 7.7: one denies_dropped entry for the denies dropped since the last one, once the queue is below the drop
+    // threshold again, or holds only the last entry, which no drop can follow. Read under the lock, as each drop is
+    // counted: a drop counted after this read was made while the queue still held entries, so a batch follows and this
+    // runs again. One that is not written stays owed, as an fsync failure does.
+    private async Task RecordDroppedAsync()
+    {
+        long dropped;
+        lock (_gate)
+        {
+            dropped = Interlocked.Read(ref _deniesDropped);
+            if (dropped == _deniesDroppedRecorded
+                || _lastTaken
+                || (_queue.Reader.Count >= _dropThreshold && !(_queue.Reader.TryPeek(out var next) && next.IsLast)))
+            {
+                return;
+            }
+        }
+
+        var entry = new PendingEntry(new JsonObject
+        {
+            [AuditFields.Type] = AuditFields.DeniesDropped,
+            [AuditFields.Count] = dropped - _deniesDroppedRecorded,
+        });
+        _own.Clear();
+        _own.Enqueue(entry);
+        await WriteBatchAsync(_own);
+        if (IsWritten(entry))
+        {
+            _deniesDroppedRecorded = dropped;
+        }
+    }
 
     // Adds the entry's line to the batch, after the file_rotated entry where the log file still needs one. Where the line
     // would take a file that already holds an entry past the rotation size, the lines before it are written and the
@@ -1365,9 +1525,12 @@ public sealed class AuditWriter : IAsyncDisposable
 
     private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
 
-    private sealed class PendingEntry(JsonObject fields)
+    private sealed class PendingEntry(JsonObject fields, bool isLast = false)
     {
         public JsonObject Fields { get; } = fields;
+
+        /// <summary>The entry of <see cref="AppendLastAsync"/>.</summary>
+        public bool IsLast { get; } = isLast;
 
         public TaskCompletionSource<AuditAppendResult> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

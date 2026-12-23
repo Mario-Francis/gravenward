@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Yarp.ReverseProxy.Forwarder;
 
@@ -17,7 +18,9 @@ namespace Gravenward.Gateway.Tests.Pipeline;
 
 // T08: the pipeline's own steps on an in-memory request (the integration tests forward for real). RTE-10, RTE-16 with
 // HTTP/2 extended CONNECT, POL-7 on the raw target, the decision entry before forwarding (AUD-9), RTE-9 before
-// forwarding, faults before the decision (NFR-2), and how forwarding failures map to 7.4.
+// forwarding, faults before the decision (NFR-2), and how forwarding failures map to 7.4. T13: one decision entry per
+// request and a completion after a forward, handed to a recording stand-in for the audit writer (the writer itself is
+// in PipelineAuditTests).
 public sealed class GatewayPipelineTests : IAsyncDisposable
 {
     private const string _ulidPattern = "[0-9A-HJKMNP-TV-Z]{26}";
@@ -59,6 +62,8 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         "test-soap-policy.yaml");
 
     private readonly RecordingOutcomes _outcomes = new();
+    private readonly FixedRecorder _recorder = new(result: true);
+    private readonly TempAuditFolder _audit = new();
     private readonly ServiceProvider _services;
     private readonly GatewayPipeline _pipeline;
 
@@ -71,6 +76,7 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _services.DisposeAsync();
+        _audit.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -98,6 +104,11 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
 
         AssertError(context, 400, "upgrade_not_supported");
         Assert.Null(Assert.Single(_outcomes.All).Decision);
+        var entry = Assert.Single(_recorder.Decisions);
+        Assert.False(entry.IsAllowed);
+        Assert.Equal("upgrade_not_supported", entry.Reason);
+        Assert.Null(entry.RouteId);
+        Assert.Empty(_recorder.Completions);
     }
 
     // RTE-16: an HTTP/2 client test is impractical here (cleartext HTTP/2 needs prior knowledge), so extended CONNECT is
@@ -164,11 +175,18 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
 
         await services.GetRequiredService<GatewayPipeline>().HandleAsync(context);
 
-        string[] expected = ["record", "forward"];
+        // Section 4 step 7: the completion entry comes after the forward.
+        string[] expected = ["record", "forward", "complete"];
         Assert.Equal(expected, steps);
-        var (request, decision) = Assert.Single(recorder.Calls);
+        var decision = Assert.Single(recorder.Decisions);
         Assert.True(decision.IsAllowed);
-        Assert.Equal(Assert.Single(_outcomes.All).RequestId, request.RequestId);
+        Assert.Equal("allowed", decision.Reason);
+        Assert.Equal("open", decision.RuleId);
+        Assert.Equal(Assert.Single(_outcomes.All).RequestId, decision.RequestId);
+        var completion = Assert.Single(recorder.Completions);
+        Assert.Equal(decision.RequestId, completion.RequestId);
+        Assert.Equal("allowed", completion.Reason);
+        Assert.Equal("api", completion.RouteId);
     }
 
     [Fact]
@@ -180,14 +198,18 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
 
         await services.GetRequiredService<GatewayPipeline>().HandleAsync(context);
 
-        var (_, decision) = Assert.Single(recorder.Calls);
+        var decision = Assert.Single(recorder.Decisions);
+        Assert.False(decision.IsAllowed);
         Assert.Equal("no_route", decision.Reason);
+        Assert.Empty(recorder.Completions);
     }
 
+    // NFR-2: a recorder that throws is a fault of the gateway's own, not a writer that cannot write, and the allow it
+    // could not write is followed by a deny for the fault, the request's one decision entry where it can be written.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AllowedRequestIsNotForwardedWhenTheEntryIsNotAccepted(bool throws)
+    [InlineData(false, "audit_unavailable")]
+    [InlineData(true, "internal_error")]
+    public async Task AllowedRequestIsNotForwardedWhenTheEntryIsNotAccepted(bool throws, string reason)
     {
         var recorder = new FixedRecorder(result: false, throws);
         var forwarder = new RecordingForwarder();
@@ -196,11 +218,30 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
 
         await services.GetRequiredService<GatewayPipeline>().HandleAsync(context);
 
-        AssertError(context, 503, "audit_unavailable");
+        AssertError(context, 503, reason);
         Assert.Equal(0, forwarder.Calls);
         var outcome = Assert.Single(_outcomes.All);
-        Assert.Equal("audit_unavailable", outcome.Reason);
+        Assert.Equal(reason, outcome.Reason);
         Assert.True(outcome.Decision?.IsAllowed);
+        Assert.Equal(throws ? "allow allowed,deny internal_error" : "allow allowed", Summary(recorder.Decisions));
+        Assert.Empty(recorder.Completions);
+    }
+
+    // NFR-2: an entry the writer cannot hold (section 7.3) is a fault of the gateway's own too.
+    [Fact]
+    public async Task AllowWhoseEntryIsInvalidIsInternalError()
+    {
+        var recorder = new FixedRecorder(result: false, invalid: true);
+        var forwarder = new RecordingForwarder();
+        await using var services = Services(added => added.AddSingleton<IDecisionRecorder>(recorder).AddSingleton<IHttpForwarder>(forwarder));
+        var context = NewContext("GET", "/api/items");
+
+        await services.GetRequiredService<GatewayPipeline>().HandleAsync(context);
+
+        AssertError(context, 503, "internal_error");
+        Assert.Equal(0, forwarder.Calls);
+        Assert.Equal("allow allowed,deny internal_error", Summary(recorder.Decisions));
+        Assert.Empty(recorder.Completions);
     }
 
     // A deny is a deny whatever happens to its entry.
@@ -232,6 +273,15 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         AssertError(context, 503, "internal_error");
         Assert.Equal(0, forwarder.Calls);
         Assert.Null(Assert.Single(_outcomes.All).Decision);
+
+        // Still one decision entry: a deny, with what was known before the fault.
+        var entry = Assert.Single(_recorder.Decisions);
+        Assert.False(entry.IsAllowed);
+        Assert.Equal("internal_error", entry.Reason);
+        Assert.Equal("GET", entry.Method);
+        Assert.Equal("/api/items", entry.Path);
+        Assert.Null(entry.SourceIp);
+        Assert.Empty(_recorder.Completions);
     }
 
     [Fact]
@@ -247,6 +297,7 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         Assert.Equal("00000000000000000000000000", context.Response.Headers["X-Request-Id"].ToString());
         Assert.Equal("""{"error":"internal_error","request_id":"00000000000000000000000000"}""", body);
         Assert.Equal("00000000000000000000000000", Assert.Single(_outcomes.All).RequestId);
+        Assert.Equal("00000000000000000000000000", Assert.Single(_recorder.Decisions).RequestId);
     }
 
     [Fact]
@@ -263,6 +314,15 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         Assert.Equal("body_too_large", outcome.Reason);
         Assert.Null(outcome.UpstreamStatus);
         Assert.True(outcome.Decision?.IsAllowed);
+
+        // The rules allowed it, but the request was refused, so its one decision entry is a deny and nothing completes.
+        var entry = Assert.Single(_recorder.Decisions);
+        Assert.False(entry.IsAllowed);
+        Assert.Equal("body_too_large", entry.Reason);
+        Assert.Equal("api", entry.RouteId);
+        Assert.Null(entry.RuleId);
+        Assert.True(entry.Caller?.IsAnonymous);
+        Assert.Empty(_recorder.Completions);
     }
 
     [Fact]
@@ -429,7 +489,16 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         services.AddSingleton<TimeProvider>(new FakeTime());
         services.AddSingleton<IRequestOutcomeSink>(_outcomes);
         configure?.Invoke(services);
-        var settings = new GatewaySettings(GatewaySettings.DefaultClockSkewSeconds, allowHttpIssuers: false);
+        services.TryAddSingleton<IDecisionRecorder>(_recorder);
+
+        // The writer is built but never started here, so it touches nothing; its folder is still a temporary one.
+        var settings = new GatewaySettings(
+            GatewaySettings.DefaultClockSkewSeconds,
+            allowHttpIssuers: false,
+            new IPEndPoint(IPAddress.Loopback, GatewaySettings.DefaultListenPort),
+            new IPEndPoint(IPAddress.Loopback, GatewaySettings.DefaultHealthListenPort),
+            [],
+            _audit.Folder);
         GatewayHost.AddGatewayServices(services, policy ?? _policy, settings);
         return services.BuildServiceProvider();
     }
@@ -483,17 +552,47 @@ public sealed class GatewayPipelineTests : IAsyncDisposable
         }
     }
 
-    private sealed class FixedRecorder(bool result, bool throws = false, List<string>? steps = null) : IDecisionRecorder
+    private static string Summary(IEnumerable<DecisionRecord> decisions) =>
+        string.Join(',', decisions.Select(decision => (decision.IsAllowed ? "allow " : "deny ") + decision.Reason));
+
+    // Answers every allow with result (written or not), or as invalid, or throws for every entry, as a recorder that
+    // cannot build one would.
+    private sealed class FixedRecorder(bool result, bool throws = false, List<string>? steps = null, bool invalid = false) : IDecisionRecorder
     {
-        private readonly List<(GatewayRequest Request, Decision Decision)> _calls = [];
+        private readonly List<DecisionRecord> _decisions = [];
+        private readonly List<CompletionRecord> _completions = [];
 
-        public IReadOnlyList<(GatewayRequest Request, Decision Decision)> Calls => [.. _calls];
+        public IReadOnlyList<DecisionRecord> Decisions => [.. _decisions];
 
-        public ValueTask<bool> TryRecordAsync(GatewayRequest request, Decision decision, CancellationToken cancellationToken)
+        public IReadOnlyList<CompletionRecord> Completions => [.. _completions];
+
+        public AllowHandOver RecordAllow(DecisionRecord decision)
         {
-            _calls.Add((request, decision));
+            Add(decision);
+            if (invalid)
+            {
+                return AllowHandOver.Refused(DecisionEntryResult.Invalid);
+            }
+
+            return result ? AllowHandOver.Written() : AllowHandOver.Refused(DecisionEntryResult.NotWritten);
+        }
+
+        public void RecordDeny(DecisionRecord decision) => Add(decision);
+
+        private void Add(DecisionRecord decision)
+        {
+            _decisions.Add(decision);
             steps?.Add("record");
-            return throws ? throw new IOException("the audit folder is not writable") : ValueTask.FromResult(result);
+            if (throws)
+            {
+                throw new IOException("the audit folder is not writable");
+            }
+        }
+
+        public void RecordCompletion(CompletionRecord completion)
+        {
+            _completions.Add(completion);
+            steps?.Add("complete");
         }
     }
 

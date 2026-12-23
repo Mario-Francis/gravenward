@@ -14,6 +14,18 @@ public static class AuditFields
     public const string ChainStart = "chain_start";
     public const string GatewayStart = "gateway_start";
 
+    /// <summary>OPS-3: the last entry of a run that stopped cleanly; common fields only.</summary>
+    public const string GatewayStop = "gateway_stop";
+
+    /// <summary>
+    /// Section 7.7: deny decision entries were dropped while the queue was at least 90% full; <see cref="Count"/> says how
+    /// many since the last such entry.
+    /// </summary>
+    public const string DeniesDropped = "denies_dropped";
+
+    /// <summary><c>denies_dropped</c>: how many entries were dropped, a positive integer.</summary>
+    public const string Count = "count";
+
     /// <summary>
     /// The writer recovered (section 7.6): a partly written last line was moved aside (AUD-12), or it recovered from a
     /// failed fsync; <see cref="Reason"/> says which.

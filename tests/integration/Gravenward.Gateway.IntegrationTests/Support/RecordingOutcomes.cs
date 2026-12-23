@@ -3,8 +3,8 @@ using Gravenward.Gateway.Pipeline;
 namespace Gravenward.Gateway.IntegrationTests.Support;
 
 /// <summary>
-/// Keeps every <see cref="RequestOutcome"/>, the seam the audit writer uses (T13). An outcome is recorded after the
-/// response ends, so a test may see the response first and has to wait for it.
+/// Keeps every <see cref="RequestOutcome"/>. An outcome is recorded after the response ends, so a test may see the
+/// response first and has to wait for it. The audit entries themselves are read with <see cref="AuditLog"/>.
 /// </summary>
 internal sealed class RecordingOutcomes : IRequestOutcomeSink
 {

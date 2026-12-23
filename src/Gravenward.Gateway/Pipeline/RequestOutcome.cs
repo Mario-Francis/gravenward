@@ -4,8 +4,8 @@ using Gravenward.Core.Decisions;
 namespace Gravenward.Gateway.Pipeline;
 
 /// <summary>
-/// How one main-port request ended: what the completion entry (T13) is written from. Holds no header, body or query
-/// values.
+/// How one main-port request ended, for telemetry (T16); the audit entries are <see cref="DecisionRecord"/> and
+/// <see cref="CompletionRecord"/>. Holds no header, body or query values.
 /// </summary>
 internal sealed class RequestOutcome
 {
@@ -16,12 +16,17 @@ internal sealed class RequestOutcome
     /// <summary>RTE-6, RTE-19. Null when the peer address is unknown, or a fault came before it was worked out (NFR-2).</summary>
     public required IPAddress? SourceIp { get; init; }
 
-    /// <summary>Null when the request was refused before the decision engine ran (RTE-16, or a fault in the steps before it).</summary>
+    /// <summary>
+    /// The decision engine's decision; null when the request was refused before it ran (RTE-16, or a fault in the steps
+    /// before it). An allow can still end in a refusal of the gateway's own, such as 413 for a <c>Content-Length</c> over
+    /// the limit (RTE-9) or 503 <c>audit_unavailable</c> (AUD-9): <see cref="Reason"/> says how it ended.
+    /// </summary>
     public required Decision? Decision { get; init; }
 
     /// <summary>
     /// <see cref="Allowed"/> when the older system's response was passed on in full; otherwise the reason code of section
-    /// 7.4 (a deny, or a forwarding failure such as <c>upstream_timeout</c>). Null when the caller went away first.
+    /// 7.4 (a deny, a forwarding failure such as <c>upstream_timeout</c>, or <c>shutdown_aborted</c> for a request a stop
+    /// aborted). Null when the caller went away first.
     /// </summary>
     public required string? Reason { get; init; }
 
@@ -31,7 +36,7 @@ internal sealed class RequestOutcome
     public required TimeSpan Duration { get; init; }
 }
 
-/// <summary>Receives every <see cref="RequestOutcome"/>. The audit writer replaces the default, which drops them.</summary>
+/// <summary>Receives every <see cref="RequestOutcome"/>. The default drops them.</summary>
 internal interface IRequestOutcomeSink
 {
     void Record(RequestOutcome outcome);

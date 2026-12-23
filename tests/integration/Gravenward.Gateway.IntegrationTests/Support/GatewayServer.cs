@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Gravenward.Audit.Writing;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Pipeline;
 using Gravenward.Gateway.Tests.Support;
@@ -11,7 +12,7 @@ namespace Gravenward.Gateway.IntegrationTests.Support;
 
 /// <summary>
 /// The real gateway from <see cref="GatewayHost.Build"/> on two free loopback ports, with the test identity provider in
-/// place of HTTP discovery and every request outcome recorded.
+/// place of HTTP discovery and every request outcome recorded. Its audit entries are in <see cref="AuditDirectory"/>.
 /// </summary>
 internal sealed class GatewayServer : IAsyncDisposable
 {
@@ -53,6 +54,10 @@ internal sealed class GatewayServer : IAsyncDisposable
     public string AuditDirectory { get; }
 
     /// <param name="waitUntilReady">Waits until every issuer has loaded once, so tokens validate at once.</param>
+    /// <param name="waitForAudit">
+    /// Waits until the audit writer is ready, so an allowed request is not refused with 503 <c>audit_unavailable</c>
+    /// (AUD-9) while the writer is still starting.
+    /// </param>
     /// <param name="auditDirectory">
     /// The audit folder; by default the server makes one of its own and deletes it when disposed.
     /// </param>
@@ -64,7 +69,8 @@ internal sealed class GatewayServer : IAsyncDisposable
         bool waitUntilReady = true,
         Action<IServiceCollection>? configureServices = null,
         string? auditDirectory = null,
-        bool allowHttpIssuers = false)
+        bool allowHttpIssuers = false,
+        bool waitForAudit = true)
     {
         var policy = PolicyLoader.Parse(policyYaml, "integration-policy.yaml");
         for (var attempt = 1; ; attempt++)
@@ -122,17 +128,22 @@ internal sealed class GatewayServer : IAsyncDisposable
             }
 
             var server = new GatewayServer(app, mainPort, healthPort, outcomes, audit, ownAudit);
-            if (waitUntilReady)
+            try
             {
-                try
+                if (waitUntilReady)
                 {
                     await server.WaitUntilIssuersLoadedAsync(cancellationToken);
                 }
-                catch
+
+                if (waitForAudit)
                 {
-                    await server.DisposeAsync();
-                    throw;
+                    await server.WaitUntilAuditReadyAsync(cancellationToken);
                 }
+            }
+            catch
+            {
+                await server.DisposeAsync();
+                throw;
             }
 
             return server;
@@ -155,6 +166,21 @@ internal sealed class GatewayServer : IAsyncDisposable
             if (DateTime.UtcNow > deadline)
             {
                 throw new TimeoutException("The gateway's issuers did not load.");
+            }
+
+            await Task.Delay(20, cancellationToken);
+        }
+    }
+
+    public async Task WaitUntilAuditReadyAsync(CancellationToken cancellationToken)
+    {
+        var writer = Services.GetRequiredService<AuditWriter>();
+        var deadline = DateTime.UtcNow + _readyTimeout;
+        while (!writer.State.IsReady)
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException($"The gateway's audit writer is not ready: {writer.State.Status} {writer.State.Reason}");
             }
 
             await Task.Delay(20, cancellationToken);

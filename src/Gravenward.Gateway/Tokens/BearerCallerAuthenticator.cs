@@ -19,9 +19,16 @@ internal sealed class BearerCallerAuthenticator : ICallerAuthenticator
         _headers = headers;
     }
 
+    /// <summary>
+    /// The check made, once the engine has asked for one; the audit entry takes the issuer chosen from it when the token
+    /// failed (section 7.2). Null when no token was checked.
+    /// </summary>
+    public TokenCheck? Check { get; private set; }
+
     public async Task<AuthenticationResult> AuthenticateAsync(CancellationToken cancellationToken)
     {
         var check = await _validator.ValidateAsync(_headers, cancellationToken);
+        Check = check;
         return ToResult(check);
     }
 

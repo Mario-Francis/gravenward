@@ -12,6 +12,12 @@ namespace Gravenward.Gateway;
 /// <summary>Builds the web host: Kestrel on the two configured endpoints, health on its own port, the pipeline on the other.</summary>
 internal static class GatewayHost
 {
+    /// <summary>
+    /// OPS-3: the web server's time for connections at a stop. Requests in flight get 30 s, after which the audit stop
+    /// aborts them (<see cref="AuditStartup"/>); the server closes any connection still open a little later.
+    /// </summary>
+    public static readonly TimeSpan ShutdownTimeout = AuditStartup.DefaultDrainTimeout + AuditStartup.DefaultAbortGrace;
+
     /// <param name="configureServices">Runs before the gateway's own services are added, so a test can replace one.</param>
     public static WebApplication Build(GatewayPolicy policy, GatewaySettings settings, Action<IServiceCollection>? configureServices = null)
     {
@@ -35,12 +41,18 @@ internal static class GatewayHost
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("Yarp", LogLevel.Warning);
 
+        // OPS-3: requests in flight at SIGTERM get up to 30 s, counted by the audit stop, which then aborts those still
+        // running and records them as shutdown_aborted. The server stops first and closes what is left of its
+        // connections once this time is up; the audit writer's stop after it has its own limits (AuditStartup).
+        builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = ShutdownTimeout);
+
         // The only endpoints: with the configuration empty there are no URLs or Kestrel endpoints from anywhere else.
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.AddServerHeader = false;
 
-            // Each route has its own body limit (RTE-9), which may be above Kestrel's 30 MB default.
+            // Each route has its own body limit (RTE-9), which may be above Kestrel's 30 MB default. The header limits stay
+            // at Kestrel's defaults: their 32 KB in total is what bounds a decision entry's size (section 7.7).
             options.Limits.MaxRequestBodySize = null;
             options.Listen(settings.Listen);
             options.Listen(settings.HealthListen);
@@ -70,11 +82,11 @@ internal static class GatewayHost
         services.TryAddSingleton(_ => new UpstreamClients(policy));
         services.TryAddSingleton<GatewayTransformer>();
         services.TryAddSingleton<IRequestOutcomeSink, NoRequestOutcomes>();
-        services.TryAddSingleton<IDecisionRecorder, NoDecisionRecorder>();
         services.TryAddSingleton<RequestIdGenerator>();
+        services.TryAddSingleton<InFlightRequests>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());
 
-        // The policy is already loaded, so gateway_start can record its hash (AUD-5). Requests are not audited yet (T13).
+        // The policy is already loaded, so gateway_start and every decision entry can record its hash (AUD-5, 7.2).
         services.AddGravenwardAudit(policy, settings);
         services.TryAddSingleton<HealthEndpoints>();
         services.TryAddSingleton<GatewayPipeline>();

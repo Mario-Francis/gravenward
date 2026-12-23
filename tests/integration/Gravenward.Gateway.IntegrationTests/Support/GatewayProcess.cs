@@ -8,9 +8,9 @@ namespace Gravenward.Gateway.IntegrationTests.Support;
 
 /// <summary>
 /// The built gateway run as a separate operating-system process with <c>dotnet Gravenward.Gateway.dll</c>, for tests
-/// that need another process, such as one holding the audit lock (AUD-13). It runs from the gateway project's own output
-/// folder, which has its runtimeconfig.json and deps.json; the test project's build records that path (see the csproj).
-/// It is killed when disposed.
+/// that need another process, such as one holding the audit lock (AUD-13), the startup warning (IDN-12) or a SIGTERM
+/// (OPS-3). It runs from the gateway project's own output folder, which has its runtimeconfig.json and deps.json; the
+/// test project's build records that path (see the csproj). It is killed when disposed.
 /// </summary>
 internal sealed class GatewayProcess : IAsyncDisposable
 {
@@ -23,13 +23,16 @@ internal sealed class GatewayProcess : IAsyncDisposable
     private readonly StringBuilder _output;
     private readonly string _policyFolder;
 
-    private GatewayProcess(Process process, StringBuilder output, string policyFolder, int healthPort)
+    private GatewayProcess(Process process, StringBuilder output, string policyFolder, int mainPort, int healthPort)
     {
         _process = process;
         _output = output;
         _policyFolder = policyFolder;
+        Address = new Uri(string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{mainPort}/"));
         HealthAddress = new Uri(string.Create(CultureInfo.InvariantCulture, $"http://127.0.0.1:{healthPort}/"));
     }
+
+    public Uri Address { get; }
 
     public Uri HealthAddress { get; }
 
@@ -52,7 +55,12 @@ internal sealed class GatewayProcess : IAsyncDisposable
     /// ports, and waits until its <c>/healthz/ready</c> answers 200. A process that exits first is started again on
     /// other ports, so the folder may hold the start entries of more than one run.
     /// </summary>
-    public static async Task<GatewayProcess> StartReadyAsync(string policyYaml, string auditDirectory, CancellationToken cancellationToken)
+    /// <param name="environment">More gateway settings, such as <c>GRAVENWARD_ALLOW_HTTP_ISSUERS</c>.</param>
+    public static async Task<GatewayProcess> StartReadyAsync(
+        string policyYaml,
+        string auditDirectory,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         var policyFolder = Directory.CreateTempSubdirectory("gravenward-policy-").FullName;
         var policyPath = Path.Combine(policyFolder, "policy.yaml");
@@ -65,7 +73,7 @@ internal sealed class GatewayProcess : IAsyncDisposable
             Process process;
             try
             {
-                process = Start(policyPath, auditDirectory, mainPort, healthPort, output);
+                process = Start(policyPath, auditDirectory, mainPort, healthPort, output, environment);
             }
             catch
             {
@@ -73,7 +81,7 @@ internal sealed class GatewayProcess : IAsyncDisposable
                 throw;
             }
 
-            var gateway = new GatewayProcess(process, output, policyFolder, healthPort);
+            var gateway = new GatewayProcess(process, output, policyFolder, mainPort, healthPort);
             bool ready;
             try
             {
@@ -128,6 +136,29 @@ internal sealed class GatewayProcess : IAsyncDisposable
         await _process.WaitForExitAsync(timeout.Token);
     }
 
+    /// <summary>
+    /// Sends SIGTERM, as a container platform does to stop a container, and waits for the process to exit. There is no
+    /// Process API for it, so the system's <c>kill</c> sends it.
+    /// </summary>
+    public async Task TerminateAsync(CancellationToken cancellationToken)
+    {
+        var kill = new ProcessStartInfo("kill") { UseShellExecute = false };
+        kill.ArgumentList.Add("-TERM");
+        kill.ArgumentList.Add(_process.Id.ToString(CultureInfo.InvariantCulture));
+        using (var sender = Process.Start(kill) ?? throw new InvalidOperationException("kill did not start."))
+        {
+            await sender.WaitForExitAsync(cancellationToken);
+            if (sender.ExitCode != 0)
+            {
+                throw new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"kill -TERM exited with {sender.ExitCode}."));
+            }
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_exitTimeout);
+        await _process.WaitForExitAsync(timeout.Token);
+    }
+
     public async ValueTask DisposeAsync()
     {
         GC.SuppressFinalize(this);
@@ -142,7 +173,13 @@ internal sealed class GatewayProcess : IAsyncDisposable
         }
     }
 
-    private static Process Start(string policyPath, string auditDirectory, int mainPort, int healthPort, StringBuilder output)
+    private static Process Start(
+        string policyPath,
+        string auditDirectory,
+        int mainPort,
+        int healthPort,
+        StringBuilder output,
+        IReadOnlyDictionary<string, string>? environment)
     {
         var gatewayDll = GatewayDll();
         var startInfo = new ProcessStartInfo(DotnetHost())
@@ -164,6 +201,10 @@ internal sealed class GatewayProcess : IAsyncDisposable
         startInfo.Environment["GRAVENWARD_AUDIT_DIR"] = auditDirectory;
         startInfo.Environment["GRAVENWARD_LISTEN"] = string.Create(CultureInfo.InvariantCulture, $"127.0.0.1:{mainPort}");
         startInfo.Environment["GRAVENWARD_HEALTH_LISTEN"] = string.Create(CultureInfo.InvariantCulture, $"127.0.0.1:{healthPort}");
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>())
+        {
+            startInfo.Environment[name] = value;
+        }
 
         var process = new Process { StartInfo = startInfo };
         process.OutputDataReceived += (_, line) => Append(output, line.Data);
