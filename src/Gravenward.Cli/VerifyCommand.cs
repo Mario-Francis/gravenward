@@ -23,8 +23,11 @@ internal static class VerifyCommand
                              checked as one chain, in number order. A file checked on its own under another name may
                              start at any seq, so a deleted first line is not found there.
           --anchors <file>   Compare the chain with anchors exported from the monitoring system: JSON Lines with
-                             instance_id, seq and hash on each line.
-          --all-instances    With --anchors: report anchors for any other instance as a missing log.
+                             instance_id, seq and hash on each line. Anchors for another instance are listed as other
+                             instance, not checked.
+          --all-instances    The folder holds one audit folder per instance: check each as its own chain, for the
+                             instance its instance_id file names, and report an anchored instance with no folder as
+                             log_missing.
           --json             Print one JSON object instead of text lines.
           --help             Print this help.
 
@@ -32,7 +35,9 @@ internal static class VerifyCommand
         break_between_files, possible_loss_after_fsync_failure), with its file, line and seq; then warnings
         (ts_backwards, partial_last_line, unrecorded_partial), which do not fail the check; then how the anchors compare
         (matched, hash_differs, missing_from_chain, outside_retained_log, outside_checked_file, not_checked,
-        other_instance, log_missing). A folder with an instance_id file and no log file yet is an empty chain.
+        other_instance_not_checked, log_missing). Two anchors with one seq and different hashes are hash_differs. A seq
+        gap or a line starting with NUL bytes after the last_synced_seq of a later fsync_failed record is a possible
+        loss. A folder with an instance_id file and no log file yet is an empty chain.
 
         Exit codes: 0 OK (warnings allowed), 1 a problem was found, 2 usage or input error.
         """;
@@ -43,6 +48,8 @@ internal static class VerifyCommand
     private const string _allInstances = "--all-instances";
     private const int _maxShownLength = 200;
     private const string _noLogFiles = "no log files yet";
+    private const string _otherInstanceNotChecked = "other_instance_not_checked";
+    private const string _indent = "  ";
 
     // args are the arguments after "verify". Returns the process exit code.
     public static int Run(IReadOnlyList<string> args, TextWriter stdout, TextWriter stderr)
@@ -70,11 +77,6 @@ internal static class VerifyCommand
             return errors.Usage("a log file or audit folder to check is required");
         }
 
-        if (options.AllInstances && options.AnchorsPath is null)
-        {
-            return errors.Usage($"{_allInstances} needs {_anchors}");
-        }
-
         // The anchors file first, so that a bad one stops before a long check.
         List<Anchor>? anchors = null;
         if (options.AnchorsPath is { } anchorsPath)
@@ -93,19 +95,24 @@ internal static class VerifyCommand
             }
         }
 
+        if (options.AllInstances)
+        {
+            return RunAllInstances(path, anchors, options.Json, errors, stdout);
+        }
+
         VerifyReport report;
         try
         {
             if (Directory.Exists(path))
             {
-                var files = AuditFolder.ListLogFiles(path).Select(ToLogFile).ToList();
-                var instanceId = ReadInstanceId(path);
+                var files = InstanceFolders.ListLogFiles(path);
+                var instanceId = InstanceFolders.ReadInstanceId(path);
                 if (files.Count == 0 && instanceId is null)
                 {
                     return errors.Input($"{Show(path)} holds no audit log files (audit-NNNNNN.jsonl) and no readable instance_id file");
                 }
 
-                report = ChainVerifier.Verify(files, path, instanceId, anchors, options.AllInstances);
+                report = ChainVerifier.Verify(files, path, instanceId, anchors);
 
                 // Without an instance there is nothing to compare the anchors with, and a log emptied of its entries
                 // would otherwise pass.
@@ -117,7 +124,7 @@ internal static class VerifyCommand
             }
             else if (File.Exists(path))
             {
-                report = ChainVerifier.Verify([ToLogFile(path)], folder: null, folderInstanceId: null, anchors, options.AllInstances);
+                report = ChainVerifier.Verify([InstanceFolders.ToLogFile(path)], folder: null, folderInstanceId: null, anchors);
             }
             else
             {
@@ -134,6 +141,53 @@ internal static class VerifyCommand
         }
 
         if (options.Json)
+        {
+            WriteJson(report, stdout);
+        }
+        else
+        {
+            WriteText(report, stdout, string.Empty);
+        }
+
+        return report.HasProblem ? CliApp.ProblemFound : 0;
+    }
+
+    // Section 7.8: path is a parent folder with one instance folder per subfolder.
+    private static int RunAllInstances(string path, List<Anchor>? anchors, bool asJson, Errors errors, TextWriter stdout)
+    {
+        AllInstancesReport? report;
+        try
+        {
+            if (!Directory.Exists(path))
+            {
+                return File.Exists(path)
+                    ? errors.Usage($"{_allInstances} needs a folder that holds one audit folder per instance, not a file")
+                    : errors.Input($"{Show(path)} does not exist");
+            }
+
+            if (AuditFolder.ListLogFiles(path).Count > 0)
+            {
+                return errors.Usage(
+                    $"{Show(path)} holds audit log files itself; with {_allInstances}, give the folder that holds one audit folder per instance");
+            }
+
+            report = InstanceFolders.Verify(path, anchors);
+        }
+        catch (VerifyInputException ex)
+        {
+            return errors.Input(ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return errors.Input($"cannot read {Show(path)}: {ex.Message}");
+        }
+
+        if (report is null)
+        {
+            return errors.Input($"{Show(path)} holds no instance folder: none of its folders has an instance_id file or audit log files");
+        }
+
+        if (asJson)
         {
             WriteJson(report, stdout);
         }
@@ -212,28 +266,6 @@ internal static class VerifyCommand
         return null;
     }
 
-    private static LogFile ToLogFile(string path)
-    {
-        var name = Path.GetFileName(path);
-        int? number = AuditFolder.TryParseLogFileName(name, out var parsed) ? parsed : null;
-        return new LogFile(path, name, number, new FileInfo(path).Length);
-    }
-
-    // Every entry must be of this instance, and anchors are compared for it. A missing or unreadable file only means the
-    // chain's own entries decide.
-    private static string? ReadInstanceId(string folder)
-    {
-        var path = Path.Combine(folder, AuditFolder.InstanceIdFileName);
-        try
-        {
-            return File.Exists(path) && AuditFolder.TryReadInstanceId(path, out var instanceId) ? instanceId : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
     // Names and IDs from files and arguments: control characters replaced and the length capped.
     private static string Show(string value) => PolicyText.Show(value, _maxShownLength);
 
@@ -256,14 +288,15 @@ internal static class VerifyCommand
     private static string Count(long count, string one, string many) =>
         string.Create(CultureInfo.InvariantCulture, $"{count} {(count == 1 ? one : many)}");
 
-    private static void WriteText(VerifyReport report, TextWriter stdout)
+    // Each line starts with indent, which sets one instance folder's lines apart with --all-instances.
+    private static void WriteText(VerifyReport report, TextWriter stdout, string indent)
     {
         if (report.Problem is { } problem)
         {
-            stdout.WriteLine($"problem: {problem.Type}: {Where(problem)}: {problem.Detail}");
+            stdout.WriteLine($"{indent}problem: {problem.Type}: {Where(problem)}: {problem.Detail}");
         }
 
-        var checkedLine = new StringBuilder("checked: ")
+        var checkedLine = new StringBuilder(indent).Append("checked: ")
             .Append(Count(report.Files, "file", "files"))
             .Append(", ")
             .Append(Count(report.Entries, "entry", "entries"));
@@ -280,28 +313,62 @@ internal static class VerifyCommand
         stdout.WriteLine(checkedLine.ToString());
         if (report.NoLogFiles)
         {
-            stdout.WriteLine($"note: {_noLogFiles}: the folder's instance_id names a chain with no entries yet (section 7.5)");
+            stdout.WriteLine($"{indent}note: {_noLogFiles}: the folder's instance_id names a chain with no entries yet (section 7.5)");
         }
 
         foreach (var warning in report.Warnings)
         {
-            stdout.WriteLine($"warning: {warning.Type}: {Where(warning)}: {warning.Detail}");
+            stdout.WriteLine($"{indent}warning: {warning.Type}: {Where(warning)}: {warning.Detail}");
         }
 
         if (report.WarningCount > report.Warnings.Count)
         {
-            stdout.WriteLine($"warning: {Count(report.WarningCount - report.Warnings.Count, "more warning", "more warnings")} not shown");
+            stdout.WriteLine($"{indent}warning: {Count(report.WarningCount - report.Warnings.Count, "more warning", "more warnings")} not shown");
         }
 
         if (report.Anchors is { } anchors)
         {
-            WriteAnchorsText(anchors, stdout);
+            WriteAnchorsText(anchors, stdout, indent);
         }
 
+        stdout.WriteLine(report.HasProblem ? $"{indent}result: problem" : $"{indent}result: ok");
+    }
+
+    // A section per instance folder, then the anchored instances with no folder, then the overall result.
+    private static void WriteText(AllInstancesReport report, TextWriter stdout)
+    {
+        foreach (var instance in report.Instances)
+        {
+            stdout.WriteLine($"instance folder {Show(instance.Folder)}:");
+            WriteText(instance.Report, stdout, _indent);
+        }
+
+        if (report.LogMissing is { } logMissing)
+        {
+            foreach (var problem in logMissing)
+            {
+                stdout.WriteLine(AnchorProblemText(problem));
+            }
+
+            if (report.LogMissingCount > logMissing.Count)
+            {
+                stdout.WriteLine($"anchor problem: {Count(report.LogMissingCount - logMissing.Count, "more log missing", "more logs missing")} not shown");
+            }
+        }
+
+        var summary = new StringBuilder("checked: ")
+            .Append(Count(report.Instances.Count, "instance folder", "instance folders"))
+            .Append(CultureInfo.InvariantCulture, $", {report.InstancesWithAProblem} with a problem");
+        if (report.LogMissing is not null)
+        {
+            summary.Append(CultureInfo.InvariantCulture, $", {report.LogMissingCount} {VerifyNames.LogMissing}");
+        }
+
+        stdout.WriteLine(summary.ToString());
         stdout.WriteLine(report.HasProblem ? "result: problem" : "result: ok");
     }
 
-    private static void WriteAnchorsText(AnchorReport anchors, TextWriter stdout)
+    private static void WriteAnchorsText(AnchorReport anchors, TextWriter stdout, string indent)
     {
         (int Count, string Name)[] counts =
         [
@@ -311,35 +378,41 @@ internal static class VerifyCommand
             (anchors.OutsideRetainedLog, VerifyNames.OutsideRetainedLog),
             (anchors.OutsideCheckedFile, VerifyNames.OutsideCheckedFile),
             (anchors.NotChecked, VerifyNames.NotChecked),
-            (anchors.OtherInstance, VerifyNames.OtherInstance),
+            (anchors.OtherInstance, _otherInstanceNotChecked),
             (anchors.LogMissing, VerifyNames.LogMissing),
         ];
-        stdout.WriteLine("anchors: " + string.Join(", ", counts.Select(count =>
+        stdout.WriteLine(indent + "anchors: " + string.Join(", ", counts.Select(count =>
             string.Create(CultureInfo.InvariantCulture, $"{count.Count} {count.Name}"))));
         foreach (var problem in anchors.Problems)
         {
-            stdout.WriteLine(problem.Type == VerifyNames.LogMissing
-                ? string.Create(CultureInfo.InvariantCulture,
-                    $"anchor problem: {problem.Type}: anchors line {problem.Line}: instance {Show(problem.InstanceId)} has {Count(problem.Anchors, "anchor", "anchors")} and no chain here")
-                : string.Create(CultureInfo.InvariantCulture,
-                    $"anchor problem: {problem.Type}: anchors line {problem.Line}: instance {Show(problem.InstanceId)} seq {problem.Seq}"));
+            stdout.WriteLine(indent + AnchorProblemText(problem));
         }
 
         if (anchors.ProblemCount > anchors.Problems.Count)
         {
-            stdout.WriteLine($"anchor problem: {Count(anchors.ProblemCount - anchors.Problems.Count, "more problem", "more problems")} not shown");
+            stdout.WriteLine($"{indent}anchor problem: {Count(anchors.ProblemCount - anchors.Problems.Count, "more problem", "more problems")} not shown");
         }
 
-        if (!anchors.AllInstances && anchors.OtherInstanceCount > 0)
+        // Section 7.8: listed, and left out of the exit code.
+        if (anchors.OtherInstanceCount > 0)
         {
             var listed = string.Join(", ", anchors.OtherInstances.Select(other =>
-                string.Create(CultureInfo.InvariantCulture, $"{Show(other.InstanceId)} ({other.Anchors})")));
+                $"{Show(other.InstanceId)} ({Count(other.Anchors, "anchor", "anchors")})"));
             var more = anchors.OtherInstanceCount > anchors.OtherInstances.Count
-                ? string.Create(CultureInfo.InvariantCulture, $" and {anchors.OtherInstanceCount - anchors.OtherInstances.Count} more")
+                ? $" and {Count(anchors.OtherInstanceCount - anchors.OtherInstances.Count, "more instance", "more instances")}"
                 : string.Empty;
-            stdout.WriteLine(
-                $"note: {Count(anchors.OtherInstance, "anchor", "anchors")} for other instances were not compared: {listed}{more}; {_allInstances} reports them as missing logs");
+            stdout.WriteLine($"{indent}note: other instance, not checked: {listed}{more}");
         }
+    }
+
+    private static string AnchorProblemText(AnchorProblem problem)
+    {
+        var text = problem.Type == VerifyNames.LogMissing
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"anchor problem: {problem.Type}: anchors line {problem.Line}: instance {Show(problem.InstanceId)} has {Count(problem.Anchors, "anchor", "anchors")} and no instance folder here")
+            : string.Create(CultureInfo.InvariantCulture,
+                $"anchor problem: {problem.Type}: anchors line {problem.Line}: instance {Show(problem.InstanceId)} seq {problem.Seq}");
+        return problem.Detail is { } detail ? $"{text}: {detail}" : text;
     }
 
     private static void WriteJson(VerifyReport report, TextWriter stdout)
@@ -347,6 +420,56 @@ internal static class VerifyCommand
         var buffer = new ArrayBufferWriter<byte>();
         using var json = new Utf8JsonWriter(buffer);
         json.WriteStartObject();
+        WriteChainMembers(json, report);
+        json.WriteEndObject();
+        json.Flush();
+        stdout.WriteLine(Encoding.UTF8.GetString(buffer.WrittenSpan));
+    }
+
+    // Section 7.8: the overall result, one object per instance folder with the members one chain has, and the anchored
+    // instances with no folder.
+    private static void WriteJson(AllInstancesReport report, TextWriter stdout)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using var json = new Utf8JsonWriter(buffer);
+        json.WriteStartObject();
+        json.WriteString("result", report.HasProblem ? "problem" : "ok");
+        json.WriteStartArray("instances");
+        foreach (var instance in report.Instances)
+        {
+            json.WriteStartObject();
+            json.WriteString("folder", instance.Folder);
+            WriteChainMembers(json, instance.Report);
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+        if (report.LogMissing is { } logMissing)
+        {
+            json.WriteStartObject("anchors");
+            json.WriteNumber(VerifyNames.LogMissing, report.LogMissingCount);
+            json.WriteStartArray("problems");
+            foreach (var problem in logMissing)
+            {
+                WriteAnchorProblem(json, problem);
+            }
+
+            json.WriteEndArray();
+            json.WriteNumber("problem_count", report.LogMissingCount);
+            json.WriteEndObject();
+        }
+
+        json.WriteStartObject("checked");
+        json.WriteNumber("instance_folders", report.Instances.Count);
+        json.WriteNumber("with_a_problem", report.InstancesWithAProblem);
+        json.WriteEndObject();
+        json.WriteEndObject();
+        json.Flush();
+        stdout.WriteLine(Encoding.UTF8.GetString(buffer.WrittenSpan));
+    }
+
+    private static void WriteChainMembers(Utf8JsonWriter json, VerifyReport report)
+    {
         json.WriteString("result", report.HasProblem ? "problem" : "ok");
         if (report.Problem is { } problem)
         {
@@ -391,9 +514,6 @@ internal static class VerifyCommand
         }
 
         json.WriteEndObject();
-        json.WriteEndObject();
-        json.Flush();
-        stdout.WriteLine(Encoding.UTF8.GetString(buffer.WrittenSpan));
     }
 
     private static void WriteFinding(Utf8JsonWriter json, VerifyFinding finding)
@@ -429,20 +549,7 @@ internal static class VerifyCommand
         json.WriteStartArray("problems");
         foreach (var problem in anchors.Problems)
         {
-            json.WriteStartObject();
-            json.WriteString("type", problem.Type);
-            json.WriteString("instance_id", problem.InstanceId);
-            if (problem.Seq is { } seq)
-            {
-                json.WriteNumber("seq", seq);
-            }
-            else
-            {
-                json.WriteNumber("anchors", problem.Anchors);
-            }
-
-            json.WriteNumber("line", problem.Line);
-            json.WriteEndObject();
+            WriteAnchorProblem(json, problem);
         }
 
         json.WriteEndArray();
@@ -460,6 +567,29 @@ internal static class VerifyCommand
         json.WriteEndArray();
         json.WriteNumber("other_instance_count", anchors.OtherInstanceCount);
         json.WriteBoolean("all_instances", anchors.AllInstances);
+        json.WriteEndObject();
+    }
+
+    private static void WriteAnchorProblem(Utf8JsonWriter json, AnchorProblem problem)
+    {
+        json.WriteStartObject();
+        json.WriteString("type", problem.Type);
+        json.WriteString("instance_id", problem.InstanceId);
+        if (problem.Seq is { } seq)
+        {
+            json.WriteNumber("seq", seq);
+        }
+        else
+        {
+            json.WriteNumber("anchors", problem.Anchors);
+        }
+
+        json.WriteNumber("line", problem.Line);
+        if (problem.Detail is { } detail)
+        {
+            json.WriteString("detail", detail);
+        }
+
         json.WriteEndObject();
     }
 

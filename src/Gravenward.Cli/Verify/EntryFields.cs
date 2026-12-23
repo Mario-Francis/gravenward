@@ -56,11 +56,12 @@ internal sealed class EntryFields
 
     /// <summary>
     /// Reads only <c>seq</c>, and whether <c>type</c> is <c>chain_recovered</c>, from a line whose top-level
-    /// <c>instance_id</c> is <paramref name="instanceId"/>, without the canonical form and hash checks, so that a look
-    /// ahead runs those only on lines that could matter. False when the line does not read as such an object. A line with
-    /// a repeated member can read here as another entry, but it fails the full check that follows.
+    /// <c>instance_id</c> is <paramref name="instanceId"/>, or is any string when that is null, without the canonical form
+    /// and hash checks, so that a look ahead runs those only on lines that could matter. False when the line does not read
+    /// as such an object. A line with a repeated member can read here as another entry, but it fails the full check that
+    /// follows.
     /// </summary>
-    public static bool TryPeek(ReadOnlySpan<byte> line, string instanceId, out long seq, out bool isChainRecovered)
+    public static bool TryPeek(ReadOnlySpan<byte> line, string? instanceId, out long seq, out bool isChainRecovered)
     {
         seq = -1;
         isChainRecovered = false;
@@ -91,7 +92,7 @@ internal sealed class EntryFields
                 else if (reader.ValueTextEquals(AuditFields.InstanceId))
                 {
                     reader.Read();
-                    sameInstance = reader.TokenType == JsonTokenType.String && reader.ValueTextEquals(instanceId);
+                    sameInstance = reader.TokenType == JsonTokenType.String && (instanceId is null || reader.ValueTextEquals(instanceId));
                 }
                 else
                 {

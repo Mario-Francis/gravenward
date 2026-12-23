@@ -48,6 +48,7 @@ internal sealed class ChainVerifier
     private readonly string? _folder;
     private readonly string? _folderInstanceId;
     private readonly IReadOnlyList<Anchor> _anchors;
+    private readonly bool _instanceFolder;
     private readonly AnchorState[] _anchorStates;
     private readonly int _lastNonEmptyFile;
     private readonly List<VerifyFinding> _warnings = [];
@@ -63,12 +64,18 @@ internal sealed class ChainVerifier
     private bool _otherInstanceThanFolder;
     private string _reading = string.Empty;
 
-    private ChainVerifier(IReadOnlyList<LogFile> files, string? folder, string? folderInstanceId, IReadOnlyList<Anchor> anchors)
+    private ChainVerifier(
+        IReadOnlyList<LogFile> files,
+        string? folder,
+        string? folderInstanceId,
+        IReadOnlyList<Anchor> anchors,
+        bool instanceFolder)
     {
         _files = files;
         _folder = folder;
         _folderInstanceId = folderInstanceId;
         _anchors = anchors;
+        _instanceFolder = instanceFolder;
         _anchorStates = new AnchorState[anchors.Count];
         _lastNonEmptyFile = -1;
         for (var i = 0; i < files.Count; i++)
@@ -92,7 +99,9 @@ internal sealed class ChainVerifier
     /// files, in number order: the numbers must then follow on, and <c>.partial</c> files there are checked too. There
     /// may be none, when the folder has only its <c>instance_id</c> (section 7.5). <paramref name="folderInstanceId"/> is
     /// the folder's <c>instance_id</c>, when it reads: every entry must then be of that instance, and anchors are compared
-    /// for it. <paramref name="anchors"/> is null without <c>--anchors</c>.
+    /// for it. <paramref name="anchors"/> is null without <c>--anchors</c>. <paramref name="instanceFolder"/> is set for
+    /// one of the instance folders that <c>--all-instances</c> checks, where log files with no <c>instance_id</c> file
+    /// are a problem.
     /// </summary>
     /// <exception cref="VerifyInputException">A file cannot be read.</exception>
     public static VerifyReport Verify(
@@ -100,10 +109,10 @@ internal sealed class ChainVerifier
         string? folder,
         string? folderInstanceId,
         IReadOnlyList<Anchor>? anchors,
-        bool allInstances)
+        bool instanceFolder = false)
     {
         ArgumentNullException.ThrowIfNull(files);
-        var verifier = new ChainVerifier(files, folder, folderInstanceId, anchors ?? Array.Empty<Anchor>());
+        var verifier = new ChainVerifier(files, folder, folderInstanceId, anchors ?? Array.Empty<Anchor>(), instanceFolder);
         try
         {
             verifier.Run();
@@ -113,11 +122,43 @@ internal sealed class ChainVerifier
             throw new VerifyInputException($"cannot read {verifier._reading}: {ex.Message}", ex);
         }
 
-        return verifier.Report(anchors is not null, allInstances);
+        return verifier.Report(anchors is not null);
+    }
+
+    /// <summary>
+    /// The instance_id of the first entry of the first log file that holds one, when that line passes every line check;
+    /// null otherwise. For a folder with log files and no <c>instance_id</c> file.
+    /// </summary>
+    /// <exception cref="IOException">A file cannot be read.</exception>
+    public static string? PeekInstanceId(IReadOnlyList<LogFile> files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        if (files.FirstOrDefault(file => file.Length > 0) is not { } first)
+        {
+            return null;
+        }
+
+        using var reader = new LogLineReader(first.Path, 0, AuditWriter.MaxLineBytes);
+        return reader.Next() == LogLineKind.Line ? TryReadEntry(reader.Line)?.InstanceId : null;
     }
 
     private void Run()
     {
+        // Section 7.8: in a folder of instance folders, the instance_id file is what names a folder's instance. The
+        // instance its entries name is kept, so that its anchors are reported as not checked rather than as a log missing.
+        if (_instanceFolder && _folderInstanceId is null && _folder is not null)
+        {
+            _reading = Show(_folder);
+            if (PeekInstanceId(_files) is { } peeked)
+            {
+                StartInstance(peeked);
+            }
+
+            Fail(BreakBetweenFiles, AuditFolder.InstanceIdFileName, null, null,
+                "the folder holds log files but no readable instance_id file, which names the folder's instance (section 7.5)");
+            return;
+        }
+
         for (var index = 0; index < _files.Count; index++)
         {
             var file = _files[index];
@@ -192,6 +233,11 @@ internal sealed class ChainVerifier
     private bool CheckEntry(int index, LogLineReader reader, long line)
     {
         var file = _files[index];
+        if (reader.Line is [0, ..] && ExplainNulLine(index, reader, line) is { } loss)
+        {
+            return Fail(PossibleLossAfterFsyncFailure, file.Name, line, loss.Seq, loss.Detail);
+        }
+
         EntryFields? entry;
         var status = EntryHash.CheckLineAndParse(reader.Line, out var error, out var document);
         using (document)
@@ -269,7 +315,7 @@ internal sealed class ChainVerifier
 
         if (file.Number == AuditFolder.FirstLogNumber && entry.Seq != 0)
         {
-            var found = LookAhead(index, reader, line, -1, entry, findReordered: true);
+            var found = LookAhead(index, reader, line, -1, entry.Seq, entry, findReordered: true);
             if (found.Reordered is { } later)
             {
                 return Fail(ReorderedEntry, file.Name, line, entry.Seq, Reordered(entry.Seq, later));
@@ -287,7 +333,7 @@ internal sealed class ChainVerifier
         {
             // The file's file_rotated, and maybe more, is missing; the seq before them is not known.
             if (!entry.IsFileRotated && entry.Seq > 0
-                && LookAhead(index, reader, line, -1, entry, findReordered: false).FsyncRecord is { } fsyncRecord)
+                && LookAhead(index, reader, line, -1, entry.Seq, entry, findReordered: false).FsyncRecord is { } fsyncRecord)
             {
                 return Fail(PossibleLossAfterFsyncFailure, file.Name, line, entry.Seq,
                     PossibleLoss($"{file.Name} does not begin with file_rotated", fsyncRecord));
@@ -333,7 +379,7 @@ internal sealed class ChainVerifier
 
         // The file_rotated entry itself may be among the entries lost after a failed fsync.
         if (entry.Seq > previous.Seq + 1
-            && LookAhead(index, reader, line, previous.Seq, entry, findReordered: false).FsyncRecord is { } fsyncRecord)
+            && LookAhead(index, reader, line, previous.Seq, entry.Seq, entry, findReordered: false).FsyncRecord is { } fsyncRecord)
         {
             return Fail(PossibleLossAfterFsyncFailure, file.Name, line, entry.Seq,
                 PossibleLoss(MissingSeqs(previous.Seq + 1, entry.Seq - 1), fsyncRecord));
@@ -373,7 +419,7 @@ internal sealed class ChainVerifier
 
         if (entry.Seq > previous.Seq + 1)
         {
-            var found = LookAhead(index, reader, line, previous.Seq, entry, findReordered: true);
+            var found = LookAhead(index, reader, line, previous.Seq, entry.Seq, entry, findReordered: true);
             if (found.Reordered is { } later)
             {
                 return Fail(ReorderedEntry, file.Name, line, entry.Seq, Reordered(entry.Seq, later));
@@ -396,26 +442,28 @@ internal sealed class ChainVerifier
         return true;
     }
 
-    // Reads on from the line after the current one to the end of the chain, for a gap the current entry starts: an
-    // entry with a seq between the two around the gap, which shows they were reordered rather than lost; and a
-    // chain_recovered with reason fsync_failed that could explain the gap (section 7.6), which may be the current entry
+    // Reads on from the line after the current one to the end of the chain, for a gap between afterSeq and nextSeq that
+    // the current line starts: an entry with a seq between the two, which shows they were reordered rather than lost; and
+    // a chain_recovered with reason fsync_failed that could explain the gap (section 7.6), which may be the current entry
     // itself. Only lines that pass every line check and belong to the chain's instance count, and those checks are run
-    // only on lines whose seq, type and instance_id make them one of the two.
+    // only on lines whose seq, type and instance_id make them one of the two. With no instance known yet, any instance
+    // counts.
     private (Found? Reordered, Found? FsyncRecord) LookAhead(
         int index,
         LogLineReader reader,
         long line,
         long afterSeq,
-        EntryFields current,
+        long nextSeq,
+        EntryFields? current,
         bool findReordered)
     {
-        Found? fsync = ExplainsBreak(current, afterSeq, current.Seq) ? new Found(_files[index].Name, line, current) : null;
+        Found? fsync = current is not null && ExplainsBreak(current, afterSeq, nextSeq) ? new Found(_files[index].Name, line, current) : null;
         if (fsync is not null && !findReordered)
         {
             return (null, fsync);
         }
 
-        var instanceId = _instanceId!;
+        var instanceId = _instanceId ?? _folderInstanceId ?? current?.InstanceId;
         for (var i = index; i < _files.Count; i++)
         {
             var file = _files[i];
@@ -429,21 +477,21 @@ internal sealed class ChainVerifier
                     continue;
                 }
 
-                var mayBeReordered = findReordered && seq > afterSeq && seq < current.Seq;
-                var mayExplain = fsync is null && isChainRecovered && seq >= current.Seq;
+                var mayBeReordered = findReordered && seq > afterSeq && seq < nextSeq;
+                var mayExplain = fsync is null && isChainRecovered && seq >= nextSeq;
                 if (!(mayBeReordered || mayExplain)
                     || TryReadEntry(ahead.Line) is not { } later
-                    || !string.Equals(later.InstanceId, instanceId, StringComparison.Ordinal))
+                    || (instanceId is not null && !string.Equals(later.InstanceId, instanceId, StringComparison.Ordinal)))
                 {
                     continue;
                 }
 
-                if (findReordered && later.Seq > afterSeq && later.Seq < current.Seq)
+                if (findReordered && later.Seq > afterSeq && later.Seq < nextSeq)
                 {
                     return (new Found(file.Name, lineNumber, later), fsync);
                 }
 
-                if (fsync is null && ExplainsBreak(later, afterSeq, current.Seq))
+                if (fsync is null && ExplainsBreak(later, afterSeq, nextSeq))
                 {
                     fsync = new Found(file.Name, lineNumber, later);
                     if (!findReordered)
@@ -455,6 +503,42 @@ internal sealed class ChainVerifier
         }
 
         return (null, fsync);
+    }
+
+    // Section 7.8: a line that starts with NUL bytes is where writes were lost, as a crash after a failed fsync can leave
+    // them, when a later chain_recovered with reason fsync_failed covers the entry before it, as for a seq gap. Bytes after
+    // the NULs that are an entry of the chain are the entry after the hole, and may be that record; otherwise the hole
+    // runs to the end of the line. Null when no such record explains the line, which is then bad JSON.
+    private (long? Seq, string Detail)? ExplainNulLine(int index, LogLineReader reader, long line)
+    {
+        var bytes = reader.Line;
+        var nuls = bytes.IndexOfAnyExcept((byte)0);
+        var nulCount = nuls < 0 ? bytes.Length : nuls;
+        var afterSeq = _previous?.Seq ?? -1;
+        var chainInstance = _instanceId ?? _folderInstanceId;
+        EntryFields? next = null;
+        if (nuls >= 0 && TryReadEntry(bytes[nuls..]) is { } entry)
+        {
+            if (entry.Seq <= afterSeq
+                || (chainInstance is not null && !string.Equals(entry.InstanceId, chainInstance, StringComparison.Ordinal)))
+            {
+                return null;
+            }
+
+            next = entry;
+        }
+
+        if (LookAhead(index, reader, line, afterSeq, next?.Seq ?? afterSeq + 1, next, findReordered: false).FsyncRecord is not { } fsyncRecord)
+        {
+            return null;
+        }
+
+        var hole = next is not null
+            ? Invariant($"the line starts with {nulCount} NUL bytes, where writes were lost, before seq {next.Seq}")
+            : nuls < 0
+                ? Invariant($"the line is {nulCount} NUL bytes, where writes were lost")
+                : Invariant($"the line starts with {nulCount} NUL bytes, where writes were lost, followed by bytes that are not an entry");
+        return (next?.Seq, PossibleLoss(hole, fsyncRecord));
     }
 
     // Section 7.6: after a failed fsync, entries written after last_synced_seq may be gone from the disk. A recovery that
@@ -544,7 +628,7 @@ internal sealed class ChainVerifier
         return new LogLineReader(file.Path, offset, AuditWriter.MaxLineBytes);
     }
 
-    private VerifyReport Report(bool withAnchors, bool allInstances) => new()
+    private VerifyReport Report(bool withAnchors) => new()
     {
         Problem = _problem,
         Warnings = _warnings,
@@ -555,20 +639,22 @@ internal sealed class ChainVerifier
         LastSeq = _previous?.Seq,
         InstanceId = _folderInstanceId ?? _instanceId,
         NoLogFiles = _files.Count == 0,
-        Anchors = withAnchors ? AnchorResults(allInstances) : null,
+        Anchors = withAnchors ? AnchorResults() : null,
     };
 
     // VER-3. The chain's instance is the folder's, when its instance_id file reads. Anchors below the first entry present
     // are outside the retained log, since older files may have been removed for retention; above the last one they are
     // missing from the chain (cut short or replaced), unless a chain problem stopped the check before the end, when they
     // are not checked. A log of another instance holds none of the folder instance's entries. A file checked on its own
-    // is only part of a chain, so anchors outside it are outside the checked file.
-    private AnchorReport AnchorResults(bool allInstances)
+    // is only part of a chain, so anchors outside it are outside the checked file. Two anchors with one seq and two
+    // hashes cannot both be right, so each that no entry matched differs, whether or not the chain holds that seq.
+    private AnchorReport AnchorResults()
     {
         var chainInstanceId = _folderInstanceId ?? _instanceId;
         var chainInstance = chainInstanceId is null ? null : AnchorFile.NormalizeInstanceId(chainInstanceId);
         var completed = _problem is null || _otherInstanceThanFolder;
         var singleFile = _folder is null;
+        var conflicts = ConflictingAnchors(chainInstance);
         int matched = 0, differs = 0, missing = 0, outside = 0, outsideFile = 0, other = 0, notChecked = 0;
         var problems = new List<AnchorProblem>();
         var others = new Dictionary<string, OtherInstanceAnchors>(StringComparer.Ordinal);
@@ -592,45 +678,43 @@ internal sealed class ChainVerifier
                 continue;
             }
 
-            switch (_anchorStates[i])
+            var conflict = conflicts.TryGetValue(i, out var otherLine)
+                ? Invariant($"anchors line {otherLine} has another hash for this seq")
+                : null;
+            if (_anchorStates[i] == AnchorState.Matched)
             {
-                case AnchorState.Matched:
-                    matched++;
-                    break;
-                case AnchorState.Differs:
-                    differs++;
-                    problems.Add(new AnchorProblem(HashDiffers, anchor.InstanceId, anchor.Seq, anchor.Line, 1));
-                    break;
-                default:
-                    var belowFirst = _firstSeq is { } first && anchor.Seq < first;
-                    if (singleFile && (belowFirst || completed))
-                    {
-                        outsideFile++;
-                    }
-                    else if (belowFirst)
-                    {
-                        outside++;
-                    }
-                    else if (completed && (_previous is null || anchor.Seq > _previous.Seq))
-                    {
-                        missing++;
-                        problems.Add(new AnchorProblem(MissingFromChain, anchor.InstanceId, anchor.Seq, anchor.Line, 1));
-                    }
-                    else
-                    {
-                        notChecked++;
-                    }
+                matched++;
+                continue;
+            }
 
-                    break;
+            if (_anchorStates[i] == AnchorState.Differs || conflict is not null)
+            {
+                differs++;
+                problems.Add(new AnchorProblem(HashDiffers, anchor.InstanceId, anchor.Seq, anchor.Line, 1, conflict));
+                continue;
+            }
+
+            var belowFirst = _firstSeq is { } first && anchor.Seq < first;
+            if (singleFile && (belowFirst || completed))
+            {
+                outsideFile++;
+            }
+            else if (belowFirst)
+            {
+                outside++;
+            }
+            else if (completed && (_previous is null || anchor.Seq > _previous.Seq))
+            {
+                missing++;
+                problems.Add(new AnchorProblem(MissingFromChain, anchor.InstanceId, anchor.Seq, anchor.Line, 1));
+            }
+            else
+            {
+                notChecked++;
             }
         }
 
         var otherInstances = otherOrder.Select(id => others[id]).ToList();
-        if (allInstances)
-        {
-            problems.AddRange(otherInstances.Select(o => new AnchorProblem(LogMissing, o.InstanceId, null, o.FirstLine, o.Anchors)));
-        }
-
         problems.Sort(static (a, b) => a.Line.CompareTo(b.Line));
         return new AnchorReport
         {
@@ -641,13 +725,43 @@ internal sealed class ChainVerifier
             OutsideCheckedFile = outsideFile,
             OtherInstance = other,
             NotChecked = notChecked,
-            LogMissing = allInstances ? otherInstances.Count : 0,
             Problems = [.. problems.Take(MaxAnchorsListed)],
             ProblemCount = problems.Count,
             OtherInstances = [.. otherInstances.Take(MaxAnchorsListed)],
             OtherInstanceCount = otherInstances.Count,
-            AllInstances = allInstances,
+            AllInstances = _instanceFolder,
         };
+    }
+
+    // For each anchor of the chain's instance that shares its seq with an anchor of another hash (identical ones were
+    // dropped when the file was read), the anchors file line of the first other one.
+    private Dictionary<int, long> ConflictingAnchors(string? chainInstance)
+    {
+        var bySeq = new Dictionary<long, List<int>>();
+        for (var i = 0; i < _anchors.Count; i++)
+        {
+            if (string.Equals(_anchors[i].InstanceId, chainInstance, StringComparison.Ordinal))
+            {
+                if (!bySeq.TryGetValue(_anchors[i].Seq, out var list))
+                {
+                    list = [];
+                    bySeq.Add(_anchors[i].Seq, list);
+                }
+
+                list.Add(i);
+            }
+        }
+
+        var conflicts = new Dictionary<int, long>();
+        foreach (var list in bySeq.Values.Where(group => group.Count > 1))
+        {
+            foreach (var i in list)
+            {
+                conflicts.Add(i, _anchors[list.First(j => j != i)].Line);
+            }
+        }
+
+        return conflicts;
     }
 
     private bool Fail(string type, string file, long? line, long? seq, string detail)

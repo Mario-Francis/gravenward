@@ -318,6 +318,144 @@ public sealed class VerifyWarningTests : IDisposable
         VerifyAsJson(_folder).AssertProblem("possible_loss_after_fsync_failure", _second, 2, 8);
     }
 
+    // Section 7.8: a crash after a failed fsync can leave the lost writes as NUL bytes. seq 0 to 4 on lines 1 to 5, seq 5
+    // to 7 on lines 6 to 8, the record of the failed fsync at seq 8 on line 9, and seq 9 and 10 after it.
+    private static TestChain LostWrites(JsonObject recovered)
+    {
+        var chain = new TestChain().Start().Decisions(6);
+        chain.Add("chain_recovered", recovered);
+        chain.Decisions(2);
+        return chain;
+    }
+
+    private static JsonObject FsyncFailed(long lastSyncedSeq) =>
+        new() { ["reason"] = "fsync_failed", ["last_synced_seq"] = lastSyncedSeq };
+
+    private static string Nuls(int count) => new('\0', count);
+
+    // seq 5 to 7 are lost, and the record was written straight after the hole, on the same line.
+    [Fact]
+    public void NulsBeforeAnFsyncRecordAfterItsLastSyncedSeqAreAPossibleLoss()
+    {
+        var chain = LostWrites(FsyncFailed(4));
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(300) + lines[8];
+        lines.RemoveRange(6, 3);
+        chain.WriteTo(_folder);
+
+        var json = VerifyAsJson(_folder);
+
+        json.AssertProblem("possible_loss_after_fsync_failure", _first, 6, 8);
+        Assert.Equal(
+            $"the line starts with 300 NUL bytes, where writes were lost, before seq 8, and the chain_recovered entry at {_first} line 6 records a failed fsync with last_synced_seq 4: a possible loss after a recorded fsync failure, not tampering (section 7.6)",
+            json.Problem.GetProperty("detail").GetString());
+    }
+
+    // The bytes after the NULs are checked as the entry after the hole: seq 5 and 6 are lost, seq 7 survived.
+    [Fact]
+    public void NulsFollowedByAnEntryAreAPossibleLossUpToThatEntry()
+    {
+        var chain = LostWrites(FsyncFailed(4));
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(200) + lines[7];
+        lines.RemoveRange(6, 2);
+        chain.WriteTo(_folder);
+
+        var json = VerifyAsJson(_folder);
+
+        json.AssertProblem("possible_loss_after_fsync_failure", _first, 6, 7);
+        Assert.StartsWith(
+            $"the line starts with 200 NUL bytes, where writes were lost, before seq 7, and the chain_recovered entry at {_first} line 7 records a failed fsync with last_synced_seq 4",
+            json.Problem.GetProperty("detail").GetString(),
+            StringComparison.Ordinal);
+    }
+
+    // An entry after the NULs whose seq does not follow the one before is no hole's end.
+    [Fact]
+    public void NulsFollowedByAnEarlierEntryAreBadJson()
+    {
+        var chain = LostWrites(FsyncFailed(4));
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(10) + lines[4];
+        chain.WriteTo(_folder);
+
+        VerifyAsJson(_folder).AssertProblem("bad_json", _first, 6, null);
+    }
+
+    [Fact]
+    public void LineOfOnlyNulsBeforeAnFsyncRecordIsAPossibleLoss()
+    {
+        var chain = LostWrites(FsyncFailed(4));
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(500);
+        lines.RemoveRange(6, 2);
+        chain.WriteTo(_folder);
+
+        var json = VerifyAsJson(_folder);
+
+        json.AssertProblem("possible_loss_after_fsync_failure", _first, 6, null);
+        Assert.Equal(
+            $"the line is 500 NUL bytes, where writes were lost, and the chain_recovered entry at {_first} line 7 records a failed fsync with last_synced_seq 4: a possible loss after a recorded fsync failure, not tampering (section 7.6)",
+            json.Problem.GetProperty("detail").GetString());
+    }
+
+    // The hole ended part way through an entry: the rest of that entry is on the line, and the next line follows on.
+    [Fact]
+    public void NulsFollowedByTheTailOfALostEntryAreAPossibleLoss()
+    {
+        var chain = LostWrites(FsyncFailed(4));
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(100) + lines[7][40..];
+        lines.RemoveRange(6, 2);
+        chain.WriteTo(_folder);
+
+        var json = VerifyAsJson(_folder);
+
+        json.AssertProblem("possible_loss_after_fsync_failure", _first, 6, null);
+        Assert.StartsWith(
+            $"the line starts with 100 NUL bytes, where writes were lost, followed by bytes that are not an entry, and the chain_recovered entry at {_first} line 7",
+            json.Problem.GetProperty("detail").GetString(),
+            StringComparison.Ordinal);
+    }
+
+    // As for a seq gap: with no record of a failed fsync, or one that says the entry before the hole was not the last
+    // synced, the NULs are bad JSON.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void NulLineThatNoFsyncRecordExplainsIsBadJson(bool withRemainder, bool recordSyncedPastTheHole)
+    {
+        var chain = LostWrites(recordSyncedPastTheHole
+            ? FsyncFailed(5)
+            : new JsonObject { ["reason"] = "partial_line", ["partial_file"] = "audit-000001.jsonl.partial", ["partial_bytes"] = 4 });
+        var lines = chain.FileNamed(_first).Lines;
+        lines[5] = Nuls(300) + (withRemainder ? lines[8] : string.Empty);
+        lines.RemoveRange(6, withRemainder ? 3 : 2);
+        chain.WriteTo(_folder);
+
+        var json = VerifyAsJson(_folder);
+
+        json.AssertProblem("bad_json", _first, 6, null);
+        Assert.StartsWith("the line is not allowed input (", json.Problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+    }
+
+    // The first sync of a new chain failed, so nothing was known to be on disk, and the hole starts the chain.
+    [Fact]
+    public void NulsAtTheStartOfTheChainBeforeARecordWithNothingSyncedAreAPossibleLoss()
+    {
+        var chain = new TestChain().Start().Decisions(2);
+        chain.Add("chain_recovered", new JsonObject { ["reason"] = "fsync_failed" });
+        chain.Decisions(1);
+        var lines = chain.FileNamed(_first).Lines;
+        lines[0] = Nuls(64) + lines[4];
+        lines.RemoveRange(1, 4);
+        chain.WriteTo(_folder);
+
+        VerifyAsJson(_folder).AssertProblem("possible_loss_after_fsync_failure", _first, 1, 4);
+    }
+
     private static void AppendBytes(string path, byte[] bytes)
     {
         using var stream = new FileStream(path, FileMode.Append, FileAccess.Write);

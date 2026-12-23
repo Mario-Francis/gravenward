@@ -49,7 +49,6 @@ public sealed class VerifyUsageTests : IDisposable
         { "{folder} --anchors a.jsonl --anchors b.jsonl", "--anchors may be given only once" },
         { "{folder} --json --json", "--json may be given only once" },
         { "{folder} --all-instances --all-instances", "--all-instances may be given only once" },
-        { "{folder} --all-instances", "--all-instances needs --anchors" },
     };
 
     [Theory]

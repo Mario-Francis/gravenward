@@ -38,7 +38,7 @@ public sealed class VerifyAnchorTests : IDisposable
         string[] expected =
         [
             $"checked: 1 file, 7 entries, seq 0 to 6, instance {TestChain.InstanceId}",
-            "anchors: 2 matched, 0 hash_differs, 0 missing_from_chain, 0 outside_retained_log, 0 outside_checked_file, 0 not_checked, 0 other_instance, 0 log_missing",
+            "anchors: 2 matched, 0 hash_differs, 0 missing_from_chain, 0 outside_retained_log, 0 outside_checked_file, 0 not_checked, 0 other_instance_not_checked, 0 log_missing",
             "result: ok",
         ];
         Assert.Equal(expected, result.Stdout.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
@@ -81,7 +81,7 @@ public sealed class VerifyAnchorTests : IDisposable
         string[] expected =
         [
             $"checked: 1 file, 150 entries, seq 0 to 149, instance {TestChain.InstanceId}",
-            "anchors: 1 matched, 0 hash_differs, 1 missing_from_chain, 0 outside_retained_log, 0 outside_checked_file, 0 not_checked, 0 other_instance, 0 log_missing",
+            "anchors: 1 matched, 0 hash_differs, 1 missing_from_chain, 0 outside_retained_log, 0 outside_checked_file, 0 not_checked, 0 other_instance_not_checked, 0 log_missing",
             $"anchor problem: missing_from_chain: anchors line 2: instance {TestChain.InstanceId} seq 200",
             "result: problem",
         ];
@@ -127,10 +127,13 @@ public sealed class VerifyAnchorTests : IDisposable
         var json = VerifyAsJson(_folder, "--anchors", anchors);
 
         Assert.Equal(0, result.ExitCode);
+        Assert.Contains(", 2 other_instance_not_checked, 0 log_missing" + Environment.NewLine, result.Stdout, StringComparison.Ordinal);
         Assert.Contains(
-            $"note: 2 anchors for other instances were not compared: {TestChain.OtherInstanceId} (2); --all-instances reports them as missing logs",
+            $"note: other instance, not checked: {TestChain.OtherInstanceId} (2 anchors){Environment.NewLine}",
             result.Stdout,
             StringComparison.Ordinal);
+        Assert.Equal(0, json.ExitCode);
+        Assert.Equal("ok", json.Result);
         Assert.Equal(1, json.AnchorCount("matched"));
         Assert.Equal(2, json.AnchorCount("other_instance"));
         Assert.Equal(0, json.AnchorCount("log_missing"));
@@ -139,27 +142,61 @@ public sealed class VerifyAnchorTests : IDisposable
         Assert.Equal(2, other.GetProperty("anchors").GetInt32());
     }
 
+    // Section 7.8: two anchors for one seq with different hashes cannot both be right; the one the entry matches still
+    // counts as matched.
     [Fact]
-    public void AllInstancesReportsAnotherInstanceAsALogMissing()
+    public void TwoAnchorsForOneSeqWithDifferentHashesAreAHashDiffers()
     {
-        var chain = new TestChain().Start().Decisions(3);
+        var chain = new TestChain().Start().Decisions(5);
         chain.WriteTo(_folder);
-        var anchors = WriteAnchors(_temp.Root, AnchorOn(chain.Entries[3]), (TestChain.OtherInstanceId, 3, _wrongHash), (TestChain.OtherInstanceId, 9, _wrongHash));
+        var anchors = WriteAnchors(_temp.Root, AnchorOn(chain.Entries[4]), (TestChain.InstanceId, 4, _wrongHash));
 
-        var json = VerifyAsJson(_folder, "--anchors", anchors, "--all-instances");
-        var text = RunVerify(_folder, "--anchors", anchors, "--all-instances");
+        var json = VerifyAsJson(_folder, "--anchors", anchors);
+        var text = RunVerify(_folder, "--anchors", anchors);
 
         Assert.Equal(1, json.ExitCode);
-        Assert.Equal(1, json.AnchorCount("log_missing"));
+        Assert.False(json.HasProblem);
+        Assert.Equal(1, json.AnchorCount("matched"));
+        Assert.Equal(1, json.AnchorCount("hash_differs"));
         var problem = Assert.Single(json.Anchors.GetProperty("problems").EnumerateArray());
-        Assert.Equal("log_missing", problem.GetProperty("type").GetString());
-        Assert.Equal(TestChain.OtherInstanceId, problem.GetProperty("instance_id").GetString());
-        Assert.Equal(2, problem.GetProperty("anchors").GetInt32());
+        Assert.Equal("hash_differs", problem.GetProperty("type").GetString());
+        Assert.Equal(4, problem.GetProperty("seq").GetInt64());
+        Assert.Equal(2, problem.GetProperty("line").GetInt64());
+        Assert.Equal("anchors line 1 has another hash for this seq", problem.GetProperty("detail").GetString());
         Assert.Contains(
-            $"anchor problem: log_missing: anchors line 2: instance {TestChain.OtherInstanceId} has 2 anchors and no chain here",
+            $"anchor problem: hash_differs: anchors line 2: instance {TestChain.InstanceId} seq 4: anchors line 1 has another hash for this seq{Environment.NewLine}",
             text.Stdout,
             StringComparison.Ordinal);
-        Assert.Contains(", 2 other_instance, 1 log_missing" + Environment.NewLine, text.Stdout, StringComparison.Ordinal);
+    }
+
+    // Neither anchor can be compared with an entry, below the retained log or above its end, but they contradict each
+    // other.
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(40L)]
+    public void TwoAnchorsForOneSeqThatTheChainDoesNotHoldAreAHashDiffers(long seq)
+    {
+        var chain = new TestChain().Start().Decisions(3);
+        chain.Rotate();
+        chain.Decisions(3);
+        chain.WriteTo(_folder);
+        File.Delete(LogPath(_folder, 1));
+        var anchors = WriteAnchors(_temp.Root, (TestChain.InstanceId, seq, chain.Entries[1].Hash), (TestChain.InstanceId, seq, _wrongHash), AnchorOn(chain.Entries[6]));
+
+        var json = VerifyAsJson(_folder, "--anchors", anchors);
+
+        Assert.Equal(1, json.ExitCode);
+        Assert.False(json.HasProblem);
+        Assert.Equal(2, json.AnchorCount("hash_differs"));
+        Assert.Equal(1, json.AnchorCount("matched"));
+        Assert.Equal(0, json.AnchorCount("outside_retained_log"));
+        Assert.Equal(0, json.AnchorCount("missing_from_chain"));
+        var problems = json.Anchors.GetProperty("problems").EnumerateArray().ToArray();
+        long[] lines = [1, 2];
+        Assert.Equal(lines, problems.Select(problem => problem.GetProperty("line").GetInt64()).ToArray());
+        Assert.All(problems, problem => Assert.Equal("hash_differs", problem.GetProperty("type").GetString()));
+        Assert.Equal("anchors line 2 has another hash for this seq", problems[0].GetProperty("detail").GetString());
+        Assert.Equal("anchors line 1 has another hash for this seq", problems[1].GetProperty("detail").GetString());
     }
 
     [Fact]
@@ -245,15 +282,12 @@ public sealed class VerifyAnchorTests : IDisposable
         var anchors = WriteAnchors(_temp.Root, AnchorOn(chain.Entries[1]), AnchorOn(chain.Entries[4]), (TestChain.OtherInstanceId, 6, other.Entries[6].Hash));
 
         var json = VerifyAsJson(_folder, "--anchors", anchors);
-        var all = VerifyAsJson(_folder, "--anchors", anchors, "--all-instances");
 
         json.AssertProblem("break_between_files", _first, 1, 0);
         Assert.Equal(2, json.AnchorCount("missing_from_chain"));
         Assert.Equal(0, json.AnchorCount("not_checked"));
         Assert.Equal(1, json.AnchorCount("other_instance"));
         Assert.Equal(TestChain.InstanceId, json.Checked.GetProperty("instance_id").GetString());
-        Assert.Equal(2, all.AnchorCount("missing_from_chain"));
-        Assert.Equal(1, all.AnchorCount("log_missing"));
     }
 
     // A file checked on its own is only part of its chain: anchors on the other files are not missing from it.

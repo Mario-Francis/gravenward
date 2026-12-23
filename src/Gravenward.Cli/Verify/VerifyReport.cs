@@ -37,8 +37,11 @@ internal static class VerifyNames
 /// </summary>
 internal sealed record VerifyFinding(string Type, string File, long? Line, long? Seq, string Detail);
 
-/// <summary>An anchor that is a problem, or, for log_missing, the other instance and how many anchors name it.</summary>
-internal sealed record AnchorProblem(string Type, string InstanceId, long? Seq, long Line, int Anchors);
+/// <summary>
+/// An anchor that is a problem, or, for log_missing, the instance with no instance folder and how many anchors name it.
+/// <c>Detail</c> is set for an anchor that another anchor contradicts.
+/// </summary>
+internal sealed record AnchorProblem(string Type, string InstanceId, long? Seq, long Line, int Anchors, string? Detail = null);
 
 /// <summary>Anchors for an instance other than the chain's, and the anchors file line of the first one.</summary>
 internal sealed record OtherInstanceAnchors(string InstanceId, int Anchors, long FirstLine);
@@ -61,7 +64,7 @@ internal sealed record AnchorReport
     /// <summary>Anchors above the point where a chain problem stopped the check.</summary>
     public int NotChecked { get; init; }
 
-    /// <summary>With <c>--all-instances</c>: how many other instances have anchors but no chain here.</summary>
+    /// <summary>Always 0 for one chain: with <c>--all-instances</c>, <see cref="AllInstancesReport"/> counts these.</summary>
     public int LogMissing { get; init; }
 
     /// <summary>The first problems, in anchors file order; <see cref="ProblemCount"/> counts them all.</summary>
@@ -74,6 +77,7 @@ internal sealed record AnchorReport
 
     public int OtherInstanceCount { get; init; }
 
+    /// <summary>Set for an instance folder that <c>--all-instances</c> checked, which is given only its own anchors.</summary>
     public bool AllInstances { get; init; }
 }
 
@@ -107,4 +111,26 @@ internal sealed record VerifyReport
     public AnchorReport? Anchors { get; init; }
 
     public bool HasProblem => Problem is not null || Anchors is { ProblemCount: > 0 };
+}
+
+/// <summary>One instance folder that <c>--all-instances</c> checked: its name in the parent folder, and its chain's report.</summary>
+internal sealed record InstanceFolderReport(string Folder, VerifyReport Report);
+
+/// <summary>
+/// <c>--all-instances</c> (section 7.8): each instance folder's own report, in folder name order, and the instances that
+/// anchors name but no folder holds (log_missing).
+/// </summary>
+internal sealed record AllInstancesReport
+{
+    public required IReadOnlyList<InstanceFolderReport> Instances { get; init; }
+
+    /// <summary>Null without <c>--anchors</c>.</summary>
+    public IReadOnlyList<AnchorProblem>? LogMissing { get; init; }
+
+    /// <summary>All the instances with anchors and no folder; <see cref="LogMissing"/> lists the first ones.</summary>
+    public int LogMissingCount { get; init; }
+
+    public int InstancesWithAProblem => Instances.Count(instance => instance.Report.HasProblem);
+
+    public bool HasProblem => InstancesWithAProblem > 0 || LogMissingCount > 0;
 }
