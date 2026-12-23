@@ -28,7 +28,8 @@ ever writes is `chain_start` at `seq` 0, with a `prev_hash` of 64 zeros (AUD-5).
 
 ## Checking a line
 
-Split the file on LF and check each line, without its LF, in this order. The first check that fails gives the result.
+Split the file on LF and check each line, without its LF, in this order. A whole file ends with LF, so the text after
+the last LF is empty; anything else there is a partly written line (AUD-12). The first check that fails gives the result.
 The names are those the C# line check reports; the last column is the VER-2 problem type.
 
 | Check | Result if it fails | VER-2 type |
@@ -446,7 +447,7 @@ Entry `hash` (SHA-256 of the canonical entry without `hash`): `e96c082f8c5a02634
 
 ### Refused inputs
 
-Each input is refused; no canonical form or hash exists. The reason is the name the C# code reports.
+Each input is refused; no canonical form or hash exists. The reason is the name the C# code reports. Each input has exactly one fault; for input with more than one, only the refusal is defined, not which reason.
 
 | Name | Input | Reason |
 |---|---|---|

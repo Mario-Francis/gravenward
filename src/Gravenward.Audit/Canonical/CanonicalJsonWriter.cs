@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Text;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -63,7 +64,7 @@ internal static class CanonicalJsonWriter
                 WriteString(output, GetString(value));
                 break;
             case JsonValueKind.Number:
-                var error = JsonRules.CheckInteger(Encoding.UTF8.GetBytes(value.GetRawText()), out var integer);
+                var error = JsonRules.CheckInteger(JsonMarshal.GetRawUtf8Value(value), out var integer);
                 if (error != CanonicalJsonError.None)
                 {
                     throw new CanonicalJsonException(error);
@@ -363,16 +364,17 @@ internal static class CanonicalJsonWriter
     }
 
     // System.Text.Json throws InvalidOperationException for a string it cannot decode, such as an unpaired
-    // surrogate escape or invalid UTF-8 in a document that did not come through TryParse.
+    // surrogate escape or invalid UTF-8 in a document that did not come through TryParse. Its inner exception
+    // is dropped because that message can quote input bytes (AUD-11).
     private static string GetString(JsonElement value)
     {
         try
         {
             return value.GetString()!;
         }
-        catch (InvalidOperationException exception)
+        catch (InvalidOperationException)
         {
-            throw new CanonicalJsonException(CanonicalJsonError.InvalidString, exception);
+            throw new CanonicalJsonException(CanonicalJsonError.InvalidString);
         }
     }
 
@@ -382,9 +384,9 @@ internal static class CanonicalJsonWriter
         {
             return property.Name;
         }
-        catch (InvalidOperationException exception)
+        catch (InvalidOperationException)
         {
-            throw new CanonicalJsonException(CanonicalJsonError.InvalidString, exception);
+            throw new CanonicalJsonException(CanonicalJsonError.InvalidString);
         }
     }
 }

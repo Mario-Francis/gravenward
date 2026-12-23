@@ -278,7 +278,7 @@ public sealed class EntryHashTests
     private static List<string> FieldNames() =>
         DecisionEntryNode().Select(member => member.Key).Where(name => name != _hashMember).ToList();
 
-    private static JsonNode? Changed(JsonNode? value) =>
+    private static JsonValue Changed(JsonNode? value) =>
         value is JsonValue number && number.GetValueKind() == JsonValueKind.Number
             ? JsonValue.Create(number.GetValue<long>() + 1)
             : JsonValue.Create("changed");

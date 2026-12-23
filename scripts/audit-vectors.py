@@ -473,7 +473,8 @@ def markdown(data):
     lines.extend([
         "### Refused inputs",
         "",
-        "Each input is refused; no canonical form or hash exists. The reason is the name the C# code reports.",
+        "Each input is refused; no canonical form or hash exists. The reason is the name the C# code reports. "
+        "Each input has exactly one fault; for input with more than one, only the refusal is defined, not which reason.",
         "",
         "| Name | Input | Reason |",
         "|---|---|---|",
