@@ -67,11 +67,55 @@ public static class AuditFolder
     }
 
     /// <summary>
+    /// True for a log file name, as <see cref="TryParseLogFileName"/> takes it, followed by <c>.partial</c>, or by
+    /// <c>.partial.</c> and a number from 2 with no leading zero: the names <see cref="MovePartial"/> gives the copy of a
+    /// partly written line (AUD-12). <paramref name="number"/> is the log file's number.
+    /// </summary>
+    public static bool TryParsePartialFileName(string fileName, out int number)
+    {
+        ArgumentNullException.ThrowIfNull(fileName);
+        number = 0;
+        var logNameLength = _logPrefix.Length + _logDigits + _logSuffix.Length;
+        if (fileName.Length < logNameLength + PartialSuffix.Length
+            || !TryParseLogFileName(fileName[..logNameLength], out var logNumber)
+            || !fileName.AsSpan(logNameLength).StartsWith(PartialSuffix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var rest = fileName.AsSpan(logNameLength + PartialSuffix.Length);
+        if (rest.Length > 0)
+        {
+            // ".2" and on: a dot, then digits with no leading zero.
+            if (rest.Length < 2 || rest[0] != '.' || rest[1] == '0')
+            {
+                return false;
+            }
+
+            foreach (var c in rest[1..])
+            {
+                if (!char.IsAsciiDigit(c))
+                {
+                    return false;
+                }
+            }
+
+            if (rest.Length == 2 && rest[1] == '1')
+            {
+                return false;
+            }
+        }
+
+        number = logNumber;
+        return true;
+    }
+
+    /// <summary>
     /// The full paths of the folder's log files, in number order, never by time (section 7.5). Only names that
     /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, a <c>.partial</c> copy
     /// and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other name are never read as
-    /// logs (section 7.6). The writer finds the highest-numbered file with it; the verify tool (T14) is to list the
-    /// files the same way.
+    /// logs (section 7.6). The writer finds the highest-numbered file with it, and the verify tool lists a folder's files
+    /// with it (VER-1).
     /// </summary>
     public static IReadOnlyList<string> ListLogFiles(string folder)
     {
@@ -190,7 +234,11 @@ public static class AuditFolder
             : AuditFolderInspection.Failed($"{newest} {contents} and the chain cannot continue from the file before it: {previousProblem}");
     }
 
-    internal static bool TryReadInstanceId(string path, out string instanceId)
+    /// <summary>
+    /// Reads an <c>instance_id</c> file: a lowercase UUID followed by LF, and nothing else. The file is opened for
+    /// reading only and may be open elsewhere, as the verify tool needs (VER-5). A missing file throws.
+    /// </summary>
+    public static bool TryReadInstanceId(string path, out string instanceId)
     {
         instanceId = string.Empty;
         using var stream = OpenRead(path);
