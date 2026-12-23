@@ -57,14 +57,21 @@ public static class AuditFolder
         return number >= FirstLogNumber;
     }
 
-    /// <summary>The log file with the highest number, or null when there is none.</summary>
-    internal static string? FindNewestLog(string folder)
+    /// <summary>The log file with the highest number, or null when there is none, and how many log files there are.</summary>
+    internal static string? FindNewestLog(string folder, out int logCount)
     {
         string? newest = null;
         var newestNumber = 0;
+        logCount = 0;
         foreach (var path in Directory.EnumerateFiles(folder, _logPrefix + "*" + _logSuffix))
         {
-            if (TryParseLogFileName(Path.GetFileName(path), out var number) && number > newestNumber)
+            if (!TryParseLogFileName(Path.GetFileName(path), out var number))
+            {
+                continue;
+            }
+
+            logCount++;
+            if (number > newestNumber)
             {
                 newest = path;
                 newestNumber = number;
@@ -75,32 +82,41 @@ public static class AuditFolder
     }
 
     /// <summary>
-    /// Reads what a start needs, after the lock is held: nothing to continue, the chain to continue, or why the folder
-    /// cannot be used. A new chain is never started over files that are already there (proposal 5).
+    /// Reads what a start needs, after the lock is held: nothing there yet, a first start to finish, the chain to
+    /// continue, or why the folder cannot be used. A new chain is never started over log files that are already there
+    /// (section 7.5).
     /// </summary>
     internal static AuditFolderInspection Inspect(string folder)
     {
         var instancePath = Path.Combine(folder, InstanceIdFileName);
         var hasInstanceId = File.Exists(instancePath);
-        var newestLog = FindNewestLog(folder);
-        if (!hasInstanceId && newestLog is null)
-        {
-            return AuditFolderInspection.Empty;
-        }
-
-        if (newestLog is null)
-        {
-            return AuditFolderInspection.Failed($"{instancePath} exists but the folder has no audit log files");
-        }
-
+        var newestLog = FindNewestLog(folder, out var logCount);
         if (!hasInstanceId)
         {
-            return AuditFolderInspection.Failed($"the folder has audit log files but no {InstanceIdFileName} file ({instancePath})");
+            return newestLog is null
+                ? AuditFolderInspection.Empty
+                : AuditFolderInspection.Failed($"the folder has audit log files but no {InstanceIdFileName} file ({instancePath})");
         }
 
         if (!TryReadInstanceId(instancePath, out var instanceId))
         {
             return AuditFolderInspection.Failed($"{instancePath} does not hold a lowercase UUID followed by LF");
+        }
+
+        // Section 7.5, unfinished first start: the first start writes instance_id, then opens the first log file, then
+        // writes chain_start. No log file, or only an empty first one, means it stopped before chain_start, so no entry
+        // and no anchor can exist for this instance_id yet.
+        var firstLog = new FileInfo(Path.Combine(folder, LogFileName(FirstLogNumber)));
+        var firstLogIsEmpty = firstLog.Exists && firstLog.Length == 0;
+        if (newestLog is null || (logCount == 1 && firstLogIsEmpty))
+        {
+            return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog.FullName);
+        }
+
+        // Section 7.5, missing pieces: an empty first log file beside other log files is not an unfinished first start.
+        if (firstLogIsEmpty)
+        {
+            return AuditFolderInspection.Failed($"{firstLog.FullName} is empty but the folder has other audit log files");
         }
 
         return InspectLastLine(newestLog, instanceId);

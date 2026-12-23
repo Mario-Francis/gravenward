@@ -7,7 +7,7 @@ using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
 
-// T11: a folder the writer cannot continue keeps it not ready, with a reason, and is left as it was (proposals 4 and 5;
+// T11: a folder the writer cannot continue keeps it not ready, with a reason, and is left as it was (section 7.5;
 // recovery is T12).
 public sealed class AuditWriterFolderTests : IDisposable
 {
@@ -148,18 +148,8 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Contains("does not hold a lowercase UUID followed by LF", reason, StringComparison.Ordinal);
     }
 
-    // Section 7.5, missing pieces: never a new chain that would hide a deleted log.
-    [Fact]
-    public async Task InstanceIdWithoutLogFilesKeepsTheWriterNotReady()
-    {
-        _folder.WriteText("instance_id", _otherInstanceId + "\n");
-
-        var reason = await FailedStartAsync();
-
-        Assert.Contains("exists but the folder has no audit log files", reason, StringComparison.Ordinal);
-        Assert.Equal("gravenward.lock,instance_id", Joined(_folder.FileNames()));
-    }
-
+    // Section 7.5, missing pieces: never a new chain that would hide a deleted log. An instance_id beside no log file,
+    // or beside only an empty first one, is an unfinished first start instead (AuditWriterStartTests).
     [Fact]
     public async Task LogFilesWithoutInstanceIdKeepTheWriterNotReady()
     {
@@ -172,10 +162,81 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Equal("audit-000001.jsonl,gravenward.lock", Joined(_folder.FileNames()));
     }
 
+    // Without instance_id even an empty first log file is not a first start to finish.
+    [Fact]
+    public async Task EmptyFirstLogFileWithoutInstanceIdKeepsTheWriterNotReady()
+    {
+        _folder.WriteBytes("audit-000001.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("has audit log files but no instance_id file", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,gravenward.lock", Joined(_folder.FileNames()));
+    }
+
+    // A first log file that holds bytes is not an unfinished first start, even when no line in it is complete; T12
+    // recovers a partly written line (AUD-12).
+    [Fact]
+    public async Task InstanceIdWithAFirstLogFileHoldingNoCompleteLineKeepsTheWriterNotReady()
+    {
+        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes("{\"hash\":\"0f8f"));
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("audit-000001.jsonl has no LF", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // Only the first log file can be left empty by an interrupted first start.
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"hash\":\"0f8f")]
+    public async Task InstanceIdWithOnlyTheSecondLogFileKeepsTheWriterNotReady(string contents)
+    {
+        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+        _folder.WriteText("audit-000002.jsonl", contents);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains(contents.Length == 0 ? "audit-000002.jsonl is empty" : "audit-000002.jsonl has no LF", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // An empty first log file beside another log file is not an unfinished first start, even when the other file holds
+    // a chain the writer could continue.
+    [Fact]
+    public async Task InstanceIdWithAnEmptyFirstLogFileAndAnotherLogFileKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.Move("audit-000001.jsonl", "audit-000002.jsonl");
+        _folder.WriteBytes("audit-000001.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("audit-000001.jsonl is empty but the folder has other audit log files", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // An instance_id that cannot be read is never finished as a first start.
+    [Theory]
+    [InlineData("0F8FAD5B-D9CB-469F-A165-70867728950E\n")]
+    [InlineData("0f8fad5b-d9cb-469f-a165-70867728950e")]
+    [InlineData("")]
+    public async Task InstanceIdFileThatIsNotAUuidWithNoLogFileKeepsTheWriterNotReady(string contents)
+    {
+        _folder.WriteText("instance_id", contents);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not hold a lowercase UUID followed by LF", reason, StringComparison.Ordinal);
+        Assert.Equal("gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
     [Fact]
     public async Task FailedWriterRefusesAppendsAndLogsWhy()
     {
-        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+        _folder.WriteText("instance_id", "not a uuid\n");
         await using var writer = await TestWriters.StartAsync(
             TestWriters.Options(_folder.Root, log: _log),
             AuditWriterStatus.Failed);

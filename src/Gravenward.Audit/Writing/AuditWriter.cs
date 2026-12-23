@@ -388,7 +388,15 @@ public sealed class AuditWriter : IAsyncDisposable
 
             if (found.IsEmpty)
             {
-                entries.Add(CreateChain());
+                var firstLog = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
+                entries.Add(StartChain(AuditFolder.CreateInstanceId(_folder), firstLog));
+            }
+            else if (found.IsUnfinishedFirstStart)
+            {
+                var instancePath = Path.Combine(_folder, AuditFolder.InstanceIdFileName);
+                Log($"warning: {instancePath} exists but no audit entry was written yet: "
+                    + "finishing a first start that was interrupted, with the same instance_id (section 7.5)");
+                entries.Add(StartChain(found.InstanceId!, found.LogPath!));
             }
             else
             {
@@ -420,7 +428,8 @@ public sealed class AuditWriter : IAsyncDisposable
 
         if (!await TryWriteBatchAsync())
         {
-            // A first start that fails here leaves instance_id behind (owner decision pending on cleaning it up).
+            // A first start that fails here leaves instance_id and perhaps an empty first log file, which the next start
+            // finishes (section 7.5); part of a line written is left for T12's recovery (AUD-12).
             return false;
         }
 
@@ -429,11 +438,13 @@ public sealed class AuditWriter : IAsyncDisposable
         return true;
     }
 
-    // The first start in an empty folder (section 7.5): a new instance_id, and chain_start as the first entry.
-    private JsonObject CreateChain()
+    // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
+    // entry, in the first log file. instance_id is written before the log file is opened, so a crash in between leaves
+    // a first start that the next start finishes.
+    private JsonObject StartChain(string instanceId, string logPath)
     {
-        _instanceId = AuditFolder.CreateInstanceId(_folder);
-        _logPath = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
+        _instanceId = instanceId;
+        _logPath = logPath;
         _nextSeq = 0;
         _prevHash = EntryHash.ZeroHash;
         return new JsonObject { [AuditFields.Type] = AuditFields.ChainStart };

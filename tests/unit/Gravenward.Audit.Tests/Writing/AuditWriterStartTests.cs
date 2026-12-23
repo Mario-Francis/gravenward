@@ -9,6 +9,8 @@ namespace Gravenward.Audit.Tests.Writing;
 // T11: the first start and every restart (AUD-5, AUD-6), and the fields the writer adds (section 7.2, AUD-14).
 public sealed class AuditWriterStartTests : IDisposable
 {
+    private const string _unfinishedInstanceId = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
     private readonly TestAuditFolder _folder = new();
 
     public void Dispose()
@@ -84,6 +86,24 @@ public sealed class AuditWriterStartTests : IDisposable
         Assert.Equal("chain_start,gateway_start,test,test,test,gateway_start,test", Types(entries));
         Assert.Equal(5L, Number(entries[5], "seq"));
         Assert.Equal(Text(entries[4], "hash"), Text(entries[5], "prev_hash"));
+    }
+
+    // Section 7.5, unfinished first start: a first start stopped after it wrote instance_id and before chain_start.
+    [Fact]
+    public async Task InstanceIdWithNoLogFileFinishesTheFirstStartWithTheSameInstanceId()
+    {
+        _folder.WriteText("instance_id", _unfinishedInstanceId + "\n");
+
+        await FinishesTheFirstStartAsync();
+    }
+
+    [Fact]
+    public async Task InstanceIdWithAnEmptyFirstLogFileFinishesTheFirstStartWithTheSameInstanceId()
+    {
+        _folder.WriteText("instance_id", _unfinishedInstanceId + "\n");
+        _folder.WriteBytes("audit-000001.jsonl", []);
+
+        await FinishesTheFirstStartAsync();
     }
 
     [Theory]
@@ -203,4 +223,42 @@ public sealed class AuditWriterStartTests : IDisposable
     }
 
     private static IEnumerable<string> Names(JsonObject entry) => entry.Select(member => member.Key).Order(StringComparer.Ordinal);
+
+    // The start keeps instance_id, writes chain_start at seq 0 and then gateway_start, and logs one warning; the next
+    // start is an ordinary restart with no warning.
+    private async Task FinishesTheFirstStartAsync()
+    {
+        using (var log = new TestLog())
+        {
+            await using (var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, log: log)))
+            {
+                Assert.True(writer.State.IsReady);
+            }
+
+            var warning = Assert.Single(log.Lines);
+            Assert.StartsWith("gravenward: audit: warning: ", warning, StringComparison.Ordinal);
+            Assert.Contains(_folder.InstanceIdPath, warning, StringComparison.Ordinal);
+            Assert.Contains("finishing a first start that was interrupted, with the same instance_id", warning, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(_unfinishedInstanceId + "\n", _folder.ReadText("instance_id"));
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+        var entries = ReadChain(_folder.FirstLogPath);
+        Assert.Equal("chain_start,gateway_start", Types(entries));
+        Assert.Equal(0L, Number(entries[0], "seq"));
+        Assert.Equal(EntryHash.ZeroHash, Text(entries[0], "prev_hash"));
+        Assert.Equal(_unfinishedInstanceId, Text(entries[0], "instance_id"));
+        Assert.Equal(_unfinishedInstanceId, Text(entries[1], "instance_id"));
+
+        using (var log = new TestLog())
+        {
+            await using (await TestWriters.StartAsync(TestWriters.Options(_folder.Root, log: log)))
+            {
+            }
+
+            Assert.Empty(log.Lines);
+        }
+
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+    }
 }
