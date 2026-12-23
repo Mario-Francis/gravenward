@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 14, December 2026 |
+| Status | Draft 15, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -382,7 +382,8 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Start entries.** `chain_start` holds only the common fields (section 7.2). `gateway_start` adds `version`, `commit` and `build_date` (OPS-5) beside `policy_hash`, and `allow_http_issuers: true` only when that setting is on (IDN-12); otherwise the field is left out (section 7.3).
 - **Lock.** The gateway holds an exclusive operating-system lock on `gravenward.lock` for its whole run; the system releases it if the process dies. A process that cannot get the lock retries every second and stays not ready (AUD-13). T21 must test whether the lock holds across hosts on an Azure Files mount; if it does not, the docs must say so, and DEP-2's single replica is then the only protection.
 - **Restart.** An empty folder starts a new chain. Otherwise the gateway continues from the last line of the highest-numbered file, after checking that the line passes the section 7.3 checks and has the same `instance_id`. If it does not, the gateway stays not ready and logs why (T12 adds recovery of a partly written last line, AUD-12).
-- **Missing pieces.** If `instance_id` exists without log files, or log files exist without `instance_id`, the gateway stays not ready and logs why, rather than silently starting a new chain that would hide a deleted log. The docs explain how an operator deliberately starts a new chain by moving the folder's contents aside.
+- **Missing pieces.** If log files exist without `instance_id`, or `instance_id` exists beside any log file other than an empty first one, the gateway stays not ready and logs why, rather than silently starting a new chain that would hide a deleted log. The docs explain how an operator deliberately starts a new chain by moving the folder's contents aside.
+- **Unfinished first start.** If `instance_id` exists and there is either no log file or only an `audit-000001.jsonl` of 0 bytes, a first start was interrupted before `chain_start` was written. The gateway finishes it: it keeps the existing `instance_id`, writes `chain_start` at `seq` 0, and logs a warning. This is safe because no entry, and so no anchor, can exist for that `instance_id` yet; a log that held entries and was emptied later is still caught by its anchors (VER-3). Deleted logs are detected by anchors, not by these folder rules.
 - **Queue.** The writer's queue holds at most 10,000 entries. A full queue counts as "cannot write" under AUD-9: the request gets 503 `audit_unavailable` and readiness turns false. Readiness turns true again on its own once the writer has written successfully and the queue is below half full.
 
 ---
