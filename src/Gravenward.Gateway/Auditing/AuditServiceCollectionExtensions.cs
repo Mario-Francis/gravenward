@@ -28,6 +28,7 @@ internal static class AuditServiceCollectionExtensions
                 BuildInfo.BuildDate,
                 policy.Sha256,
                 settings.AllowHttpIssuers),
+            RotateMegabytes = settings.AuditRotateMegabytes,
             TimeProvider = provider.GetRequiredService<TimeProvider>(),
             Log = Console.Error,
         }));

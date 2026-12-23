@@ -2,7 +2,10 @@ namespace Gravenward.Audit.Writing;
 
 public enum AuditAppendStatus
 {
-    /// <summary>The line was written to the open file (and flushed to the operating system).</summary>
+    /// <summary>
+    /// The line was written to the open file and flushed to the operating system. It is forced to disk within about a
+    /// second (AUD-10); <see cref="AuditWriter.LastSynced"/> says how far that has got.
+    /// </summary>
     Written,
 
     /// <summary>
@@ -14,7 +17,11 @@ public enum AuditAppendStatus
     /// <summary>The writer is not ready yet, for example while it waits for the lock.</summary>
     NotReady,
 
-    /// <summary>The writer has failed (AUD-9); nothing is written any more.</summary>
+    /// <summary>
+    /// The writer cannot write (AUD-9): it is <see cref="AuditWriterStatus.Faulted"/> and trying again, or
+    /// <see cref="AuditWriterStatus.Failed"/>. An entry that was being written when a write failed may still be in the
+    /// log, as its last complete line: the writer never removes a complete line (AUD-2).
+    /// </summary>
     Failed,
 
     /// <summary>The writer has been disposed.</summary>

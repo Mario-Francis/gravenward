@@ -4,7 +4,8 @@ using Gravenward.Audit.Writing;
 
 namespace Gravenward.Audit.Tests.Writing;
 
-// T11: a restart reads only the end of the newest log file, backwards in 4096-byte pieces (proposal 4).
+// T11: a restart reads only the end of the newest log file, backwards in 4096-byte pieces (proposal 4). T12: and how many
+// bytes of a partly written line follow the last LF (AUD-12).
 public sealed class LastLineTests : IDisposable
 {
     private readonly TestAuditFolder _folder = new();
@@ -28,9 +29,12 @@ public sealed class LastLineTests : IDisposable
         var last = new string('b', length);
         _folder.WriteText("log", "aaa\n" + last + "\n");
 
-        Assert.Equal(LastLineStatus.Ok, AuditFolder.ReadLastLine(_folder.PathOf("log"), out var line));
+        var tail = AuditFolder.ReadTail(_folder.PathOf("log"));
 
-        Assert.Equal(last, Encoding.UTF8.GetString(line));
+        Assert.Equal(LastLineStatus.Ok, tail.Status);
+        Assert.Equal(last, Encoding.UTF8.GetString(tail.LastLine));
+        Assert.Equal(0, tail.PartialBytes);
+        Assert.Equal(tail.Length, tail.CompleteLength);
     }
 
     [Theory]
@@ -42,19 +46,53 @@ public sealed class LastLineTests : IDisposable
         var only = new string('c', length);
         _folder.WriteText("log", only + "\n");
 
-        Assert.Equal(LastLineStatus.Ok, AuditFolder.ReadLastLine(_folder.PathOf("log"), out var line));
+        var tail = AuditFolder.ReadTail(_folder.PathOf("log"));
 
-        Assert.Equal(only, Encoding.UTF8.GetString(line));
+        Assert.Equal(LastLineStatus.Ok, tail.Status);
+        Assert.Equal(only, Encoding.UTF8.GetString(tail.LastLine));
     }
 
     [Fact]
-    public void EmptyAndUnterminatedFilesAreReported()
+    public void EmptyFileHasNoCompleteLine()
     {
         _folder.WriteText("empty", string.Empty);
-        _folder.WriteText("unterminated", "aaa\nbbb");
 
-        Assert.Equal(LastLineStatus.EmptyFile, AuditFolder.ReadLastLine(_folder.PathOf("empty"), out _));
-        Assert.Equal(LastLineStatus.Unterminated, AuditFolder.ReadLastLine(_folder.PathOf("unterminated"), out _));
+        var tail = AuditFolder.ReadTail(_folder.PathOf("empty"));
+
+        Assert.Equal(new LogTail(LastLineStatus.NoCompleteLine, 0, 0, tail.LastLine), tail);
+        Assert.Empty(tail.LastLine);
+    }
+
+    // The bytes after the last LF are a partly written line; the last complete line is the one before them.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4095)]
+    [InlineData(4096)]
+    [InlineData(10_000)]
+    public void PartlyWrittenLineAfterTheLastLfIsCounted(int partial)
+    {
+        _folder.WriteText("log", "aaa\nbbb\n" + new string('p', partial));
+
+        var tail = AuditFolder.ReadTail(_folder.PathOf("log"));
+
+        Assert.Equal(LastLineStatus.Ok, tail.Status);
+        Assert.Equal("bbb", Encoding.UTF8.GetString(tail.LastLine));
+        Assert.Equal(8, tail.CompleteLength);
+        Assert.Equal(partial, tail.PartialBytes);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5000)]
+    public void FileHoldingOnlyPartOfALineHasNoCompleteLine(int partial)
+    {
+        _folder.WriteText("log", new string('p', partial));
+
+        var tail = AuditFolder.ReadTail(_folder.PathOf("log"));
+
+        Assert.Equal(LastLineStatus.NoCompleteLine, tail.Status);
+        Assert.Equal(0, tail.CompleteLength);
+        Assert.Equal(partial, tail.PartialBytes);
     }
 
     [Fact]
@@ -63,8 +101,24 @@ public sealed class LastLineTests : IDisposable
         _folder.WriteText("at-limit", "aaa\n" + new string('d', AuditWriter.MaxLineBytes) + "\n");
         _folder.WriteText("over-limit", "aaa\n" + new string('d', AuditWriter.MaxLineBytes + 1) + "\n");
 
-        Assert.Equal(LastLineStatus.Ok, AuditFolder.ReadLastLine(_folder.PathOf("at-limit"), out var line));
-        Assert.Equal(AuditWriter.MaxLineBytes, line.Length);
-        Assert.Equal(LastLineStatus.TooLong, AuditFolder.ReadLastLine(_folder.PathOf("over-limit"), out _));
+        var atLimit = AuditFolder.ReadTail(_folder.PathOf("at-limit"));
+        Assert.Equal(LastLineStatus.Ok, atLimit.Status);
+        Assert.Equal(AuditWriter.MaxLineBytes, atLimit.LastLine.Length);
+        Assert.Equal(LastLineStatus.TooLong, AuditFolder.ReadTail(_folder.PathOf("over-limit")).Status);
+    }
+
+    // A partly written line is never longer than a whole line can be.
+    [Fact]
+    public void PartAtTheLimitIsCountedAndOneByteMoreIsTooLong()
+    {
+        _folder.WriteText("at-limit", "aaa\n" + new string('p', AuditWriter.MaxLineBytes));
+        _folder.WriteText("over-limit", "aaa\n" + new string('p', AuditWriter.MaxLineBytes + 1));
+        _folder.WriteText("alone-over-limit", new string('p', AuditWriter.MaxLineBytes + 1));
+
+        var atLimit = AuditFolder.ReadTail(_folder.PathOf("at-limit"));
+        Assert.Equal(LastLineStatus.Ok, atLimit.Status);
+        Assert.Equal(AuditWriter.MaxLineBytes, atLimit.PartialBytes);
+        Assert.Equal(LastLineStatus.PartialTooLong, AuditFolder.ReadTail(_folder.PathOf("over-limit")).Status);
+        Assert.Equal(LastLineStatus.PartialTooLong, AuditFolder.ReadTail(_folder.PathOf("alone-over-limit")).Status);
     }
 }

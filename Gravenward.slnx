@@ -16,6 +16,9 @@
     <Project Path="tests/integration/LegacyPermits.Tests/LegacyPermits.Tests.csproj" />
     <Project Path="tests/integration/LegacyRecords.Tests/LegacyRecords.Tests.csproj" />
   </Folder>
+  <Folder Name="/tests/tools/">
+    <Project Path="tests/tools/Gravenward.AuditStress/Gravenward.AuditStress.csproj" />
+  </Folder>
   <Folder Name="/tests/unit/">
     <Project Path="tests/unit/Gravenward.Audit.Tests/Gravenward.Audit.Tests.csproj" />
     <Project Path="tests/unit/Gravenward.Cli.Tests/Gravenward.Cli.Tests.csproj" />

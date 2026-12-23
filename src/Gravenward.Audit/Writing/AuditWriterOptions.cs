@@ -7,11 +7,18 @@ public sealed class AuditWriterOptions
 
     public required AuditGatewayStart GatewayStart { get; init; }
 
-    /// <summary>The UTC clock for <c>ts</c> (AUD-14) and the lock retry.</summary>
+    /// <summary>
+    /// The rotation size (<c>GRAVENWARD_AUDIT_ROTATE_MB</c>, AUD-7) in mebibytes of 1,048,576 bytes, from 1 to
+    /// <see cref="AuditWriter.MaxRotateMegabytes"/>.
+    /// </summary>
+    public int RotateMegabytes { get; init; } = AuditWriter.DefaultRotateMegabytes;
+
+    /// <summary>The UTC clock for <c>ts</c> (AUD-14), and the timers for the lock retry, syncs and write checks.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>
-    /// Operating log lines (not the audit log): lock waits and why the writer is not ready. Never entry contents.
+    /// Operating log lines (not the audit log): lock waits, recovery, rotation and why the writer is not ready. Never
+    /// entry contents.
     /// </summary>
     public TextWriter Log { get; init; } = TextWriter.Null;
 
@@ -23,6 +30,18 @@ public sealed class AuditWriterOptions
     /// <summary>The most queued entries written in one write.</summary>
     internal int MaxBatchEntries { get; init; } = AuditWriter.DefaultMaxBatchEntries;
 
+    /// <summary>The rotation size in bytes, in place of <see cref="RotateMegabytes"/>; null uses that.</summary>
+    internal long? RotateBytes { get; init; }
+
+    /// <summary>How long after a fault the writer tries to recover (proposal 6).</summary>
+    internal TimeSpan RetryInterval { get; init; } = AuditWriter.DefaultRetryInterval;
+
+    /// <summary>How often the writer checks that it can create a file in the folder (OPS-2).</summary>
+    internal TimeSpan WriteCheckInterval { get; init; } = AuditWriter.DefaultWriteCheckInterval;
+
+    /// <summary>How long <see cref="AuditWriter.DisposeAsync"/> waits for the background task to finish.</summary>
+    internal TimeSpan StopTimeout { get; init; } = AuditWriter.DefaultStopTimeout;
+
     /// <summary>Opens a log file for appending; null opens the real file.</summary>
     internal Func<string, Stream>? OpenLog { get; init; }
 
@@ -31,4 +50,13 @@ public sealed class AuditWriterOptions
     /// real exclusive lock.
     /// </summary>
     internal Func<string, FileStream>? OpenLock { get; init; }
+
+    /// <summary>Checks that the folder is writable and throws if not; null creates, syncs and deletes a file there.</summary>
+    internal Action<string>? CheckWritable { get; init; }
+
+    /// <summary>
+    /// Forces a folder's entries to disk after a file is created or cut there, and returns why it could not, or null;
+    /// null uses <see cref="AuditFolder.SyncDirectory"/>.
+    /// </summary>
+    internal Func<string, string?>? SyncFolder { get; init; }
 }

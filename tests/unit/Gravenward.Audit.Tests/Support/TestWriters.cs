@@ -11,7 +11,8 @@ internal static class TestWriters
 
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
-    // The lock retry is short so tests that wait for a lock run fast.
+    // The lock retry is short so tests that wait for a lock run fast. The retry after a fault, the write check and the
+    // stop timeout keep the writer's own values unless a test sets them.
     public static AuditWriterOptions Options(
         string folder,
         TimeProvider? time = null,
@@ -20,7 +21,13 @@ internal static class TestWriters
         int queueCapacity = AuditWriter.QueueCapacity,
         Func<string, Stream>? openLog = null,
         int maxBatchEntries = AuditWriter.DefaultMaxBatchEntries,
-        Func<string, FileStream>? openLock = null) => new()
+        Func<string, FileStream>? openLock = null,
+        long? rotateBytes = null,
+        TimeSpan? retryInterval = null,
+        TimeSpan? writeCheckInterval = null,
+        TimeSpan? stopTimeout = null,
+        Action<string>? checkWritable = null,
+        Func<string, string?>? syncFolder = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -31,6 +38,12 @@ internal static class TestWriters
             OpenLog = openLog,
             MaxBatchEntries = maxBatchEntries,
             OpenLock = openLock,
+            RotateBytes = rotateBytes,
+            RetryInterval = retryInterval ?? AuditWriter.DefaultRetryInterval,
+            WriteCheckInterval = writeCheckInterval ?? AuditWriter.DefaultWriteCheckInterval,
+            StopTimeout = stopTimeout ?? AuditWriter.DefaultStopTimeout,
+            CheckWritable = checkWritable,
+            SyncFolder = syncFolder,
         };
 
     /// <summary>
@@ -55,8 +68,19 @@ internal static class TestWriters
     }
 
     /// <summary>Starts a writer on <paramref name="folder"/>, waits until it is ready, and disposes it.</summary>
-    public static async Task RunOnceAsync(string folder)
+    public static async Task RunOnceAsync(string folder, long? rotateBytes = null)
     {
-        await using var writer = await StartAsync(Options(folder));
+        await using var writer = await StartAsync(Options(folder, rotateBytes: rotateBytes));
+    }
+
+    /// <summary>Waits in real time until <paramref name="condition"/> holds, or fails after <see cref="Timeout"/>.</summary>
+    public static async Task WaitForAsync(Func<bool> condition, Func<string> describe)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"timed out: {describe()}");
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
     }
 }
