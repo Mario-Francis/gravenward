@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 15, December 2026 |
+| Status | Draft 16, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -168,7 +168,7 @@ Inside the gateway, in this order:
 |---|---|---|
 | VER-1 | `gravenward verify` checks one file, a folder of rotated files, or an instance's whole chain. | Runs on test logs. |
 | VER-2 | Reports OK, or the first problem with file, line, `seq`, and type: changed entry, missing entry, reordered entry, bad JSON, or break between files. | Each tamper case in TST-5. |
-| VER-3 | Compares the chain with anchors from an export file (JSON Lines, as produced by the documented `az monitor log-analytics query` command or any OTLP backend export). Reports: matching anchors; anchors whose hash differs from the chain; anchored `seq` numbers missing from the chain (log cut short or replaced); and anchors for an instance ID with no chain present (log missing). | Delete the last 100 entries after an anchor: truncation reported. |
+| VER-3 | Compares the chain with anchors from an export file (JSON Lines, as produced by the documented `az monitor log-analytics query` command or any OTLP backend export). Reports: matching anchors; anchors whose hash differs from the chain; anchored `seq` numbers missing from the chain (log cut short or replaced); and anchors for an instance ID with no chain present (log missing). Anchors for seq numbers below the first entry present are reported as outside the retained log, not as missing, because older files may have been removed for retention. | Delete the last 100 entries after an anchor: truncation reported. Remove the oldest file: its anchors are reported as outside the retained log, and the rest verifies. |
 | VER-4 | Exit codes: 0 OK, 1 problem found, 2 usage or input error. `--json` output available. | CI checks. |
 | VER-5 | Works without the gateway running and never changes the files it checks. | File hashes unchanged. |
 
@@ -382,7 +382,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Start entries.** `chain_start` holds only the common fields (section 7.2). `gateway_start` adds `version`, `commit` and `build_date` (OPS-5) beside `policy_hash`, and `allow_http_issuers: true` only when that setting is on (IDN-12); otherwise the field is left out (section 7.3).
 - **Lock.** The gateway holds an exclusive operating-system lock on `gravenward.lock` for its whole run; the system releases it if the process dies. A process that cannot get the lock retries every second and stays not ready (AUD-13). T21 must test whether the lock holds across hosts on an Azure Files mount; if it does not, the docs must say so, and DEP-2's single replica is then the only protection.
 - **Restart.** An empty folder starts a new chain. Otherwise the gateway continues from the last line of the highest-numbered file, after checking that the line passes the section 7.3 checks and has the same `instance_id`. If it does not, the gateway stays not ready and logs why (T12 adds recovery of a partly written last line, AUD-12).
-- **Missing pieces.** If log files exist without `instance_id`, or `instance_id` exists beside any log file other than an empty first one, the gateway stays not ready and logs why, rather than silently starting a new chain that would hide a deleted log. The docs explain how an operator deliberately starts a new chain by moving the folder's contents aside.
+- **Missing pieces.** If log files exist without `instance_id`, the gateway stays not ready and logs why. When `instance_id` and log files both exist, the Restart rules apply to the highest-numbered file only: lower-numbered files may have been archived or deleted by the operator for retention (section 3.2), and a gap or a missing file is reported by the verify tool, not at startup. Apart from the unfinished first start below, if the highest-numbered file is empty or its last line is incomplete, the gateway stays not ready and logs why (T12 adds recovery). Deleted logs are detected by anchors (VER-3). The docs explain how an operator deliberately starts a new chain by moving the folder's contents aside.
 - **Unfinished first start.** If `instance_id` exists and there is either no log file or only an `audit-000001.jsonl` of 0 bytes, a first start was interrupted before `chain_start` was written. The gateway finishes it: it keeps the existing `instance_id`, writes `chain_start` at `seq` 0, and logs a warning. This is safe because no entry, and so no anchor, can exist for that `instance_id` yet; a log that held entries and was emptied later is still caught by its anchors (VER-3). Deleted logs are detected by anchors, not by these folder rules.
 - **Queue.** The writer's queue holds at most 10,000 entries. A full queue counts as "cannot write" under AUD-9: the request gets 503 `audit_unavailable` and readiness turns false. Readiness turns true again on its own once the writer has written successfully and the queue is below half full.
 
