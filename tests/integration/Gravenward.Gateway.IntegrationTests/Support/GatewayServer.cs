@@ -67,30 +67,41 @@ internal sealed class GatewayServer : IAsyncDisposable
         bool allowHttpIssuers = false)
     {
         var policy = PolicyLoader.Parse(policyYaml, "integration-policy.yaml");
-        var ownAudit = auditDirectory is null ? new TempAuditFolder() : null;
-        var audit = auditDirectory ?? ownAudit!.Folder;
         for (var attempt = 1; ; attempt++)
         {
+            // A start that fails on a port may already have written its start entries, so a folder of the server's own
+            // is new for each attempt. A folder the caller gives is kept: its tests count entries from before the start.
+            var ownAudit = auditDirectory is null ? new TempAuditFolder() : null;
+            var audit = auditDirectory ?? ownAudit!.Folder;
             var (mainPort, healthPort) = FreeLoopbackPorts();
-            var settings = new GatewaySettings(
-                GatewaySettings.DefaultClockSkewSeconds,
-                allowHttpIssuers,
-                new IPEndPoint(IPAddress.Loopback, mainPort),
-                new IPEndPoint(IPAddress.Loopback, healthPort),
-                trustedProxies ?? [],
-                audit);
             var outcomes = new RecordingOutcomes();
-            var app = GatewayHost.Build(policy, settings, services =>
+            WebApplication app;
+            try
             {
-                if (identity is not null)
+                var settings = new GatewaySettings(
+                    GatewaySettings.DefaultClockSkewSeconds,
+                    allowHttpIssuers,
+                    new IPEndPoint(IPAddress.Loopback, mainPort),
+                    new IPEndPoint(IPAddress.Loopback, healthPort),
+                    trustedProxies ?? [],
+                    audit);
+                app = GatewayHost.Build(policy, settings, services =>
                 {
-                    IssuerDocumentRetrieverFactory retrievers = _ => identity.Provider;
-                    services.AddSingleton(retrievers);
-                }
+                    if (identity is not null)
+                    {
+                        IssuerDocumentRetrieverFactory retrievers = _ => identity.Provider;
+                        services.AddSingleton(retrievers);
+                    }
 
-                services.AddSingleton<IRequestOutcomeSink>(outcomes);
-                configureServices?.Invoke(services);
-            });
+                    services.AddSingleton<IRequestOutcomeSink>(outcomes);
+                    configureServices?.Invoke(services);
+                });
+            }
+            catch
+            {
+                ownAudit?.Dispose();
+                throw;
+            }
 
             try
             {
@@ -100,6 +111,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             {
                 // Another process took one of the ports between choosing and binding it.
                 await app.DisposeAsync();
+                ownAudit?.Dispose();
                 continue;
             }
             catch
@@ -112,7 +124,15 @@ internal sealed class GatewayServer : IAsyncDisposable
             var server = new GatewayServer(app, mainPort, healthPort, outcomes, audit, ownAudit);
             if (waitUntilReady)
             {
-                await server.WaitUntilIssuersLoadedAsync(cancellationToken);
+                try
+                {
+                    await server.WaitUntilIssuersLoadedAsync(cancellationToken);
+                }
+                catch
+                {
+                    await server.DisposeAsync();
+                    throw;
+                }
             }
 
             return server;

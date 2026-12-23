@@ -11,6 +11,7 @@ internal sealed class ControlledStream : Stream
     private readonly Lock _gate = new();
     private TaskCompletionSource _open = Opened();
     private TaskCompletionSource _waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly List<int> _linesPerWrite = [];
     private volatile Exception? _fault;
 
     public ControlledStream(string path)
@@ -38,6 +39,18 @@ internal sealed class ControlledStream : Stream
             lock (_gate)
             {
                 return _waiting.Task;
+            }
+        }
+    }
+
+    /// <summary>How many lines each write that reached the file held, in order.</summary>
+    public IReadOnlyList<int> LinesPerWrite
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _linesPerWrite];
             }
         }
     }
@@ -104,6 +117,10 @@ internal sealed class ControlledStream : Stream
         }
 
         await _inner.WriteAsync(buffer, cancellationToken);
+        lock (_gate)
+        {
+            _linesPerWrite.Add(buffer.Span.Count((byte)'\n'));
+        }
     }
 
     public override void Write(byte[] buffer, int offset, int count)

@@ -127,6 +127,23 @@ public sealed class AuditWriterStartTests : IDisposable
         Assert.Equal(2, time.Reads - readsAtStart);
     }
 
+    // Only DisposeAsync stops the writer: a cancellation from anywhere else while starting fails it.
+    [Fact]
+    public async Task OperationCanceledWhileStartingFailsTheWriter()
+    {
+        var time = new ManualTime();
+        time.FailAfter(0, new OperationCanceledException());
+
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, time), AuditWriterStatus.Failed);
+
+        Assert.Equal("the audit writer stopped on an unexpected OperationCanceledException", writer.State.Reason);
+        Assert.False(writer.State.IsReady);
+        Assert.Equal(
+            AuditAppendResult.NotWritten(AuditAppendStatus.Failed),
+            await writer.AppendAsync(new JsonObject { ["type"] = "test" }, TestContext.Current.CancellationToken));
+        Assert.True(!File.Exists(_folder.FirstLogPath) || new FileInfo(_folder.FirstLogPath).Length == 0, "an entry was written");
+    }
+
     [Fact]
     public async Task NewestLogFileIsChosenByNumber()
     {

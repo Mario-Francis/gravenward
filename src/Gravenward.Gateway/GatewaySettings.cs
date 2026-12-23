@@ -216,12 +216,18 @@ internal sealed class GatewaySettings
         throw new GatewaySettingsException($"{AllowHttpIssuersVariable} must be true or false (got '{value}')");
     }
 
-    // Any path is accepted; a relative one is resolved against the working folder.
+    // Any path is accepted; a relative one is resolved against the working folder. Whitespace at either end is refused
+    // rather than trimmed or kept: it is almost always a quoting slip, and kept it would name another folder.
     private static string ReadAuditDirectory(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
             return DefaultAuditDirectory;
+        }
+
+        if (char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]))
+        {
+            throw new GatewaySettingsException($"{AuditDirectoryVariable} must not start or end with whitespace (got '{value}')");
         }
 
         try

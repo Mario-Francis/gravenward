@@ -277,6 +277,90 @@ public sealed class AuditWriterAppendTests : IDisposable
         Assert.DoesNotContain("secret-subject", line, StringComparison.Ordinal);
     }
 
+    // Only DisposeAsync stops the writer: a cancellation from anywhere else is a write failure like any other.
+    [Fact]
+    public async Task WriteThatThrowsOperationCanceledFailsTheWriter()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ControlledStream? log = null;
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, openLog: path => log = new ControlledStream(path)));
+
+        log!.Fault = new OperationCanceledException();
+        var failed = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken)
+            .AsTask()
+            .WaitAsync(TestWriters.Timeout, cancellationToken);
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), failed);
+        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.Equal($"cannot write to {_folder.FirstLogPath}: OperationCanceledException", writer.State.Reason);
+        Assert.Equal(
+            AuditAppendResult.NotWritten(AuditAppendStatus.Failed),
+            await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken));
+    }
+
+    // A fault the loop does not expect still answers every entry in hand: here one entry is in the batch being built
+    // (not yet written), the next is being formatted when the clock throws, and one more is still queued.
+    [Fact]
+    public async Task UnexpectedFaultInTheWriteLoopAnswersEveryEntryAndFailsTheWriter()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var time = new ManualTime();
+        ControlledStream? log = null;
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, time, openLog: path => log = new ControlledStream(path)));
+
+        Task<AuditAppendResult> Append(string type) =>
+            writer.AppendAsync(new JsonObject { ["type"] = type }, cancellationToken).AsTask();
+
+        log!.Hold();
+        var first = Append("first");
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Task<AuditAppendResult>[] after = [Append("second"), Append("third"), Append("fourth")];
+        time.FailAfter(1, new InvalidOperationException("The clock is broken."));
+        log.Release();
+
+        Assert.True((await first.WaitAsync(TestWriters.Timeout, cancellationToken)).IsWritten);
+        foreach (var pending in after)
+        {
+            Assert.Equal(
+                AuditAppendResult.NotWritten(AuditAppendStatus.Failed),
+                await pending.WaitAsync(TestWriters.Timeout, cancellationToken));
+        }
+
+        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
+        Assert.Equal("the audit writer stopped on an unexpected InvalidOperationException", writer.State.Reason);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await Append("later"));
+        Assert.Equal("chain_start,gateway_start,first", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    // A batch stops taking entries once 1 MiB of lines is buffered, but always takes one.
+    [Fact]
+    public async Task BatchStopsTakingEntriesAfterOneMebibyte()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ControlledStream? log = null;
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root, openLog: path => log = new ControlledStream(path)));
+        var text = new string('x', 600_000);
+
+        log!.Hold();
+        var first = writer.AppendAsync(new JsonObject { ["type"] = "first" }, cancellationToken).AsTask();
+        await log.WriteWaiting.WaitAsync(TestWriters.Timeout, cancellationToken);
+        var big = Enumerable.Range(0, 3)
+            .Select(_ => writer.AppendAsync(new JsonObject { ["type"] = "big", ["text"] = text }, cancellationToken).AsTask())
+            .ToArray();
+        log.Release();
+
+        Assert.True((await first).IsWritten);
+        foreach (var pending in big)
+        {
+            Assert.True((await pending).IsWritten);
+        }
+
+        // The start entries, first, then two big lines (over 1 MiB together), then the third.
+        Assert.Equal("2,1,2,1", string.Join(",", log.LinesPerWrite));
+        Assert.Equal("chain_start,gateway_start,first,big,big,big", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
     [Fact]
     public async Task AppendBeforeTheWriterIsReadyIsNotWritten()
     {

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
@@ -58,7 +59,7 @@ public sealed class AuditLockTests : IDisposable
             Assert.False(second.Started.IsCompleted);
             var waiting = Assert.Single(log.Lines);
             Assert.Equal(
-                $"gravenward: audit: another process holds the lock on {_folder.LockPath}; not ready until it is released (AUD-13)",
+                $"gravenward: audit: the audit lock on {_folder.LockPath} is held elsewhere; not ready until it is released (AUD-13)",
                 waiting);
             Assert.Equal(
                 AuditAppendResult.NotWritten(AuditAppendStatus.NotReady),
@@ -96,6 +97,97 @@ public sealed class AuditLockTests : IDisposable
         Assert.Equal(2, ReadChain(_folder.FirstLogPath).Count);
     }
 
+    // AUD-13 fails closed: where a second open of the lock file is not refused, the lock protects nothing, so the writer
+    // does not start. The opener stands in for a file system that ignores flock, or DOTNET_SYSTEM_IO_DISABLEFILELOCKING.
+    [Fact]
+    public async Task LockThatIsNotEnforcedFailsTheWriter()
+    {
+        using var log = new TestLog();
+        static FileStream Unenforced(string path) => new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, log: log, openLock: Unenforced),
+            AuditWriterStatus.Failed);
+
+        Assert.Equal($"the file system does not enforce the audit lock on {_folder.LockPath} (AUD-13)", writer.State.Reason);
+        Assert.False(writer.State.IsReady);
+        Assert.Equal($"gravenward: audit: not ready: {writer.State.Reason}", Assert.Single(log.Lines));
+        Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
+    }
+
+    [Fact]
+    public async Task LockCheckThatCannotOpenTheFileFailsTheWriter()
+    {
+        var opens = 0;
+        FileStream SecondOpenDenied(string path) =>
+            Interlocked.Increment(ref opens) == 1 ? AuditLock.Open(path) : throw new UnauthorizedAccessException("Access to the path is denied.");
+
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, openLock: SecondOpenDenied),
+            AuditWriterStatus.Failed);
+
+        Assert.Equal($"cannot check the lock on {_folder.LockPath}: Access to the path is denied.", writer.State.Reason);
+        Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
+    }
+
+    // A writer disposed just as it takes the lock lets the lock go and writes nothing.
+    [Fact]
+    public async Task DisposeAsTheLockIsTakenWritesNothingAndReleasesTheLock()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        AuditWriter? writer = null;
+        Task? disposing = null;
+        FileStream OpenThenDispose(string path)
+        {
+            var lockFile = AuditLock.Open(path);
+            disposing ??= writer!.DisposeAsync().AsTask();
+            return lockFile;
+        }
+
+        writer = new AuditWriter(TestWriters.Options(_folder.Root, openLock: OpenThenDispose));
+        try
+        {
+            writer.Start();
+            var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+            Assert.NotNull(disposing);
+            await disposing.WaitAsync(TestWriters.Timeout, cancellationToken);
+
+            Assert.Equal(AuditWriterStatus.Stopped, state.Status);
+            Assert.Equal(AuditWriterStatus.Stopped, writer.State.Status);
+            Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
+            await using var released = AuditLock.Open(_folder.LockPath);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+    }
+
+    // Logging never breaks the writer: here the wait for the lock and taking it are both logged.
+    [Fact]
+    public async Task OperatingLogThatThrowsNeverStopsTheWriter()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var log = new ThrowingLog();
+        var first = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
+        await using var second = new AuditWriter(TestWriters.Options(_folder.Root, log: log));
+        try
+        {
+            second.Start();
+            await WaitForAsync(() => second.State.Status == AuditWriterStatus.WaitingForLock);
+        }
+        finally
+        {
+            await first.DisposeAsync();
+        }
+
+        var state = await second.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.True(log.Calls >= 2, $"{log.Calls} log calls");
+        Assert.True((await second.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken)).IsWritten);
+        Assert.Equal("chain_start,gateway_start,gateway_start,test", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow + TestWriters.Timeout;
@@ -103,6 +195,21 @@ public sealed class AuditLockTests : IDisposable
         {
             Assert.True(DateTime.UtcNow < deadline, "timed out");
             await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+    }
+
+    private sealed class ThrowingLog : TextWriter
+    {
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void WriteLine(string? value)
+        {
+            Interlocked.Increment(ref _calls);
+            throw new InvalidOperationException("The operating log is broken.");
         }
     }
 }

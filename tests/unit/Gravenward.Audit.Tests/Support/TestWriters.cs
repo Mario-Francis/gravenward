@@ -19,7 +19,8 @@ internal static class TestWriters
         bool allowHttpIssuers = false,
         int queueCapacity = AuditWriter.QueueCapacity,
         Func<string, Stream>? openLog = null,
-        int maxBatchEntries = AuditWriter.DefaultMaxBatchEntries) => new()
+        int maxBatchEntries = AuditWriter.DefaultMaxBatchEntries,
+        Func<string, FileStream>? openLock = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -29,16 +30,28 @@ internal static class TestWriters
             LockRetryInterval = TimeSpan.FromMilliseconds(20),
             OpenLog = openLog,
             MaxBatchEntries = maxBatchEntries,
+            OpenLock = openLock,
         };
 
-    /// <summary>Starts a writer and waits until its start has ended with <paramref name="expected"/>.</summary>
+    /// <summary>
+    /// Starts a writer and waits until its start has ended with <paramref name="expected"/>. A writer that does not is
+    /// disposed, so it releases the lock and the folder.
+    /// </summary>
     public static async Task<AuditWriter> StartAsync(AuditWriterOptions options, AuditWriterStatus expected = AuditWriterStatus.Ready)
     {
         var writer = new AuditWriter(options);
-        writer.Start();
-        var state = await writer.Started.WaitAsync(Timeout, TestContext.Current.CancellationToken);
-        Assert.True(state.Status == expected, $"expected {expected}, got {state.Status}: {state.Reason}");
-        return writer;
+        try
+        {
+            writer.Start();
+            var state = await writer.Started.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            Assert.True(state.Status == expected, $"expected {expected}, got {state.Status}: {state.Reason}");
+            return writer;
+        }
+        catch
+        {
+            await writer.DisposeAsync();
+            throw;
+        }
     }
 
     /// <summary>Starts a writer on <paramref name="folder"/>, waits until it is ready, and disposes it.</summary>

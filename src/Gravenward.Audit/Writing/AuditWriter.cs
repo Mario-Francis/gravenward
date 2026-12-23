@@ -25,6 +25,9 @@ public sealed class AuditWriter : IAsyncDisposable
 
     internal const int DefaultMaxBatchEntries = 256;
 
+    // A batch stops taking entries once this many bytes of lines are buffered; it always takes at least one.
+    internal const int MaxBatchBytes = 1024 * 1024;
+
     private const int _formatVersion = 1;
     private const string _logPrefix = "gravenward: audit: ";
 
@@ -242,13 +245,14 @@ public sealed class AuditWriter : IAsyncDisposable
                 await WriteQueuedAsync();
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
         {
-            // Stopped while waiting for the lock.
+            // Stopped by DisposeAsync while waiting for the lock.
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
-            Fail($"the audit writer stopped on an unexpected {ex.GetType().Name}");
+            // Any other cancellation too: only DisposeAsync stops the writer.
+            Fail(Unexpected(ex));
         }
         finally
         {
@@ -270,7 +274,7 @@ public sealed class AuditWriter : IAsyncDisposable
         {
             Directory.CreateDirectory(_folder);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             Fail($"cannot create the audit folder {_folder}: {Describe(ex)}");
             return false;
@@ -282,30 +286,84 @@ public sealed class AuditWriter : IAsyncDisposable
         {
             try
             {
-                _lockFile = AuditLock.Open(lockPath);
-                if (waited)
-                {
-                    Log($"took the lock on {lockPath}");
-                }
-
-                return true;
+                _lockFile = OpenLock(lockPath);
+                break;
             }
             catch (IOException ex) when (AuditLock.IsHeldElsewhere(ex))
             {
                 if (!waited)
                 {
                     waited = true;
-                    SetState(new AuditWriterState(AuditWriterStatus.WaitingForLock, $"another process holds the lock on {lockPath}"));
-                    Log($"another process holds the lock on {lockPath}; not ready until it is released (AUD-13)");
+                    SetState(new AuditWriterState(AuditWriterStatus.WaitingForLock, $"the audit lock on {lockPath} is held elsewhere"));
+                    Log($"the audit lock on {lockPath} is held elsewhere; not ready until it is released (AUD-13)");
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
                 Fail($"cannot open the lock file {lockPath}: {Describe(ex)}");
                 return false;
             }
 
             await Task.Delay(_options.LockRetryInterval, _options.TimeProvider, cancellationToken);
+        }
+
+        // Disposed while the lock was being taken: let it go and write nothing.
+        if (IsStopping)
+        {
+            await ReleaseLockAsync();
+            return false;
+        }
+
+        if (waited)
+        {
+            Log($"took the lock on {lockPath}");
+        }
+
+        return await LockIsEnforcedAsync(lockPath);
+    }
+
+    // AUD-13 fails closed. The lock is held per open file, so a second open in this process must be refused just as
+    // another holder's would be. Where it is not, the file system does not enforce the lock (or file locking is turned
+    // off, as with DOTNET_SYSTEM_IO_DISABLEFILELOCKING) and a second writer could share the folder, so the writer does
+    // not start.
+    private async Task<bool> LockIsEnforcedAsync(string lockPath)
+    {
+        FileStream probe;
+        try
+        {
+            probe = OpenLock(lockPath);
+        }
+        catch (IOException ex) when (AuditLock.IsHeldElsewhere(ex))
+        {
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Fail($"cannot check the lock on {lockPath}: {Describe(ex)}");
+            return false;
+        }
+
+        Fail($"the file system does not enforce the audit lock on {lockPath} (AUD-13)");
+        try
+        {
+            await probe.DisposeAsync();
+        }
+        catch (Exception)
+        {
+            // The writer has failed either way.
+        }
+
+        return false;
+    }
+
+    private FileStream OpenLock(string path) => _options.OpenLock is { } open ? open(path) : AuditLock.Open(path);
+
+    private async Task ReleaseLockAsync()
+    {
+        if (_lockFile is { } lockFile)
+        {
+            _lockFile = null;
+            await lockFile.DisposeAsync();
         }
     }
 
@@ -321,13 +379,16 @@ public sealed class AuditWriter : IAsyncDisposable
                 return false;
             }
 
+            // The last point at which a stop writes nothing.
+            if (IsStopping)
+            {
+                await ReleaseLockAsync();
+                return false;
+            }
+
             if (found.IsEmpty)
             {
-                _instanceId = AuditFolder.CreateInstanceId(_folder);
-                _logPath = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
-                _nextSeq = 0;
-                _prevHash = EntryHash.ZeroHash;
-                entries.Add(new JsonObject { [AuditFields.Type] = AuditFields.ChainStart });
+                entries.Add(CreateChain());
             }
             else
             {
@@ -339,14 +400,14 @@ public sealed class AuditWriter : IAsyncDisposable
 
             _log = _options.OpenLog is { } open ? open(_logPath) : OpenLogFile(_logPath);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             Fail($"cannot open the audit chain in {_folder}: {Describe(ex)}");
             return false;
         }
 
         entries.Add(GatewayStartEntry());
-        _batch.Clear();
+        _batch.ResetWrittenCount();
         var seq = _nextSeq;
         var prevHash = _prevHash;
         foreach (var entry in entries)
@@ -359,12 +420,23 @@ public sealed class AuditWriter : IAsyncDisposable
 
         if (!await TryWriteBatchAsync())
         {
+            // A first start that fails here leaves instance_id behind (owner decision pending on cleaning it up).
             return false;
         }
 
         _nextSeq = seq;
         _prevHash = prevHash;
         return true;
+    }
+
+    // The first start in an empty folder (section 7.5): a new instance_id, and chain_start as the first entry.
+    private JsonObject CreateChain()
+    {
+        _instanceId = AuditFolder.CreateInstanceId(_folder);
+        _logPath = Path.Combine(_folder, AuditFolder.LogFileName(AuditFolder.FirstLogNumber));
+        _nextSeq = 0;
+        _prevHash = EntryHash.ZeroHash;
+        return new JsonObject { [AuditFields.Type] = AuditFields.ChainStart };
     }
 
     private JsonObject GatewayStartEntry()
@@ -393,76 +465,93 @@ public sealed class AuditWriter : IAsyncDisposable
         var reader = _queue.Reader;
         var maxBatchEntries = _options.MaxBatchEntries;
         var batch = new List<(PendingEntry Entry, AuditAppendResult Result)>(maxBatchEntries);
-        while (await reader.WaitToReadAsync())
+        PendingEntry? inHand = null;
+        var written = false;
+        try
         {
-            batch.Clear();
-            _batch.Clear();
-            var seq = _nextSeq;
-            var prevHash = _prevHash;
-            while (batch.Count < maxBatchEntries && reader.TryRead(out var pending))
+            while (await reader.WaitToReadAsync())
             {
-                byte[] line;
-                string hash;
-                try
+                batch.Clear();
+                written = false;
+                _batch.ResetWrittenCount();
+                var seq = _nextSeq;
+                var prevHash = _prevHash;
+                while (batch.Count < maxBatchEntries && _batch.WrittenCount < MaxBatchBytes && reader.TryRead(out var pending))
                 {
-                    line = FormatLine(pending.Fields, seq, prevHash, out hash);
+                    inHand = pending;
+                    byte[] line;
+                    string hash;
+                    try
+                    {
+                        line = FormatLine(pending.Fields, seq, prevHash, out hash);
+                    }
+                    catch (Exception ex) when (ex is CanonicalJsonException or ArgumentException)
+                    {
+                        // No canonical form, or a hash member added after the entry was queued: the caller's fault, so
+                        // only this entry is refused.
+                        inHand = null;
+                        pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
+                        continue;
+                    }
+
+                    inHand = null;
+                    if (line.Length > MaxLineBytes)
+                    {
+                        pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
+                        continue;
+                    }
+
+                    AddLine(line);
+                    batch.Add((pending, AuditAppendResult.Written(seq, hash)));
+                    seq++;
+                    prevHash = hash;
                 }
-                catch (Exception ex) when (ex is CanonicalJsonException or ArgumentException)
+
+                if (batch.Count == 0)
                 {
-                    // No canonical form, or a hash member added after the entry was queued: the caller's fault, so
-                    // only this entry is refused.
-                    pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
                     continue;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+
+                if (!await TryWriteBatchAsync())
                 {
-                    Fail($"cannot build an audit entry: {ex.GetType().Name}");
-                    pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.Failed));
-                    CompleteFailed(batch);
+                    CompleteInHand(batch, written: false, inHand: null);
                     return;
                 }
 
-                if (line.Length > MaxLineBytes)
+                written = true;
+                _nextSeq = seq;
+                _prevHash = prevHash;
+
+                // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
+                Interlocked.Increment(ref _batchesWritten);
+                QueueStillFull();
+                foreach (var (entry, result) in batch)
                 {
-                    pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.InvalidEntry));
-                    continue;
+                    entry.Completion.TrySetResult(result);
                 }
-
-                AddLine(line);
-                batch.Add((pending, AuditAppendResult.Written(seq, hash)));
-                seq++;
-                prevHash = hash;
             }
-
-            if (batch.Count == 0)
-            {
-                continue;
-            }
-
-            if (!await TryWriteBatchAsync())
-            {
-                CompleteFailed(batch);
-                return;
-            }
-
-            _nextSeq = seq;
-            _prevHash = prevHash;
-
-            // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
-            Interlocked.Increment(ref _batchesWritten);
-            QueueStillFull();
-            foreach (var (entry, result) in batch)
-            {
-                entry.Completion.TrySetResult(result);
-            }
+        }
+        catch (Exception ex)
+        {
+            // Nothing in hand is left waiting: the batch was written or it was not, and the queue is closed and drained.
+            Fail(Unexpected(ex));
+            CompleteInHand(batch, written, inHand);
         }
     }
 
-    private static void CompleteFailed(List<(PendingEntry Entry, AuditAppendResult Result)> batch)
+    private void CompleteInHand(List<(PendingEntry Entry, AuditAppendResult Result)> batch, bool written, PendingEntry? inHand)
     {
-        foreach (var (entry, _) in batch)
+        var failed = AuditAppendResult.NotWritten(AuditAppendStatus.Failed);
+        inHand?.Completion.TrySetResult(failed);
+        foreach (var (entry, result) in batch)
         {
-            entry.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.Failed));
+            entry.Completion.TrySetResult(written ? result : failed);
+        }
+
+        // Fail has closed the queue, so nothing more arrives.
+        while (_queue.Reader.TryRead(out var pending))
+        {
+            pending.Completion.TrySetResult(failed);
         }
     }
 
@@ -493,7 +582,7 @@ public sealed class AuditWriter : IAsyncDisposable
             await _log.FlushAsync();
             return true;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             Fail($"cannot write to {_logPath}: {Describe(ex)}");
             return false;
@@ -509,7 +598,11 @@ public sealed class AuditWriter : IAsyncDisposable
     });
 
     // Section 7.5. The mark is the batch count read before the append that found the queue full; with several such
-    // appends the latest mark counts.
+    // appends the latest mark counts. The mark is loose: a batch that ended after the count was read but before the
+    // refused TryWrite counts as written after the refusal. That is safe, because that batch was still a successful
+    // write after the append began, and the flag also clears only once the queue is below half full, which is what
+    // gives room again; at worst readiness returns one batch early, never while the queue is at or above half, and the
+    // next refused append marks it again.
     private void MarkQueueFull(long batchesBefore)
     {
         bool started;
@@ -589,7 +682,7 @@ public sealed class AuditWriter : IAsyncDisposable
             {
                 await _log.DisposeAsync();
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
                 Log($"cannot close {_logPath}: {Describe(ex)}");
             }
@@ -597,11 +690,7 @@ public sealed class AuditWriter : IAsyncDisposable
             _log = null;
         }
 
-        if (_lockFile is not null)
-        {
-            await _lockFile.DisposeAsync();
-            _lockFile = null;
-        }
+        await ReleaseLockAsync();
     }
 
     // Reasons and operating log lines name files but never hold entry contents (AUD-11, AGENTS.md): a file system error
@@ -609,15 +698,20 @@ public sealed class AuditWriter : IAsyncDisposable
     private static string Describe(Exception exception) =>
         exception is IOException or UnauthorizedAccessException ? exception.Message : exception.GetType().Name;
 
+    private static string Unexpected(Exception exception) => $"the audit writer stopped on an unexpected {exception.GetType().Name}";
+
+    // DisposeAsync sets Stopped before it cancels, so either one means a stop.
+    private bool IsStopping => _stopping.IsCancellationRequested || _state.Status == AuditWriterStatus.Stopped;
+
     private void Log(string message)
     {
         try
         {
             _options.Log.WriteLine(_logPrefix + message);
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        catch (Exception)
         {
-            // The operating log is gone; the state still says why.
+            // Logging never breaks the writer; the state still says why.
         }
     }
 

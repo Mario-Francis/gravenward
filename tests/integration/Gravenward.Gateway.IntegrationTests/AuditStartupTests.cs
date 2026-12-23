@@ -77,6 +77,10 @@ public sealed class AuditStartupTests : IDisposable
         try
         {
             Assert.True(await WaitUntilReadyAsync(first), "the first gateway did not become ready");
+
+            // A start of the first that was tried again on other ports may have written more than one gateway_start.
+            var started = ReadChain(audit.FirstLogPath);
+            Assert.Equal("gateway_start", Text(started[^1], "type"));
             await using var second = await GatewayServer.StartAsync(_policy, null, cancellationToken, auditDirectory: audit.Folder);
 
             // The second runs and answers live, but is never ready while the first holds the lock.
@@ -89,14 +93,18 @@ public sealed class AuditStartupTests : IDisposable
             }
 
             Assert.Equal(HttpStatusCode.OK, await StatusAsync(second, "/healthz/live"));
-            Assert.Equal(2, ReadChain(audit.FirstLogPath).Count);
+            Assert.Equal(started.Count, ReadChain(audit.FirstLogPath).Count);
 
             await first.DisposeAsync();
             firstStopped = true;
             Assert.True(await WaitUntilReadyAsync(second), "the second gateway did not become ready");
 
+            // The second wrote one gateway_start, continuing the first's chain.
             var entries = ReadChain(audit.FirstLogPath);
-            Assert.Equal("chain_start,gateway_start,gateway_start", Types(entries));
+            Assert.Equal("chain_start", Text(entries[0], "type"));
+            Assert.Equal(started.Count + 1, entries.Count);
+            Assert.Equal("gateway_start", Text(entries[^1], "type"));
+            Assert.Equal(Text(started[^1], "hash"), Text(entries[^1], "prev_hash"));
         }
         finally
         {

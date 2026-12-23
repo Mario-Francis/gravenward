@@ -6,6 +6,8 @@ internal sealed class ManualTime : TimeProvider
     private readonly Lock _gate = new();
     private DateTimeOffset _now = new(2026, 12, 20, 12, 0, 0, TimeSpan.Zero);
     private int _reads;
+    private Exception? _fault;
+    private int _faultAfter;
 
     public DateTimeOffset Now
     {
@@ -37,11 +39,26 @@ internal sealed class ManualTime : TimeProvider
         }
     }
 
+    /// <summary>Lets <paramref name="reads"/> more reads through, then throws <paramref name="fault"/> on every read.</summary>
+    public void FailAfter(int reads, Exception fault)
+    {
+        lock (_gate)
+        {
+            _faultAfter = _reads + reads;
+            _fault = fault;
+        }
+    }
+
     public override DateTimeOffset GetUtcNow()
     {
         lock (_gate)
         {
             _reads++;
+            if (_fault is { } fault && _reads > _faultAfter)
+            {
+                throw fault;
+            }
+
             return _now;
         }
     }

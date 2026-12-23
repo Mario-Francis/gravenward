@@ -272,6 +272,29 @@ public sealed class GatewaySettingsTests
         Assert.Equal($"GRAVENWARD_AUDIT_DIR must be a folder path (got '{value}')", ex.Message);
     }
 
+    // A space or tab at either end is almost always a quoting slip; trimmed or kept, it could name another folder.
+    [Theory]
+    [InlineData(" /data/audit")]
+    [InlineData("/data/audit ")]
+    [InlineData("\t/data/audit")]
+    [InlineData("/data/audit\n")]
+    [InlineData("/data/audit\r\n")]
+    public void AuditDirectoryWithWhitespaceAtEitherEndStopsStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.AuditDirectoryVariable, value)));
+
+        Assert.Equal($"GRAVENWARD_AUDIT_DIR must not start or end with whitespace (got '{value}')", ex.Message);
+    }
+
+    [Fact]
+    public void AuditDirectoryMayHoldWhitespaceInside()
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.AuditDirectoryVariable, "/data/audit folder/x"));
+
+        Assert.Equal(Path.GetFullPath("/data/audit folder/x"), settings.AuditDirectory);
+    }
+
     private static Func<string, string?> Only(string variable, string value) =>
         name => string.Equals(name, variable, StringComparison.Ordinal) ? value : null;
 
