@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 12, December 2026 |
+| Status | Draft 13, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -358,6 +358,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 - **Integers:** whole numbers from -(2^53-1) to 2^53-1 only. Fractions, exponents and `-0` are refused, because RFC 8785 treats numbers as doubles and larger values cannot round-trip.
 - **No null:** a field with no value is left out, never written as `null`. A missing subject (T08) is an absent `sub` key.
 - **Refused input:** duplicate keys, invalid UTF-8, lone surrogates, `null`, and any type not listed above. The writer never produces them; the verify tool reports such a line as "bad JSON" (VER-2).
+- **Unicode noncharacters** (such as U+FFFE and U+FDD0) are accepted, a deliberate departure from strict I-JSON, so that caller-supplied text can always be logged and can never make the writer fail (AUD-9).
 - **Key order and escaping:** object keys are sorted by UTF-16 code units, and strings are escaped exactly as RFC 8785 requires (only `"`, `\` and control characters below U+0020; non-ASCII characters and `/` are written as they are).
 - **The written line:** each line is exactly the canonical JSON of the whole entry, with `hash` in its sorted place, encoded as UTF-8 without a byte order mark and ended by a single LF. The verify tool therefore also reports a line that was only re-spaced or re-ordered as a changed entry.
 - **Test vectors:** `docs/audit-format.md` publishes input and expected output for each rule above.
