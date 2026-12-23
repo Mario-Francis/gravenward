@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 20, December 2026 |
+| Status | Draft 21, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -409,7 +409,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 
 ### 7.8 Verify tool details
 
-- **Command.** `gravenward verify <file-or-folder> [--anchors <file>] [--json] [--all-instances]`. A folder is one instance's whole chain (section 7.5). With `--all-instances`, the path is a parent folder with one instance folder per subfolder. Exit codes follow VER-4.
+- **Command.** `gravenward verify <file-or-folder> [--anchors <file>] [--json] [--all-instances]`. A folder is one instance's whole chain (section 7.5). With `--all-instances`, the path is a parent folder with one instance folder per subfolder. A subfolder's instance is the one its `instance_id` file names, not the subfolder's name. Subfolders with neither an `instance_id` file nor log files are skipped; a subfolder with log files but no `instance_id` file is a break between files. A parent folder that holds log files itself, or two subfolders with the same `instance_id`, is a usage error (exit 2). `--all-instances` works with or without `--anchors`. Exit codes follow VER-4.
 - **Chain rules.** The folder's `instance_id` must match the entries. `audit-000001.jsonl` must start at `seq` 0 with `chain_start`, and every higher-numbered file must start with `file_rotated` linking to the file before it. Files below the first one present are allowed (retention), and the report gives the first `seq` checked. An `instance_id` with no log files is an empty chain.
 - **Problems (VER-2).** The first problem stops the check and is reported with file, line, `seq` and type:
   - bad JSON: the line is not allowed input under section 7.3.
@@ -417,7 +417,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
   - missing entry: `seq` jumps forward.
   - reordered entry: `seq` repeats or goes back, or a missing `seq` turns up further on.
   - break between files: a gap in file numbers, a file whose first `file_rotated` does not link to the file before it, or entries whose `instance_id` differs from the folder's.
-  - possible loss after a recorded fsync failure: a `seq` gap, or a line starting with NUL bytes, that comes after the `last_synced_seq` of a later `chain_recovered` entry with `reason: "fsync_failed"`. If other bytes follow the NULs on the same line, they are checked as the next entry. This is still a problem (exit 1), but it is named separately from tampering (section 7.6).
+  - possible loss after a recorded fsync failure: a `seq` gap, or a line starting with NUL bytes, that comes after the `last_synced_seq` of a later `chain_recovered` entry with `reason: "fsync_failed"`. If the bytes after the NULs on the same line are an entry of the chain, they are checked as the next entry; otherwise they are treated as part of the lost region. A NUL line longer than the 1 MiB line limit stays bad JSON. This is still a problem (exit 1), but it is named separately from tampering (section 7.6).
 - **Warnings.** These do not change the exit code: `ts` going backwards (AUD-14); a partly written last line in the highest-numbered file; a `.partial` file that no `chain_recovered` entry records. An allow with no `completion` is not reported.
 - **Anchor file (VER-3).** JSON Lines, one anchor per line, with the ANC-2 fields at the top level: `instance_id`, `seq`, `hash`, `ts`, `gateway_version`. These are also the OpenTelemetry attribute names (ANC-3), so the documented `az monitor log-analytics query` output only needs `jq -c '.[]'`. Identical duplicate lines count once. Each anchor is reported as matched; hash differs (problem, including two anchors for the same `seq` with different hashes); missing from chain (problem); outside the retained log; outside the checked file (when one file is checked on its own); or not checked (above an earlier chain problem). Anchors for another `instance_id` are listed as "other instance, not checked"; with `--all-instances`, an anchor `instance_id` with no instance folder is a "log missing" problem.
 - **`--json`.** One object with `result` (`ok`, `problem` or `error`), `problem` (type, file, line, `seq`, detail), `warnings`, `anchors` (counts per category) and `checked` (files, entries, first and last `seq`, `instance_id`).
