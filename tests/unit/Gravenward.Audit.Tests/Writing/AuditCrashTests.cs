@@ -100,6 +100,11 @@ public sealed class AuditCrashTests : IDisposable
         if (partial.Length > 0)
         {
             Assert.Equal(partial, _folder.ReadBytes(Path.GetFileName(files[^1]) + ".partial"));
+
+            // A new process has had no fsync fail, so the one chain_recovered is for the moved line (section 7.6).
+            var moved = Assert.Single(recovered.Skip(entries.Count), entry => Text(entry, "type") == "chain_recovered");
+            Assert.Equal("partial_line", Text(moved, "reason"));
+            Assert.Equal(partial.Length, Number(moved, "partial_bytes"));
         }
     }
 

@@ -14,8 +14,29 @@ public static class AuditFields
     public const string ChainStart = "chain_start";
     public const string GatewayStart = "gateway_start";
 
-    /// <summary>AUD-12: a partly written last line was moved aside.</summary>
+    /// <summary>
+    /// The writer recovered (section 7.6): a partly written last line was moved aside (AUD-12), or it recovered from a
+    /// failed fsync; <see cref="Reason"/> says which.
+    /// </summary>
     public const string ChainRecovered = "chain_recovered";
+
+    /// <summary><c>chain_recovered</c>: <see cref="PartialLineReason"/> or <see cref="FsyncFailedReason"/>.</summary>
+    public const string Reason = "reason";
+
+    /// <summary><c>chain_recovered</c> reason: a partly written last line was moved aside (AUD-12).</summary>
+    public const string PartialLineReason = "partial_line";
+
+    /// <summary>
+    /// <c>chain_recovered</c> reason: the writer recovered from a fault that included a failed fsync, so entries written
+    /// after <see cref="LastSyncedSeq"/> may not be on disk (section 7.6).
+    /// </summary>
+    public const string FsyncFailedReason = "fsync_failed";
+
+    /// <summary>
+    /// <c>chain_recovered</c> with reason <c>fsync_failed</c>: the seq of the last entry known to be on disk before the
+    /// failure.
+    /// </summary>
+    public const string LastSyncedSeq = "last_synced_seq";
 
     /// <summary>AUD-7: the first entry of a new log file.</summary>
     public const string FileRotated = "file_rotated";

@@ -23,7 +23,8 @@ public enum AuditWriterStatus
     /// <summary>
     /// A write, a forced write to disk, a rotation or the folder's write check failed (AUD-9). Nothing is written
     /// meanwhile. Every 5 seconds the writer closes the log file, recovers the folder as on a start (AUD-12) and opens it
-    /// again; once that succeeds it is <see cref="Ready"/> again. The lock stays held.
+    /// again; once that succeeds it is <see cref="Ready"/> again, and when the fault included a failed fsync it first
+    /// writes <c>chain_recovered</c> with reason <c>fsync_failed</c> (section 7.6). The lock stays held.
     /// </summary>
     Faulted,
 

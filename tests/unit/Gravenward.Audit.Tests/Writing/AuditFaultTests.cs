@@ -78,6 +78,7 @@ public sealed class AuditFaultTests : IDisposable
         Assert.StartsWith("{\"hash\":\"", Encoding.UTF8.GetString(partial), StringComparison.Ordinal);
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,gateway_start,chain_recovered,after", Types(entries));
+        Assert.Equal("partial_line", Text(entries[2], "reason"));
         Assert.Equal(40L, Number(entries[2], "partial_bytes"));
     }
 
@@ -245,6 +246,7 @@ public sealed class AuditFaultTests : IDisposable
         Assert.Equal(
             "chain_start,gateway_start,chain_recovered," + (partWay ? "chain_recovered," : string.Empty) + "gateway_start",
             Types(entries));
+        Assert.All(recovered, entry => Assert.Equal("partial_line", Text(entry, "reason")));
         Assert.Equal("audit-000001.jsonl.partial", Text(recovered[0], "partial_file"));
         Assert.Equal(_partial.Length, Number(recovered[0], "partial_bytes"));
         if (partWay)
@@ -286,6 +288,7 @@ public sealed class AuditFaultTests : IDisposable
         Assert.Equal(30, _folder.ReadBytes("audit-000001.jsonl.partial").Length);
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
+        Assert.Equal("partial_line", Text(entries[1], "reason"));
         Assert.Equal(Text(entries[0], "instance_id"), _folder.ReadText("instance_id").TrimEnd('\n'));
         Assert.Contains(_operatingLog.Lines, line => line.Contains("finishing a first start that was interrupted", StringComparison.Ordinal));
     }

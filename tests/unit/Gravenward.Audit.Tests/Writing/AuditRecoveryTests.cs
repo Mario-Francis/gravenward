@@ -53,7 +53,8 @@ public sealed class AuditRecoveryTests : IDisposable
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,gateway_start,test,test,chain_recovered,gateway_start,after", Types(entries));
         var recovered = entries[4];
-        Assert.Equal("hash,instance_id,partial_bytes,partial_file,prev_hash,seq,ts,type,v", Joined(Names(recovered)));
+        Assert.Equal("hash,instance_id,partial_bytes,partial_file,prev_hash,reason,seq,ts,type,v", Joined(Names(recovered)));
+        Assert.Equal("partial_line", Text(recovered, "reason"));
         Assert.Equal("audit-000001.jsonl.partial", Text(recovered, "partial_file"));
         Assert.Equal(_partial.Length, Number(recovered, "partial_bytes"));
 
@@ -91,6 +92,7 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("older", _folder.ReadText("audit-000001.jsonl.partial"));
         var recovered = ReadChain(_folder.FirstLogPath)[^2];
         Assert.Equal("chain_recovered", Text(recovered, "type"));
+        Assert.Equal("partial_line", Text(recovered, "reason"));
         Assert.Equal(expected, Text(recovered, "partial_file"));
     }
 
@@ -119,6 +121,7 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("audit-000001.jsonl", Text(second[0], "old_file"));
         Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "old_last_hash"));
         Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "prev_hash"));
+        Assert.Equal("partial_line", Text(second[1], "reason"));
         Assert.Equal("audit-000002.jsonl.partial", Text(second[1], "partial_file"));
         Assert.Equal("chain_start,gateway_start,file_rotated,chain_recovered,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
 
@@ -177,6 +180,7 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("audit-000001.jsonl", Text(second[0], "old_file"));
         Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "old_last_hash"));
         Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "prev_hash"));
+        Assert.Equal("partial_line", Text(second[1], "reason"));
         Assert.Equal("audit-000001.jsonl.partial", Text(second[1], "partial_file"));
         Assert.Equal(_partial.Length, Number(second[1], "partial_bytes"));
         Assert.Equal("chain_start,gateway_start,file_rotated,chain_recovered,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
@@ -206,7 +210,9 @@ public sealed class AuditRecoveryTests : IDisposable
         var second = ReadEntries(_folder.PathOf("audit-000002.jsonl"));
         Assert.Equal("file_rotated,chain_recovered,chain_recovered,gateway_start", Types(second));
         Assert.Equal(Text(lastOfFirst, "hash"), Text(second[0], "old_last_hash"));
+        Assert.Equal("partial_line", Text(second[1], "reason"));
         Assert.Equal("audit-000001.jsonl.partial", Text(second[1], "partial_file"));
+        Assert.Equal("partial_line", Text(second[2], "reason"));
         Assert.Equal("audit-000002.jsonl.partial", Text(second[2], "partial_file"));
         Assert.Equal(otherPart.Length, Number(second[2], "partial_bytes"));
         Assert.Equal(6, ReadFolderChain(_folder.Root).Count);
@@ -245,6 +251,7 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
         Assert.Equal(0L, Number(entries[0], "seq"));
         Assert.Equal(instanceId.TrimEnd('\n'), Text(entries[0], "instance_id"));
+        Assert.Equal("partial_line", Text(entries[1], "reason"));
         Assert.Equal("audit-000001.jsonl.partial", Text(entries[1], "partial_file"));
         Assert.Equal(partOfChainStart.Length, Number(entries[1], "partial_bytes"));
         Assert.Equal(2, log.Lines.Count);
@@ -266,6 +273,7 @@ public sealed class AuditRecoveryTests : IDisposable
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
         Assert.Equal(_instanceId, Text(entries[0], "instance_id"));
+        Assert.Equal("partial_line", Text(entries[1], "reason"));
         Assert.Equal(_partial.Length, Number(entries[1], "partial_bytes"));
     }
 
