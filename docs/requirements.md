@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 13, December 2026 |
+| Status | Draft 14, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -375,6 +375,15 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 | `upstream_error` | 502 |
 | `audit_unavailable`, `issuer_unavailable`, `internal_error` | 503 |
 | `upstream_timeout` | 504 |
+
+### 7.5 Audit folder and startup
+
+- **Files.** The audit folder holds `instance_id` (the instance's UUID as lowercase text on one line), `gravenward.lock`, and log files named `audit-000001.jsonl`, `audit-000002.jsonl` and so on. Files are ordered by their number, never by time.
+- **Start entries.** `chain_start` holds only the common fields (section 7.2). `gateway_start` adds `version`, `commit` and `build_date` (OPS-5) beside `policy_hash`, and `allow_http_issuers: true` only when that setting is on (IDN-12); otherwise the field is left out (section 7.3).
+- **Lock.** The gateway holds an exclusive operating-system lock on `gravenward.lock` for its whole run; the system releases it if the process dies. A process that cannot get the lock retries every second and stays not ready (AUD-13). T21 must test whether the lock holds across hosts on an Azure Files mount; if it does not, the docs must say so, and DEP-2's single replica is then the only protection.
+- **Restart.** An empty folder starts a new chain. Otherwise the gateway continues from the last line of the highest-numbered file, after checking that the line passes the section 7.3 checks and has the same `instance_id`. If it does not, the gateway stays not ready and logs why (T12 adds recovery of a partly written last line, AUD-12).
+- **Missing pieces.** If `instance_id` exists without log files, or log files exist without `instance_id`, the gateway stays not ready and logs why, rather than silently starting a new chain that would hide a deleted log. The docs explain how an operator deliberately starts a new chain by moving the folder's contents aside.
+- **Queue.** The writer's queue holds at most 10,000 entries. A full queue counts as "cannot write" under AUD-9: the request gets 503 `audit_unavailable` and readiness turns false. Readiness turns true again on its own once the writer has written successfully and the queue is below half full.
 
 ---
 
