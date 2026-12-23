@@ -17,6 +17,10 @@
     <ProjectReference Include="..\..\..\src\Gravenward.Cli\Gravenward.Cli.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- T11: a log stream whose writes a readiness test can hold (section 7.5). -->
+    <Compile Include="..\Gravenward.Audit.Tests\Support\ControlledStream.cs" Link="Shared/ControlledStream.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

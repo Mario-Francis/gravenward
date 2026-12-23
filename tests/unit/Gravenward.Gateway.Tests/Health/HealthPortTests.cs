@@ -1,4 +1,9 @@
 using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
+using Gravenward.Audit.Canonical;
+using Gravenward.Audit.Tests.Support;
+using Gravenward.Audit.Writing;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
@@ -37,11 +42,13 @@ public sealed class HealthPortTests : IDisposable
 
     private readonly TestKey _key = TestKey.Rsa("k1");
     private readonly HttpClient _client = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = _timeout };
+    private readonly TempAuditFolder _audit = new();
 
     public void Dispose()
     {
         _client.Dispose();
         _key.Dispose();
+        _audit.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -93,8 +100,109 @@ public sealed class HealthPortTests : IDisposable
         Assert.Equal("""{"status":"not_ready"}""", ready.Body);
     }
 
+    // T11: OPS-2, AUD-13. Not ready while another holder has the audit lock, even with every issuer loaded; ready once
+    // the lock is free, with the chain started.
+    [Fact]
+    public async Task NotReadyUntilTheAuditLockIsFree()
+    {
+        var held = new FileStream(Path.Combine(_audit.Folder, "gravenward.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var idp = new FakeIdentityProvider("idp", _authority, _key);
+            await using var host = await StartAsync(idp);
+            var health = host.Ports[1];
+            var registry = host.App.Services.GetRequiredService<IssuerRegistry>();
+            var writer = host.App.Services.GetRequiredService<AuditWriter>();
+            Assert.True(await WaitUntilAsync(() => registry.AllLoaded), "the issuer did not load");
+            Assert.True(await WaitUntilAsync(() => writer.State.Status == AuditWriterStatus.WaitingForLock), "the writer is not waiting");
+
+            Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/live")).Status);
+            var ready = await GetAsync(health, "/healthz/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.Status);
+            Assert.Equal("""{"status":"not_ready"}""", ready.Body);
+            Assert.False(File.Exists(_audit.FirstLogPath));
+
+            await held.DisposeAsync();
+            Assert.True(await WaitUntilReadyAsync(health), "the gateway did not become ready");
+            Assert.Equal(2, CheckedLineCount(_audit.FirstLogPath));
+        }
+        finally
+        {
+            await held.DisposeAsync();
+        }
+    }
+
+    // T11: section 7.5 through the health port. An append refused because the audit queue is full makes the gateway not
+    // ready; it is ready again on its own once a write has succeeded and the queue is below half full. The writer's
+    // seams give it a queue of 2 and a log whose writes the test holds.
+    [Fact]
+    public async Task FullAuditQueueIsNotReadyUntilItDrains()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        ControlledStream? log = null;
+        var idp = new FakeIdentityProvider("idp", _authority, _key);
+        await using var host = await StartAsync(idp, services => services.AddSingleton(_ => new AuditWriter(new AuditWriterOptions
+        {
+            Folder = _audit.Folder,
+            GatewayStart = new AuditGatewayStart("test", "test", "test", _policy.Sha256, allowHttpIssuers: false),
+            QueueCapacity = 2,
+            OpenLog = path => log = new ControlledStream(path),
+        })));
+        var health = host.Ports[1];
+        var writer = host.App.Services.GetRequiredService<AuditWriter>();
+        Assert.True(await WaitUntilReadyAsync(health), "the gateway did not become ready");
+
+        Task<AuditAppendResult> Append() => writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken).AsTask();
+
+        log!.Hold();
+        var writing = Append();
+        await log.WriteWaiting.WaitAsync(_timeout, cancellationToken);
+        Task<AuditAppendResult>[] queued = [Append(), Append()];
+
+        // A full queue alone does not change readiness; the append it refuses does.
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/ready")).Status);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.QueueFull), await Append());
+        var notReady = await GetAsync(health, "/healthz/ready");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, notReady.Status);
+        Assert.Equal("""{"status":"not_ready"}""", notReady.Body);
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/live")).Status);
+
+        log.Release();
+        foreach (var pending in queued.Prepend(writing))
+        {
+            Assert.True((await pending.WaitAsync(_timeout, cancellationToken)).IsWritten);
+        }
+
+        Assert.True(await WaitUntilReadyAsync(health), $"the gateway did not become ready again: {writer.State.Reason}");
+        Assert.True(writer.State.IsReady);
+    }
+
+    // Every line of the log is a valid entry (section 7.3).
+    private static int CheckedLineCount(string path)
+    {
+        var lines = File.ReadAllLines(path);
+        Assert.All(lines, line => Assert.Equal(AuditLineStatus.Ok, EntryHash.CheckLine(Encoding.UTF8.GetBytes(line), out _)));
+        return lines.Length;
+    }
+
+    private static async Task<bool> WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + _timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        return true;
+    }
+
     // Ports[0] is the main port, Ports[1] the health port.
-    private static Task<LoopbackHost> StartAsync(FakeIdentityProvider idp) =>
+    private Task<LoopbackHost> StartAsync(FakeIdentityProvider idp, Action<IServiceCollection>? configureServices = null) =>
         LoopbackHost.StartAsync(
             2,
             ports =>
@@ -104,9 +212,14 @@ public sealed class HealthPortTests : IDisposable
                     allowHttpIssuers: false,
                     new IPEndPoint(IPAddress.Loopback, ports[0]),
                     new IPEndPoint(IPAddress.Loopback, ports[1]),
-                    []);
+                    [],
+                    _audit.Folder);
                 IssuerDocumentRetrieverFactory retrievers = _ => idp;
-                return GatewayHost.Build(_policy, settings, services => services.AddSingleton(retrievers));
+                return GatewayHost.Build(_policy, settings, services =>
+                {
+                    services.AddSingleton(retrievers);
+                    configureServices?.Invoke(services);
+                });
             },
             TestContext.Current.CancellationToken);
 

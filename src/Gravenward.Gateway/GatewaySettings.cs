@@ -14,6 +14,8 @@ internal sealed class GatewaySettings
     public const string ListenVariable = "GRAVENWARD_LISTEN";
     public const string HealthListenVariable = "GRAVENWARD_HEALTH_LISTEN";
     public const string TrustedProxiesVariable = "GRAVENWARD_TRUSTED_PROXIES";
+    public const string AuditDirectoryVariable = "GRAVENWARD_AUDIT_DIR";
+    public const string DefaultAuditDirectory = "/var/lib/gravenward/audit";
     public const int DefaultClockSkewSeconds = 120;
     public const int MaxClockSkewSeconds = 120;
     public const int DefaultListenPort = 8080;
@@ -36,7 +38,8 @@ internal sealed class GatewaySettings
         bool allowHttpIssuers,
         IPEndPoint listen,
         IPEndPoint healthListen,
-        IReadOnlyList<IPNetwork> trustedProxies)
+        IReadOnlyList<IPNetwork> trustedProxies,
+        string? auditDirectory = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(clockSkewSeconds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(clockSkewSeconds, MaxClockSkewSeconds);
@@ -56,6 +59,7 @@ internal sealed class GatewaySettings
         HealthListen = new IPEndPoint(healthListen.Address, healthListen.Port);
         _trustedProxies = [.. trustedProxies];
         TrustedProxies = Array.AsReadOnly(_trustedProxies);
+        AuditDirectory = Path.GetFullPath(auditDirectory ?? DefaultAuditDirectory);
     }
 
     /// <summary>IDN-3.</summary>
@@ -77,6 +81,9 @@ internal sealed class GatewaySettings
     /// <summary>RTE-6.</summary>
     public ReadOnlyCollection<IPNetwork> TrustedProxies { get; }
 
+    /// <summary>AUD-6, AUD-13: the audit folder, as a full path.</summary>
+    public string AuditDirectory { get; }
+
     /// <exception cref="GatewaySettingsException">A variable holds a value that is not allowed.</exception>
     public static GatewaySettings Read(Func<string, string?> getVariable)
     {
@@ -96,7 +103,8 @@ internal sealed class GatewaySettings
             ReadAllowHttpIssuers(getVariable(AllowHttpIssuersVariable)),
             listen,
             healthListen,
-            ReadTrustedProxies(getVariable(TrustedProxiesVariable)));
+            ReadTrustedProxies(getVariable(TrustedProxiesVariable)),
+            ReadAuditDirectory(getVariable(AuditDirectoryVariable)));
     }
 
     /// <summary>RTE-6. An IPv4-mapped IPv6 peer counts as its IPv4 address.</summary>
@@ -206,6 +214,30 @@ internal sealed class GatewaySettings
         }
 
         throw new GatewaySettingsException($"{AllowHttpIssuersVariable} must be true or false (got '{value}')");
+    }
+
+    // Any path is accepted; a relative one is resolved against the working folder. Whitespace at either end is refused
+    // rather than trimmed or kept: it is almost always a quoting slip, and kept it would name another folder.
+    private static string ReadAuditDirectory(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return DefaultAuditDirectory;
+        }
+
+        if (char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]))
+        {
+            throw new GatewaySettingsException($"{AuditDirectoryVariable} must not start or end with whitespace (got '{value}')");
+        }
+
+        try
+        {
+            return Path.GetFullPath(value);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new GatewaySettingsException($"{AuditDirectoryVariable} must be a folder path (got '{value}')", ex);
+        }
     }
 
     private static IPEndPoint ReadEndPoint(string variable, string? value, int defaultPort)

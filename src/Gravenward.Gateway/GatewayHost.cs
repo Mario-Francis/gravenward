@@ -1,5 +1,6 @@
 using Gravenward.Core.Decisions;
 using Gravenward.Core.Policy;
+using Gravenward.Gateway.Auditing;
 using Gravenward.Gateway.Forwarding;
 using Gravenward.Gateway.Health;
 using Gravenward.Gateway.Pipeline;
@@ -72,6 +73,9 @@ internal static class GatewayHost
         services.TryAddSingleton<IDecisionRecorder, NoDecisionRecorder>();
         services.TryAddSingleton<RequestIdGenerator>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());
+
+        // The policy is already loaded, so gateway_start can record its hash (AUD-5). Requests are not audited yet (T13).
+        services.AddGravenwardAudit(policy, settings);
         services.TryAddSingleton<HealthEndpoints>();
         services.TryAddSingleton<GatewayPipeline>();
     }

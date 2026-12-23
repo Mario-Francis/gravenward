@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Pipeline;
+using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,13 +19,22 @@ internal sealed class GatewayServer : IAsyncDisposable
     private static readonly TimeSpan _readyTimeout = TimeSpan.FromSeconds(15);
 
     private readonly WebApplication _app;
+    private readonly TempAuditFolder? _ownAudit;
 
-    private GatewayServer(WebApplication app, int mainPort, int healthPort, RecordingOutcomes outcomes)
+    private GatewayServer(
+        WebApplication app,
+        int mainPort,
+        int healthPort,
+        RecordingOutcomes outcomes,
+        string auditDirectory,
+        TempAuditFolder? ownAudit)
     {
         _app = app;
         MainPort = mainPort;
         HealthPort = healthPort;
         Outcomes = outcomes;
+        AuditDirectory = auditDirectory;
+        _ownAudit = ownAudit;
     }
 
     public int MainPort { get; }
@@ -39,37 +49,59 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     public RecordingOutcomes Outcomes { get; }
 
+    /// <summary>GRAVENWARD_AUDIT_DIR of this gateway.</summary>
+    public string AuditDirectory { get; }
+
     /// <param name="waitUntilReady">Waits until every issuer has loaded once, so tokens validate at once.</param>
+    /// <param name="auditDirectory">
+    /// The audit folder; by default the server makes one of its own and deletes it when disposed.
+    /// </param>
     public static async Task<GatewayServer> StartAsync(
         string policyYaml,
         TestIdentity? identity,
         CancellationToken cancellationToken,
         IReadOnlyList<IPNetwork>? trustedProxies = null,
         bool waitUntilReady = true,
-        Action<IServiceCollection>? configureServices = null)
+        Action<IServiceCollection>? configureServices = null,
+        string? auditDirectory = null,
+        bool allowHttpIssuers = false)
     {
         var policy = PolicyLoader.Parse(policyYaml, "integration-policy.yaml");
         for (var attempt = 1; ; attempt++)
         {
+            // A start that fails on a port may already have written its start entries, so a folder of the server's own
+            // is new for each attempt. A folder the caller gives is kept: its tests count entries from before the start.
+            var ownAudit = auditDirectory is null ? new TempAuditFolder() : null;
+            var audit = auditDirectory ?? ownAudit!.Folder;
             var (mainPort, healthPort) = FreeLoopbackPorts();
-            var settings = new GatewaySettings(
-                GatewaySettings.DefaultClockSkewSeconds,
-                allowHttpIssuers: false,
-                new IPEndPoint(IPAddress.Loopback, mainPort),
-                new IPEndPoint(IPAddress.Loopback, healthPort),
-                trustedProxies ?? []);
             var outcomes = new RecordingOutcomes();
-            var app = GatewayHost.Build(policy, settings, services =>
+            WebApplication app;
+            try
             {
-                if (identity is not null)
+                var settings = new GatewaySettings(
+                    GatewaySettings.DefaultClockSkewSeconds,
+                    allowHttpIssuers,
+                    new IPEndPoint(IPAddress.Loopback, mainPort),
+                    new IPEndPoint(IPAddress.Loopback, healthPort),
+                    trustedProxies ?? [],
+                    audit);
+                app = GatewayHost.Build(policy, settings, services =>
                 {
-                    IssuerDocumentRetrieverFactory retrievers = _ => identity.Provider;
-                    services.AddSingleton(retrievers);
-                }
+                    if (identity is not null)
+                    {
+                        IssuerDocumentRetrieverFactory retrievers = _ => identity.Provider;
+                        services.AddSingleton(retrievers);
+                    }
 
-                services.AddSingleton<IRequestOutcomeSink>(outcomes);
-                configureServices?.Invoke(services);
-            });
+                    services.AddSingleton<IRequestOutcomeSink>(outcomes);
+                    configureServices?.Invoke(services);
+                });
+            }
+            catch
+            {
+                ownAudit?.Dispose();
+                throw;
+            }
 
             try
             {
@@ -79,18 +111,28 @@ internal sealed class GatewayServer : IAsyncDisposable
             {
                 // Another process took one of the ports between choosing and binding it.
                 await app.DisposeAsync();
+                ownAudit?.Dispose();
                 continue;
             }
             catch
             {
                 await app.DisposeAsync();
+                ownAudit?.Dispose();
                 throw;
             }
 
-            var server = new GatewayServer(app, mainPort, healthPort, outcomes);
+            var server = new GatewayServer(app, mainPort, healthPort, outcomes, audit, ownAudit);
             if (waitUntilReady)
             {
-                await server.WaitUntilIssuersLoadedAsync(cancellationToken);
+                try
+                {
+                    await server.WaitUntilIssuersLoadedAsync(cancellationToken);
+                }
+                catch
+                {
+                    await server.DisposeAsync();
+                    throw;
+                }
             }
 
             return server;
@@ -124,10 +166,11 @@ internal sealed class GatewayServer : IAsyncDisposable
         GC.SuppressFinalize(this);
         await _app.StopAsync(CancellationToken.None);
         await _app.DisposeAsync();
+        _ownAudit?.Dispose();
     }
 
     // Bound together so the two differ; released just before the gateway binds them.
-    private static (int Main, int Health) FreeLoopbackPorts()
+    internal static (int Main, int Health) FreeLoopbackPorts()
     {
         using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);

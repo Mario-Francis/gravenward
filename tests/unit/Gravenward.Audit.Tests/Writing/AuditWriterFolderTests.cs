@@ -1,0 +1,311 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Gravenward.Audit.Canonical;
+using Gravenward.Audit.Tests.Support;
+using Gravenward.Audit.Writing;
+using static Gravenward.Audit.Tests.Support.AuditChain;
+
+namespace Gravenward.Audit.Tests.Writing;
+
+// T11: a folder the writer cannot continue keeps it not ready, with a reason, and is left as it was (section 7.5;
+// recovery is T12).
+public sealed class AuditWriterFolderTests : IDisposable
+{
+    private const string _otherInstanceId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    private readonly TestAuditFolder _folder = new();
+    private readonly TestLog _log = new();
+
+    public void Dispose()
+    {
+        _folder.Dispose();
+        _log.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    [Fact]
+    public async Task PartlyWrittenLastLineKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.AppendBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes("{\"type\":\"te"));
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("has no LF", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChangedLastLineKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var bytes = _folder.ReadBytes("audit-000001.jsonl");
+        var text = Encoding.UTF8.GetString(bytes).Replace("\"commit\":\"", "\"commit\":\"x", StringComparison.Ordinal);
+        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes(text));
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("is not a valid entry (HashMismatch)", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReSpacedLastLineKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var text = Encoding.UTF8.GetString(_folder.ReadBytes("audit-000001.jsonl"));
+        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes(text.Replace("\n", "\r\n", StringComparison.Ordinal)));
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("(NotCanonical)", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EmptyLastLineKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.AppendBytes("audit-000001.jsonl", "\n"u8.ToArray());
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("(BadJson, InvalidJson)", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EmptyLogFileKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.WriteBytes("audit-000002.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("audit-000002.jsonl is empty", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OverlongLastLineKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var line = new byte[AuditWriter.MaxLineBytes + 2];
+        line.AsSpan().Fill((byte)'x');
+        line[^1] = (byte)'\n';
+        _folder.AppendBytes("audit-000001.jsonl", line);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("is longer than 1048576 bytes", reason, StringComparison.Ordinal);
+    }
+
+    // Section 7.5: the last line is a valid entry that links to the chain, but of another instance.
+    [Fact]
+    public async Task LastLineWithADifferentInstanceIdKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        var last = ReadChain(_folder.FirstLogPath)[^1];
+        var foreign = new JsonObject
+        {
+            ["v"] = 1,
+            ["seq"] = Number(last, "seq") + 1,
+            ["ts"] = "2026-12-20T12:00:00.000Z",
+            ["instance_id"] = _otherInstanceId,
+            ["type"] = "gateway_start",
+            ["prev_hash"] = Text(last, "hash"),
+        };
+        var line = EntryHash.WriteLine(foreign, out _);
+        Assert.Equal(AuditLineStatus.Ok, EntryHash.CheckLine(line, out _));
+        _folder.AppendBytes("audit-000001.jsonl", [.. line, (byte)'\n']);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not have the instance_id in instance_id", reason, StringComparison.Ordinal);
+    }
+
+    // The same mismatch seen from the other side: instance_id was replaced.
+    [Fact]
+    public async Task InstanceIdFileOfAnotherInstanceKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not have the instance_id in instance_id", reason, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0F8FAD5B-D9CB-469F-A165-70867728950E\n")]
+    [InlineData("0f8fad5b-d9cb-469f-a165-70867728950e")]
+    [InlineData("0f8fad5b-d9cb-469f-a165-70867728950e\r\n")]
+    [InlineData("{0f8fad5b-d9cb-469f-a165-70867728950e}\n")]
+    [InlineData("not a uuid at all, but 37 bytes long\n")]
+    [InlineData("")]
+    public async Task InstanceIdFileThatIsNotAUuidKeepsTheWriterNotReady(string contents)
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.WriteText("instance_id", contents);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not hold a lowercase UUID followed by LF", reason, StringComparison.Ordinal);
+    }
+
+    // Section 7.5, missing pieces: never a new chain that would hide a deleted log. An instance_id beside no log file,
+    // or beside only an empty first one, is an unfinished first start instead (AuditWriterStartTests).
+    [Fact]
+    public async Task LogFilesWithoutInstanceIdKeepTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.Delete("instance_id");
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("has audit log files but no instance_id file", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,gravenward.lock", Joined(_folder.FileNames()));
+    }
+
+    // Without instance_id even an empty first log file is not a first start to finish.
+    [Fact]
+    public async Task EmptyFirstLogFileWithoutInstanceIdKeepsTheWriterNotReady()
+    {
+        _folder.WriteBytes("audit-000001.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("has audit log files but no instance_id file", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,gravenward.lock", Joined(_folder.FileNames()));
+    }
+
+    // A first log file that holds bytes is not an unfinished first start, even when no line in it is complete; T12
+    // recovers a partly written line (AUD-12).
+    [Fact]
+    public async Task InstanceIdWithAFirstLogFileHoldingNoCompleteLineKeepsTheWriterNotReady()
+    {
+        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+        _folder.WriteBytes("audit-000001.jsonl", Encoding.UTF8.GetBytes("{\"hash\":\"0f8f"));
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("audit-000001.jsonl has no LF", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // Section 7.5: an empty or cut-off highest-numbered file is not ready; only an empty first file alone is an
+    // unfinished first start.
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"hash\":\"0f8f")]
+    public async Task EmptyOrCutOffSecondLogFileAloneKeepsTheWriterNotReady(string contents)
+    {
+        _folder.WriteText("instance_id", _otherInstanceId + "\n");
+        _folder.WriteText("audit-000002.jsonl", contents);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains(contents.Length == 0 ? "audit-000002.jsonl is empty" : "audit-000002.jsonl has no LF", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // An empty first log file beside another log file is not an unfinished first start, even when the other file holds
+    // a chain the writer could continue.
+    [Fact]
+    public async Task InstanceIdWithAnEmptyFirstLogFileAndAnotherLogFileKeepsTheWriterNotReady()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        _folder.Move("audit-000001.jsonl", "audit-000002.jsonl");
+        _folder.WriteBytes("audit-000001.jsonl", []);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("audit-000001.jsonl is empty but the folder has other audit log files", reason, StringComparison.Ordinal);
+        Assert.Equal("audit-000001.jsonl,audit-000002.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    // An instance_id that cannot be read is never finished as a first start.
+    [Theory]
+    [InlineData("0F8FAD5B-D9CB-469F-A165-70867728950E\n")]
+    [InlineData("0f8fad5b-d9cb-469f-a165-70867728950e")]
+    [InlineData("")]
+    public async Task InstanceIdFileThatIsNotAUuidWithNoLogFileKeepsTheWriterNotReady(string contents)
+    {
+        _folder.WriteText("instance_id", contents);
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("does not hold a lowercase UUID followed by LF", reason, StringComparison.Ordinal);
+        Assert.Equal("gravenward.lock,instance_id", Joined(_folder.FileNames()));
+    }
+
+    [Fact]
+    public async Task FailedWriterRefusesAppendsAndLogsWhy()
+    {
+        _folder.WriteText("instance_id", "not a uuid\n");
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, log: _log),
+            AuditWriterStatus.Failed);
+
+        var result = await writer.AppendAsync(new JsonObject { ["type"] = "test" }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), result);
+        var line = Assert.Single(_log.Lines);
+        Assert.Equal($"gravenward: audit: not ready: {writer.State.Reason}", line);
+    }
+
+    [Fact]
+    public async Task ReadOnlyFolderKeepsTheWriterNotReady()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes");
+        }
+        else
+        {
+            new DirectoryInfo(_folder.Root).UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserExecute;
+            if (CanCreateFile(_folder.Root))
+            {
+                Assert.Skip("This user can write to a read-only folder (root).");
+            }
+        }
+
+        var reason = await FailedStartAsync();
+
+        Assert.Contains("cannot open the lock file", reason, StringComparison.Ordinal);
+    }
+
+    private static bool CanCreateFile(string folder)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "probe"), string.Empty);
+            File.Delete(Path.Combine(folder, "probe"));
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    // A failed start also leaves the files as they were: nothing is written over a folder the writer cannot continue.
+    private async Task<string> FailedStartAsync()
+    {
+        var before = Snapshot();
+        await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root), AuditWriterStatus.Failed);
+        Assert.False(writer.State.IsReady);
+        Assert.Equal(AuditWriterStatus.Failed, (await writer.Started).Status);
+        Assert.Equal(before, Snapshot());
+        return writer.State.Reason!;
+    }
+
+    private string Snapshot()
+    {
+        var files = new StringBuilder();
+        foreach (var name in _folder.FileNames())
+        {
+            if (!string.Equals(name, "gravenward.lock", StringComparison.Ordinal))
+            {
+                files.Append(name).Append(':').Append(Convert.ToHexString(File.ReadAllBytes(_folder.PathOf(name)))).Append(';');
+            }
+        }
+
+        return files.ToString();
+    }
+}

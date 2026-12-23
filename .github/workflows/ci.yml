@@ -44,14 +44,18 @@ jobs:
       - name: Broken policy stops the gateway at startup
         run: |
           printf 'version: 2\nroutes: []\n' > "$RUNNER_TEMP/broken.yaml"
+          # Every step that starts the gateway has an audit folder of its own (T11), never the default under /var/lib.
+          audit=$(mktemp -d "$RUNNER_TEMP/audit-XXXXXX")
           set +e
-          GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/broken.yaml" \
+          GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/broken.yaml" GRAVENWARD_AUDIT_DIR="$audit" \
             dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll 2> "$RUNNER_TEMP/err.txt"
           code=$?
           set -e
           cat "$RUNNER_TEMP/err.txt"
           test "$code" -eq 1
           grep -q "gravenward: policy error: $RUNNER_TEMP/broken.yaml:1:" "$RUNNER_TEMP/err.txt"
+          # Stopped before the audit writer started: the folder is untouched.
+          test -z "$(ls -A "$audit")"
 
       - name: http issuer stops the gateway without GRAVENWARD_ALLOW_HTTP_ISSUERS
         run: |
@@ -73,24 +77,28 @@ jobs:
                   methods: [GET]
                   require: { roles: [ContractorPortal] }
           EOF
+          audit=$(mktemp -d "$RUNNER_TEMP/audit-XXXXXX")
           set +e
-          GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/http-issuer.yaml" \
+          GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/http-issuer.yaml" GRAVENWARD_AUDIT_DIR="$audit" \
             timeout 60 dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll 2> "$RUNNER_TEMP/err.txt"
           code=$?
           set -e
           cat "$RUNNER_TEMP/err.txt"
           test "$code" -eq 1
           grep -qF "gravenward: issuer 'keycloak' authority must use https:// (GRAVENWARD_ALLOW_HTTP_ISSUERS is not true)" "$RUNNER_TEMP/err.txt"
+          test -z "$(ls -A "$audit")"
 
       - name: http issuer is allowed with GRAVENWARD_ALLOW_HTTP_ISSUERS=true
         run: |
-          # The policy file comes from the step before. Its issuer never answers, so the gateway runs but is not ready.
+          # The policy file comes from the step before. Its issuer never answers, so the gateway runs but is not ready;
+          # the audit folder is writable, so the issuer is the only reason.
           # ASPNETCORE_URLS is set to show it is ignored: only GRAVENWARD_LISTEN and GRAVENWARD_HEALTH_LISTEN are used.
           warning='gravenward: warning: GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests'
           out="$RUNNER_TEMP/http-issuer-out.txt"
           err="$RUNNER_TEMP/http-issuer-err.txt"
+          audit=$(mktemp -d "$RUNNER_TEMP/audit-XXXXXX")
           GRAVENWARD_POLICY_PATH="$RUNNER_TEMP/http-issuer.yaml" GRAVENWARD_ALLOW_HTTP_ISSUERS=true \
-            GRAVENWARD_LISTEN=127.0.0.1:18080 GRAVENWARD_HEALTH_LISTEN=127.0.0.1:18081 \
+            GRAVENWARD_LISTEN=127.0.0.1:18080 GRAVENWARD_HEALTH_LISTEN=127.0.0.1:18081 GRAVENWARD_AUDIT_DIR="$audit" \
             ASPNETCORE_URLS=http://127.0.0.1:18089 \
             dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll > "$out" 2> "$err" &
           pid=$!
@@ -124,6 +132,17 @@ jobs:
           ready=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:18081/healthz/ready) || fail 'the health port did not answer'
           test "$ready" = '{"status":"not_ready"} 503' || fail "unexpected ready answer: $ready"
 
+          # T11: the audit chain starts all the same, and gateway_start records GRAVENWARD_ALLOW_HTTP_ISSUERS (IDN-12).
+          log="$audit/audit-000001.jsonl"
+          for _ in $(seq 1 50); do
+            grep -qF '"type":"gateway_start"' "$log" 2> /dev/null && break
+            sleep 0.2
+          done
+          # Canonical JSON sorts member names, so allow_http_issuers comes first.
+          grep -qE '^\{"allow_http_issuers":true,.*"type":"gateway_start",' "$log" \
+            || fail "gateway_start in $log does not record allow_http_issuers: $(cat "$log" 2> /dev/null)"
+          test -s "$audit/instance_id" || fail 'the audit folder has no instance_id file'
+
           # The health paths are not special on the main port.
           main=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:18080/healthz/live) || fail 'the main port did not answer'
           echo "$main" | grep -qE '^\{"error":"no_route","request_id":"[0-9A-HJKMNP-TV-Z]{26}"\} 404$' \
@@ -141,7 +160,8 @@ jobs:
       - name: CLI and gateway print the same --version line
         run: |
           cli=$(dotnet src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll --version)
-          gateway=$(dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll --version)
+          gateway=$(GRAVENWARD_AUDIT_DIR=$(mktemp -d "$RUNNER_TEMP/audit-XXXXXX") \
+            dotnet src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll --version)
           echo "cli:     $cli"
           echo "gateway: $gateway"
           test "$(printf '%s\n' "$cli" | wc -l)" -eq 1
