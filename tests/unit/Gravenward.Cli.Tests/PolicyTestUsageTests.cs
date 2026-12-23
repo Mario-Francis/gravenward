@@ -39,8 +39,10 @@ public sealed class PolicyTestUsageTests
         { _base + " --scope records.read", "--sub, --client, --role and --scope need --issuer" },
         { _base + " --expect maybe", "--expect must be allow or deny" },
         { _base + " --expect Allow", "--expect must be allow or deny" },
-        { _base + " --soap-operation 1Bad", "--soap-operation '1Bad' is not a valid SOAP operation name" },
-        { _base + " --soap-operation Get<Permit>", "--soap-operation 'Get<Permit>' is not a valid SOAP operation name" },
+        { _base + " --soap-operation 1Bad", "--soap-operation is not a valid SOAP operation name" },
+        { "--policy {sample} --method GET --path /api/records/health?x=1", "--path must not include a query string or fragment" },
+        { "--policy {sample} --method GET --path /api/records/health#top", "--path must not include a query string or fragment" },
+        { _base + " --soap-operation Get<Permit>", "--soap-operation is not a valid SOAP operation name" },
     };
 
     [Theory]
@@ -62,7 +64,7 @@ public sealed class PolicyTestUsageTests
     {
         var result = PolicyTest($"{_base} --issuer {issuer} --role VendorSupport --expect allow");
 
-        string[] expected = [PolicyTestCommand.CaFilesNote, $"gravenward: --issuer '{issuer}' is not an issuer name in the policy file{_helpHint}"];
+        string[] expected = [PolicyTestCommand.CaFilesNote, $"gravenward: --issuer is not an issuer name in the policy file (issuers: entra, keycloak){_helpHint}"];
         Assert.Equal(2, result.ExitCode);
         Assert.Empty(result.Stdout);
         Assert.Equal(expected, result.StderrLines);

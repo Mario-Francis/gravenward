@@ -12,7 +12,7 @@ public static class PolicyLoader
     public static GatewayPolicy Load(string path) => Load(path, PolicyLoadOptions.Default);
 
     /// <exception cref="PolicyLoadException">The file cannot be read or fails a check.</exception>
-    public static GatewayPolicy Load(string path, PolicyLoadOptions options)
+    internal static GatewayPolicy Load(string path, PolicyLoadOptions options)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(options);

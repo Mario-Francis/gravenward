@@ -97,6 +97,12 @@ internal static class PolicyTestCommand
             return UsageError(stderr, $"{_path} is required");
         }
 
+        // The gateway never sees a query or fragment in the path it checks, so neither may be given here.
+        if (path.Contains('?', StringComparison.Ordinal) || path.Contains('#', StringComparison.Ordinal))
+        {
+            return UsageError(stderr, $"{_path} must not include a query string or fragment");
+        }
+
         if (options.Issuer is null
             && (options.Subject is not null || options.Client is not null || options.Roles.Count > 0 || options.Scopes.Count > 0))
         {
@@ -105,7 +111,7 @@ internal static class PolicyTestCommand
 
         if (options.SoapOperation is { } givenOperation && !PolicyText.IsValidSoapOperation(givenOperation))
         {
-            return UsageError(stderr, $"{_soapOperation} '{PolicyText.Show(givenOperation)}' is not a valid SOAP operation name");
+            return UsageError(stderr, $"{_soapOperation} is not a valid SOAP operation name");
         }
 
         GatewayPolicy policy;
@@ -128,7 +134,9 @@ internal static class PolicyTestCommand
         if (options.Issuer is { } issuerName
             && !policy.Issuers.Any(issuer => string.Equals(issuer.Name, issuerName, StringComparison.Ordinal)))
         {
-            return UsageError(stderr, $"{_issuer} '{PolicyText.Show(issuerName)}' is not an issuer name in the policy file");
+            // The value isn't echoed, in case a token was pasted into it.
+            var names = string.Join(", ", policy.Issuers.Select(issuer => issuer.Name));
+            return UsageError(stderr, $"{_issuer} is not an issuer name in the policy file (issuers: {names})");
         }
 
         var request = new DecisionRequest

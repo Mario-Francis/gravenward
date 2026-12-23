@@ -1,7 +1,7 @@
 namespace Gravenward.Core.Policy;
 
 /// <summary>Which load-time checks <see cref="PolicyLoader"/> runs.</summary>
-public sealed class PolicyLoadOptions
+internal sealed class PolicyLoadOptions
 {
     /// <summary>Every POL-9 check.</summary>
     public static PolicyLoadOptions Default { get; } = new();

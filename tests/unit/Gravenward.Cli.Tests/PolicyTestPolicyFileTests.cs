@@ -35,7 +35,7 @@ public sealed class PolicyTestPolicyFileTests : IDisposable
         { _validPolicy.Replace("version: 1", "version: 2", StringComparison.Ordinal), "version must be 1", 1 },
         { _validPolicy + "\ncolour: blue\n", "unknown key 'colour' at the top level", 17 },
         { _validPolicy.Replace("- id: read", "- id: api", StringComparison.Ordinal), "duplicate ID 'api'", 13 },
-        { _validPolicy.Replace("        methods: [GET]\n", string.Empty, StringComparison.Ordinal), "needs at least one of methods, path or soap_operation", 13 },
+        { _validPolicy.ReplaceLineEndings("\n").Replace("        methods: [GET]\n", string.Empty, StringComparison.Ordinal), "needs at least one of methods, path or soap_operation", 13 },
         { _validPolicy.Replace("methods: [GET]", "soap_operation: [GetPermit]", StringComparison.Ordinal), "only allowed on routes with protocol: soap", 15 },
         { _validPolicy.Replace("methods: [GET]", "methods: [GET]\n        public: true", StringComparison.Ordinal), "cannot combine public and require", 16 },
         { _validPolicy.Replace("{ scopes: [api.read] }", "{ issuer: other }", StringComparison.Ordinal), "is not an issuer name defined in this file", 16 },
