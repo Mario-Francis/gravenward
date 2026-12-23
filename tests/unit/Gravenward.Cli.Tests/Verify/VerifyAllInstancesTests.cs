@@ -243,6 +243,27 @@ public sealed class VerifyAllInstancesTests : IDisposable
             result.Stderr);
     }
 
+    // Section 7.8 (Draft 21): one chain per instance, so a copied instance folder is refused before any chain is checked.
+    [Fact]
+    public void TwoSubfoldersWithTheSameInstanceIdAreAUsageError()
+    {
+        TwoInstances();
+        new TestChain().Start().Decisions(1).WriteTo(InstanceFolder("c"));
+        var expected =
+            $"the instance folders a and c have the same instance_id {TestChain.InstanceId}; with --all-instances, each instance must have one folder";
+
+        var text = RunVerify(_parent, "--all-instances");
+        var json = RunVerify(_parent, "--all-instances", "--json");
+
+        Assert.Equal(2, text.ExitCode);
+        Assert.Empty(text.Stdout);
+        Assert.Equal($"gravenward: {expected}{_helpHint}{Environment.NewLine}", text.Stderr);
+        Assert.Equal(2, json.ExitCode);
+        using var document = JsonDocument.Parse(json.Stdout);
+        Assert.Equal("error", document.RootElement.GetProperty("result").GetString());
+        Assert.Equal(expected, document.RootElement.GetProperty("error").GetString());
+    }
+
     [Fact]
     public void FileWithAllInstancesIsAUsageError()
     {

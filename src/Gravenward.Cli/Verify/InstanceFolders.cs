@@ -46,6 +46,7 @@ internal static class InstanceFolders
     /// folder.
     /// </summary>
     /// <exception cref="VerifyInputException">A file cannot be read.</exception>
+    /// <exception cref="VerifyUsageException">Two instance folders have the same <c>instance_id</c>.</exception>
     public static AllInstancesReport? Verify(string parent, IReadOnlyList<Anchor>? anchors)
     {
         var folders = new List<InstanceFolder>();
@@ -75,6 +76,16 @@ internal static class InstanceFolders
         if (folders.Count == 0)
         {
             return null;
+        }
+
+        // Section 7.8: one chain per instance, so two folders holding one instance_id cannot both be it.
+        if (folders.Where(folder => folder.InstanceId is not null)
+                .GroupBy(folder => folder.Instance, StringComparer.Ordinal)
+                .FirstOrDefault(group => group.Skip(1).Any()) is { } shared)
+        {
+            var names = shared.Select(folder => Show(folder.Name)).ToArray();
+            throw new VerifyUsageException(
+                $"the instance folders {string.Join(", ", names[..^1])} and {names[^1]} have the same instance_id {Show(shared.Key!)}; with --all-instances, each instance must have one folder");
         }
 
         var byInstance = (anchors ?? []).GroupBy(anchor => anchor.InstanceId, StringComparer.Ordinal).ToList();
