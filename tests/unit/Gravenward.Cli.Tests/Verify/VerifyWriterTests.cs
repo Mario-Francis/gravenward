@@ -5,7 +5,8 @@ using static Gravenward.Cli.Tests.Verify.VerifyRunner;
 namespace Gravenward.Cli.Tests.Verify;
 
 // T14 with the real writer (T11 to T13): chains it leaves after recovering a partly written line, after dropping denies,
-// and after finishing an interrupted first start all verify with no problem and no warning.
+// after finishing an interrupted first start, and after its oldest files were removed while it ran, all verify with
+// no problem and no warning.
 public sealed class VerifyWriterTests : IDisposable
 {
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(15);
@@ -281,6 +282,120 @@ public sealed class VerifyWriterTests : IDisposable
             Assert.Equal(lostInstanceId, missing.GetProperty("instance_id").GetString(), ignoreCase: true);
             Assert.Equal(2, missing.GetProperty("anchors").GetInt32());
         }
+    }
+
+    // Section 7.5, VER-3, retention while the gateway runs: the oldest log files, never the highest-numbered one, are
+    // removed while the writer appends. The writer keeps appending and rotating; a restart on the folder reads only the
+    // highest-numbered file, so it is ready (no refusal, no fault); and the chain verifies from the first file present,
+    // whose first entry is file_rotated. Anchors taken earlier on entries in the removed files are outside the retained
+    // log, not a problem, and an anchor in a file that is kept still matches. docs/deploy.md cites this test.
+    [Fact]
+    public async Task OldestFilesRemovedWhileTheWriterRunsLeaveAChainThatRestartsAndVerifies()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var options = new AuditWriterOptions { Folder = _folder, GatewayStart = GatewayStart(), RotateBytes = 1500 };
+        var stop = new JsonObject { ["type"] = "gateway_stop" };
+        var n = 0;
+        AuditSyncPoint startAnchor;
+        AuditSyncPoint? removedFileAnchor = null;
+        AuditSyncPoint keptFileAnchor;
+        long stopSeq;
+        var writer = await StartAsync(options);
+        await using (writer)
+        {
+            // gateway_start (seq 1), in audit-000001.jsonl, synced at the start.
+            startAnchor = writer.LastSynced!;
+            Assert.Equal(1L, startAnchor.Seq);
+
+            // Four files, with an anchor on the first entry of audit-000002.jsonl once it is forced to disk.
+            while (AuditFolder.ListLogFiles(_folder).Count < 4)
+            {
+                Assert.True(n < 200, "the log never reached 4 files");
+                var result = await writer.AppendAsync(Decision(n++), cancellationToken);
+                Assert.True(result.IsWritten, $"entry {n}: {result.Status}");
+                if (removedFileAnchor is null && AuditFolder.ListLogFiles(_folder).Count == 2)
+                {
+                    await WaitUntilAsync(
+                        () => writer.LastSynced?.Seq == result.Seq, () => $"last synced: {writer.LastSynced}");
+                    removedFileAnchor = writer.LastSynced!;
+                }
+            }
+
+            Assert.NotNull(removedFileAnchor);
+            Assert.Equal(LogPath(_folder, 4), AuditFolder.ListLogFiles(_folder)[^1]);
+
+            // The operator removes the two oldest files while the writer runs; audit-000004.jsonl is the one it writes.
+            File.Delete(LogPath(_folder, 1));
+            File.Delete(LogPath(_folder, 2));
+
+            // The writer keeps appending, and rotates again into audit-000005.jsonl.
+            AuditAppendResult last = default;
+            while (!File.Exists(LogPath(_folder, 5)))
+            {
+                Assert.True(n < 400, "the log never rotated after the removal");
+                last = await writer.AppendAsync(Decision(n++), cancellationToken);
+                Assert.True(last.IsWritten, $"entry {n}: {last.Status}");
+                Assert.True(writer.State.IsReady, writer.State.Reason);
+            }
+
+            await WaitUntilAsync(() => writer.LastSynced?.Seq == last.Seq, () => $"last synced: {writer.LastSynced}");
+            keptFileAnchor = writer.LastSynced!;
+            var stopped = await writer.AppendLastAsync(stop, cancellationToken);
+            Assert.True(stopped.IsWritten, stopped.Status.ToString());
+            stopSeq = stopped.Seq;
+        }
+
+        // A restart on the same folder reads only the highest-numbered file: ready, appends, and stops cleanly.
+        long restartStopSeq;
+        var restarted = await StartAsync(options);
+        await using (restarted)
+        {
+            Assert.True(restarted.State.IsReady, restarted.State.Reason);
+            Assert.True(restarted.GatewayStartSeq > stopSeq, $"gateway_start at {restarted.GatewayStartSeq}");
+            Assert.Equal(startAnchor.InstanceId, restarted.LastSynced!.InstanceId);
+            Assert.True((await restarted.AppendAsync(Decision(n++), cancellationToken)).IsWritten);
+            var stopped = await restarted.AppendLastAsync(stop, cancellationToken);
+            Assert.True(stopped.IsWritten, stopped.Status.ToString());
+            restartStopSeq = stopped.Seq;
+        }
+
+        var files = AuditFolder.ListLogFiles(_folder);
+        Assert.Equal(LogPath(_folder, 3), files[0]);
+        var firstPresent = JsonNode.Parse(File.ReadLines(files[0]).First())!.AsObject();
+        Assert.Equal(AuditFields.FileRotated, (string?)firstPresent[AuditFields.Type]);
+        var firstSeq = (long)firstPresent[AuditFields.Seq]!;
+        Assert.True(removedFileAnchor.Seq < firstSeq, $"anchor at {removedFileAnchor.Seq}, first seq {firstSeq}");
+        Assert.True(keptFileAnchor.Seq >= firstSeq, $"anchor at {keptFileAnchor.Seq}, first seq {firstSeq}");
+
+        // VER-1, VER-2: the chain verifies from the first file present, with no problem and no warning.
+        var json = VerifyAsJson(_folder);
+
+        Assert.Equal(0, json.ExitCode);
+        Assert.Equal("ok", json.Result);
+        Assert.False(json.HasProblem);
+        Assert.Empty(json.Warnings);
+        Assert.Equal(files.Count, json.Checked.GetProperty("files").GetInt32());
+        Assert.Equal(firstSeq, json.Checked.GetProperty("first_seq").GetInt64());
+        Assert.True(json.Checked.GetProperty("first_seq").GetInt64() > 0);
+        Assert.Equal(restartStopSeq, json.Checked.GetProperty("last_seq").GetInt64());
+
+        // VER-3: the anchors on entries in the removed files are outside the retained log, not a problem.
+        var anchors = WriteAnchors(
+            _temp.Root,
+            (startAnchor.InstanceId, startAnchor.Seq, startAnchor.Hash),
+            (removedFileAnchor.InstanceId, removedFileAnchor.Seq, removedFileAnchor.Hash),
+            (keptFileAnchor.InstanceId, keptFileAnchor.Seq, keptFileAnchor.Hash));
+        var anchored = VerifyAsJson(_folder, "--anchors", anchors);
+
+        Assert.Equal(0, anchored.ExitCode);
+        Assert.Equal("ok", anchored.Result);
+        Assert.False(anchored.HasProblem);
+        Assert.Empty(anchored.Warnings);
+        Assert.Equal(2, anchored.AnchorCount("outside_retained_log"));
+        Assert.Equal(1, anchored.AnchorCount("matched"));
+        Assert.Equal(0, anchored.AnchorCount("hash_differs"));
+        Assert.Equal(0, anchored.AnchorCount("missing_from_chain"));
+        Assert.Equal(0, anchored.Anchors.GetProperty("problem_count").GetInt32());
     }
 
     private static AuditGatewayStart GatewayStart() =>
