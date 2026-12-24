@@ -4,8 +4,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-## [0.1.0-rc.1] - 2026-12-24
-
 ### Added
 
 - Repository scaffold (T01): solution with `Gravenward.Gateway`, `Gravenward.Core`, `Gravenward.Audit` and `Gravenward.Cli` projects, a unit test project, shared build settings (nullable on, warnings as errors, .NET analyzers), `.editorconfig`, `AGENTS.md`, a stub README, the Apache 2.0 license and a CI workflow that builds and tests every pull request.
