@@ -17,6 +17,11 @@ internal static class PathInputs
         ".", "..", "...", "x.", "x ", "~1", "ADMINI~1", "x~9", "~", "%", "%2e", "%2F", "\\", ";", ":", "::$DATA", "\t",
         "\0", "\u007F", "\u0085", "\u009F", "\uFF0E", "\uFF0F", "\uFF3C", "\u2215", "\uFFFD", "\uD800", "\uDC00",
         "\uFF41", "\u00A0", "\u2044", "?", "#", "*", "@", "+", "=", ",", "\u3000",
+
+        // Section 6.4 (Draft 29) and its edges: fullwidth forms (U+FF01 to U+FF5E), the characters either side of that
+        // range, ﹨ ﹒ ․ ¥ ₩, more space separators, and U+2025 and the zero width space, which the section leaves out.
+        "\uFF1A", "\uFF5E", "\uFF11", "\uFF01", "\uFF5F", "\uFF61", "\uFF00", "\uFE68", "\uFE52", "\u2024", "\u2025",
+        "\u00A5", "\u20A9", "\u1680", "\u2000", "\u200A", "\u200B", "\u202F", "\u205F",
     ];
 
     private static readonly string[] _rawPieces =
@@ -24,7 +29,8 @@ internal static class PathInputs
         "a", "admin", "x.y", ".", "..", "%2e", "%2E", "%2e%2e", ".%2e", "%2e.", "%252e", "%2F", "%2f", "%5C", "%3B",
         "%3A", "%20", "%00", "%01", "%7F", "%FF", "%C3%BC", "%C0%AE", "%E0%80%AE", "%EF%BC%8F", "%EF%BC%8E",
         "%E2%88%95", "%", "%z", "%zz", "%2", "~1", "ADMINI~1", "\\", ";", ":", "::$DATA", "%3F", "%23", "+", "@", "!",
-        "$", "'",
+        "$", "'", "%EF%BC%9A", "%EF%BD%9E", "%EF%BC%91", "%EF%BD%81", "%EF%BD%A1", "%EF%B9%A8", "%EF%B9%92",
+        "%E2%80%A4", "%C2%A5", "%E2%82%A9", "%C2%A0", "%E3%80%80", "%E2%80%8B",
     ];
 
     public static string DecodedPath(Random random)

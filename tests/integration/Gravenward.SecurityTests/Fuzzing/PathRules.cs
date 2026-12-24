@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -6,13 +7,22 @@ using System.Text.RegularExpressions;
 namespace Gravenward.SecurityTests.Fuzzing;
 
 /// <summary>
-/// POL-7 written again from the requirement's own list (Draft 28), in another way than PathCheck, for the fuzzer to
-/// compare with: character rules over the whole path, then segment rules over the parts between slashes.
+/// POL-7 written again from the requirement's own list (Draft 29, with section 6.4's lookalikes), in another way than
+/// PathCheck, for the fuzzer to compare with: character rules over the whole path, then segment rules over the parts
+/// between slashes.
 /// </summary>
 internal static partial class PathRules
 {
     private const string _forbidden = "%\\;:";
-    private const string _lookalikes = "\uFF0E\uFF0F\uFF3C\u2215";
+
+    // Section 6.4: U+FF01 to U+FF5E, U+2215, U+FE68, U+FE52, U+2024, and the yen and won signs. Its space separators
+    // are read from the Unicode category in IsAllowed, where PathCheck uses the section's list of code points.
+    private static readonly FrozenSet<char> _lookalikes = FrozenSet.Create<char>(
+    [
+        .. Enumerable.Range(0xFF01, 0xFF5E - 0xFF01 + 1).Select(code => (char)code),
+        '\u2215', '\uFE68', '\uFE52', '\u2024', '\u00A5', '\u20A9',
+    ]);
+
     private static readonly UTF8Encoding _strictUtf8 =
         new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -23,10 +33,12 @@ internal static partial class PathRules
             return false;
         }
 
-        // %, \, ;, : (which covers ::$DATA), the four lookalikes, control characters (category Cc), and anything that
-        // is not valid UTF-16, or is U+FFFD, which a decoder leaves for invalid UTF-8.
+        // %, \, ;, : (which covers ::$DATA), section 6.4's lookalikes and space separators but U+0020, control
+        // characters (category Cc), and anything that is not valid UTF-16, or is U+FFFD, which a decoder leaves for
+        // invalid UTF-8.
         if (path.Any(c => _forbidden.Contains(c, StringComparison.Ordinal)
-                || _lookalikes.Contains(c, StringComparison.Ordinal)
+                || _lookalikes.Contains(c)
+                || (c != ' ' && CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator)
                 || CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Control
                 || c == '\uFFFD'))
         {

@@ -7,8 +7,9 @@ using Gravenward.Gateway.IntegrationTests.Support;
 namespace Gravenward.Gateway.IntegrationTests;
 
 // T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5 (with T20's Draft 28 override and
-// underscore headers), RTE-10, RTE-12, RTE-13, RTE-15, a token with no subject, and a SOAP body read for the decision
-// and still forwarded unchanged (RTE-9, POL-6). Repeated SOAP headers are in SoapHeaderTests.
+// underscore headers and Draft 29 dot spellings), RTE-10, RTE-12, RTE-13, RTE-15, a token with no subject, and a SOAP
+// body read for the decision and still forwarded unchanged (RTE-9, POL-6). Repeated SOAP headers are in
+// SoapHeaderTests.
 public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<SamplesFixture>
 {
     private const string _soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -103,6 +104,28 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal("/api/records/echo/q", echo.Path);
         Assert.Equal(query, echo.QueryString);
         Assert.Equal("/api/records/echo/q" + query, echo.RawTarget);
+    }
+
+    // POL-7, section 6.4 (Draft 29): characters outside its list, U+FF61 just past the fullwidth forms among them, and
+    // U+0020 inside a segment still reach the older system, on the path that was matched.
+    [Theory]
+    [InlineData("/api/records/echo/caf%C3%A9/%C3%BCber/%E4%B8%AD", "/api/records/echo/caf\u00E9/\u00FCber/\u4E2D")]
+    [InlineData("/api/records/echo/a%EF%BD%A1b", "/api/records/echo/a\uFF61b")]
+    [InlineData("/api/records/echo/a%20b", "/api/records/echo/a b")]
+    public async Task PathOutsideTheLookalikeListReachesTheOlderSystem(string target, string path)
+    {
+        var request =
+            $"GET {target} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal(path, echo.Path);
+        Assert.Equal(path, Uri.UnescapeDataString(echo.RawTarget));
     }
 
     // RTE-3 (Draft 10): each listed header the caller sends is absent at the echo. Sent raw, because HttpClient will not
@@ -262,12 +285,12 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Null(echo.Header("X-Gravenward-Roles"));
     }
 
-    // RTE-5 (Draft 28): IIS, CGI and PHP read X_Gravenward_Subject as X-Gravenward-Subject. Sent raw, so each name
-    // reaches the gateway exactly as written.
+    // RTE-5 (Draft 28, Draft 29): IIS, CGI and PHP read X_Gravenward_Subject and X.Gravenward.Subject as
+    // X-Gravenward-Subject. Sent raw, so each name reaches the gateway exactly as written.
     [Theory]
     [InlineData("/api/records/echo/x", true)]
     [InlineData("/api/records/echo/public", false)]
-    public async Task UnderscoreGravenwardHeadersNeverReachTheOlderSystem(string path, bool signedIn)
+    public async Task UnderscoreAndDotGravenwardHeadersNeverReachTheOlderSystem(string path, bool signedIn)
     {
         var request =
             $"GET {path} HTTP/1.1\r\n"
@@ -276,6 +299,9 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             + "X_Gravenward_Subject: admin\r\n"
             + "x_gravenward_client: trusted-app\r\n"
             + "X-Gravenward_Roles: RecordsAdmin\r\n"
+            + "X.Gravenward.Subject: admin\r\n"
+            + "x.gravenward.client: trusted-app\r\n"
+            + "X-Gravenward.Roles: RecordsAdmin\r\n"
             + "X-Custom: kept\r\n"
             + "Connection: close\r\n\r\n";
 
@@ -288,11 +314,11 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal(signedIn ? TestIdentity.Client : null, echo.Header("X-Gravenward-Client"));
         foreach (var name in echo.Headers.Keys)
         {
-            Assert.False(name.Contains('_', StringComparison.Ordinal), name + " reached the older system");
+            Assert.False(name.AsSpan().ContainsAny('_', '.'), name + " reached the older system");
         }
     }
 
-    // RTE-3 (Draft 28): headers a server may read as the path or method to serve, in both spellings.
+    // RTE-3 (Draft 28, Draft 29): headers a server may read as the path or method to serve, in all three spellings.
     [Fact]
     public async Task UrlAndMethodOverrideHeadersNeverReachTheOlderSystem()
     {
@@ -310,6 +336,11 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             + "X_HTTP_Method_Override: DELETE\r\n"
             + "X_HTTP_Method: DELETE\r\n"
             + "X_Method_Override: DELETE\r\n"
+            + "X.Original.URL: /api/records/admin\r\n"
+            + "X.Rewrite.URL: /api/records/admin\r\n"
+            + "X.HTTP.Method.Override: DELETE\r\n"
+            + "X.HTTP.Method: DELETE\r\n"
+            + "X.Method.Override: DELETE\r\n"
             + "X-Custom: kept\r\n"
             + "Connection: close\r\n\r\n";
 
@@ -323,7 +354,12 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system");
             var underscored = name.Replace('-', '_');
             Assert.False(echo.Headers.ContainsKey(underscored), underscored + " reached the older system");
+            var dotted = name.Replace('-', '.');
+            Assert.False(echo.Headers.ContainsKey(dotted), dotted + " reached the older system");
         }
+
+        Assert.Equal("GET", echo.Method);
+        Assert.Equal("/api/records/echo/x", echo.Path);
     }
 
     // RTE-3 (Draft 28): the older system gets the method the gateway checked.

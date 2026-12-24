@@ -12,6 +12,7 @@ public sealed class PathBypassTests(SecurityGateway gateway) : IClassFixture<Sec
 {
     private const string _admin = "/api/records/admin";
     private const string _aAdmin = "/api/records/a/admin";
+    private const string _administration = "/api/records/administration";
 
     // Kestrel removes the dot segments before the app sees the path, so this is the raw target check (RawTargetCheck).
     [Theory]
@@ -130,7 +131,7 @@ public sealed class PathBypassTests(SecurityGateway gateway) : IClassFixture<Sec
     [InlineData("/api/records/ADMINI%7E1")]
     public async Task ShortNameIsRejected(string target)
     {
-        await gateway.AliasRejectedAsync(target, "/api/records/administration");
+        await gateway.AliasRejectedAsync(target, _administration);
     }
 
     // The short-names route sets allow_tilde_digit: true, which lets short names through and nothing else.
@@ -253,7 +254,8 @@ public sealed class PathBypassTests(SecurityGateway gateway) : IClassFixture<Sec
         await gateway.DeniedAsync(RawRequest.Get(target, gateway.Token()), 403, "explicit_deny");
     }
 
-    // Draft 28: a backend's best-fit conversion to a non-Unicode code page turns these into '/', '.', '\' and '/'.
+    // Section 6.4 (Draft 28's four): a backend's best-fit conversion to a non-Unicode code page turns these into '/',
+    // '.', '\' and '/'.
     [Theory]
     [SecurityCase("P7-22")]
     [InlineData("/api/records/a%EF%BC%8F..%EF%BC%8Fadmin")]
@@ -264,5 +266,59 @@ public sealed class PathBypassTests(SecurityGateway gateway) : IClassFixture<Sec
     public async Task LookalikeCharacterIsRejected(string target)
     {
         await gateway.AliasRejectedAsync(target, _admin);
+    }
+
+    // Section 6.4 (Draft 29): the rest of the fullwidth forms of printable ASCII, letters included (ａdmin best-fits to
+    // admin), and the other characters a best-fit conversion turns into '.' or '\'.
+    [Theory]
+    [SecurityCase("P7-23")]
+    [InlineData("/api/records/admin%EF%BC%9A%EF%BC%9A$DATA", _admin)] // admin：：$DATA
+    [InlineData("/api/records/ADMINI%EF%BD%9E%EF%BC%91", _administration)] // ADMINI～１
+    [InlineData("/api/records/admin%EF%BC%9Bx=1", _admin)] // admin；x=1
+    [InlineData("/api/records/%EF%BD%81dmin", _admin)] // ａdmin
+    [InlineData("/api/records/%EF%BC%A1DMIN/x", _admin + "/x")] // ＡDMIN/x
+    [InlineData("/api/records/a%EF%B9%A8..%EF%B9%A8admin", _admin)] // a﹨..﹨admin
+    [InlineData("/api/records/admin%EF%B9%92", _admin)] // admin﹒
+    [InlineData("/api/records/admin%E2%80%A4", _admin)] // admin․
+    [InlineData("/api/records/a%C2%A5..%C2%A5admin", _admin)] // a¥..¥admin
+    [InlineData("/api/records/a%E2%82%A9..%E2%82%A9admin", _admin)] // a₩..₩admin
+    public async Task BestFitLookalikeIsRejected(string target, string plainPath)
+    {
+        await gateway.AliasRejectedAsync(target, plainPath);
+    }
+
+    // Section 6.4 (Draft 29): every space separator but U+0020, which a best-fit conversion turns into a space, so
+    // admin followed by one is the trailing-space alias of admin.
+    [Theory]
+    [SecurityCase("P7-24")]
+    [InlineData("/api/records/admin%C2%A0")] // U+00A0
+    [InlineData("/api/records/admin%E1%9A%80")] // U+1680
+    [InlineData("/api/records/admin%E2%80%80")] // U+2000
+    [InlineData("/api/records/admin%E2%80%85")] // U+2005
+    [InlineData("/api/records/admin%E2%80%8A")] // U+200A
+    [InlineData("/api/records/admin%E2%80%AF")] // U+202F
+    [InlineData("/api/records/admin%E2%81%9F")] // U+205F
+    [InlineData("/api/records/admin%E3%80%80")] // U+3000
+    public async Task SpaceSeparatorIsRejected(string target)
+    {
+        await gateway.AliasRejectedAsync(target, _admin);
+    }
+
+    // The controls for section 6.4: other characters, U+0020 inside a segment, and U+FF5F and U+FF61 just past the
+    // fullwidth range are still allowed, and forwarded as matched.
+    [Theory]
+    [SecurityCase("P7-23")]
+    [SecurityCase("P7-24")]
+    [InlineData("/api/records/caf%C3%A9/%C3%BCber/%E4%B8%AD", "/api/records/caf\u00E9/\u00FCber/\u4E2D")]
+    [InlineData("/api/records/a%EF%BD%9Fb", "/api/records/a\uFF5Fb")]
+    [InlineData("/api/records/a%EF%BD%A1b", "/api/records/a\uFF61b")]
+    [InlineData("/api/records/a%20b/c", "/api/records/a b/c")]
+    public async Task CharacterOutsideSection64IsForwarded(string target, string matchedPath)
+    {
+        var forwarded = await gateway.ForwardedAsync(RawRequest.Get(target, gateway.Token()));
+
+        Assert.Equal(matchedPath, Text(forwarded.Decision, "path"));
+        Assert.Equal(matchedPath, forwarded.Echo.Path);
+        Assert.Equal(matchedPath, Uri.UnescapeDataString(forwarded.Echo.RawTarget));
     }
 }

@@ -5,8 +5,8 @@ using Gravenward.Testing;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: RTE-6 and RTE-19, with T20's Draft 28 client IP headers. The tests connect from 127.0.0.1, which one gateway
-// trusts and the other does not.
+// T08: RTE-6 and RTE-19, with T20's Draft 28 client IP headers and Draft 29 dot spellings. The tests connect from
+// 127.0.0.1, which one gateway trusts and the other does not.
 public sealed class ForwardedHeaderTests : IAsyncLifetime
 {
     private static readonly IPNetwork[] _loopbackTrusted = [IPNetwork.Parse("127.0.0.1/32")];
@@ -14,7 +14,8 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
     private static readonly string[] _removedClientIpHeaders =
     [
         "X_Forwarded_For", "x_forwarded_host", "X-Forwarded-Port", "X-Forwarded-Server", "Forwarded", "X-Real-IP",
-        "X_Real_IP", "True-Client-IP", "X-Client-IP", "CF-Connecting-IP",
+        "X_Real_IP", "True-Client-IP", "X-Client-IP", "CF-Connecting-IP", "X.Forwarded.For", "X.Forwarded.Proto",
+        "x.forwarded_host", "X.Real.IP", "CF.Connecting.IP",
     ];
 
     private readonly TestIdentity _identity = new();
@@ -144,8 +145,9 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
         Assert.Equal(IPAddress.Loopback, outcome.SourceIp);
     }
 
-    // RTE-6 (Draft 28): other client IP headers, X-Forwarded-* beyond the three, and the '_' spellings never reach the
-    // older system, from a trusted peer either; only the hyphen X-Forwarded-For is read and appended to.
+    // RTE-6 (Draft 28, Draft 29): other client IP headers, X-Forwarded-* beyond the three, and the '_' and '.'
+    // spellings never reach the older system, from a trusted peer either; only the hyphen X-Forwarded-For is read and
+    // appended to.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -168,6 +170,11 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
             + "True-Client-IP: 198.51.100.9\r\n"
             + "X-Client-IP: 198.51.100.9\r\n"
             + "CF-Connecting-IP: 198.51.100.9\r\n"
+            + "X.Forwarded.For: 198.51.100.9\r\n"
+            + "X.Forwarded.Proto: https\r\n"
+            + "x.forwarded_host: evil.example.test\r\n"
+            + "X.Real.IP: 198.51.100.9\r\n"
+            + "CF.Connecting.IP: 198.51.100.9\r\n"
             + "Connection: close\r\n\r\n";
 
         var response = await RawHttp.SendAsync(gateway.MainPort, request, cancellationToken);
@@ -179,6 +186,7 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
         }
 
         Assert.Equal(trusted ? "203.0.113.7, 127.0.0.1" : "127.0.0.1", echo.Header("X-Forwarded-For"));
+        Assert.Equal("http", echo.Header("X-Forwarded-Proto"));
         Assert.Equal("records.example.test", echo.Header("X-Forwarded-Host"));
         var outcome = await gateway.Outcomes.WaitForAsync(echo.Header("X-Gravenward-Request-Id")!, cancellationToken);
         Assert.Equal(trusted ? IPAddress.Parse("203.0.113.7") : IPAddress.Loopback, outcome.SourceIp);

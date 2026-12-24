@@ -2,7 +2,8 @@
 
 Every TST-6 case has a stable ID, listed below with the tests that cover it. The IDs follow each requirement's test
 column, then the other cases of its text; cases added later (Draft 28's underscore, override, client IP and lookalike
-cases) get the next free number, so no ID ever changes meaning. The catalogue in code is
+cases, and Draft 29's dot spellings and the other lookalikes of requirements section 6.4) get the next free number, so
+no ID ever changes meaning. The catalogue in code is
 `tests/integration/Gravenward.SecurityTests/SecurityCases.cs`; `CatalogueTests` fails when a case has no test, a test
 names an unknown ID, a case or one of its tests is missing from this page, a row's requirement or case differs from the
 catalogue, a row lists a test that is not tagged with its ID, or the Compose smoke table below differs from the tags in
@@ -65,6 +66,7 @@ The requirement's paths `/a/...` and `/admin...` are sent under the route's pref
 | HDR-15 | RTE-5 (Draft 28) | Underscore spellings such as X_Gravenward_Subject, public and signed in | `HeaderSpoofingTests.UnderscoreGravenwardHeadersNeverReachTheOlderSystem` |
 | HDR-16 | RTE-3 (Draft 28) | URL and method override headers removed; an overridden GET stays a GET | `HeaderSpoofingTests.UrlAndMethodOverrideHeadersNeverReachTheOlderSystem`<br>`HeaderSpoofingTests.GetWithAMethodOverrideReachesTheOlderSystemAsAPlainGet` |
 | HDR-17 | RTE-6 (Draft 28) | X-Real-IP and other client IP headers, other X-Forwarded-\*, X_Forwarded_\* | `HeaderSpoofingTests.OtherClientIpHeadersNeverReachTheOlderSystem`<br>`TrustedPeerHeaderTests.UnderscoreAndOtherClientIpHeadersFromATrustedPeerAreRemovedNotRead` |
+| HDR-18 | RTE-3, RTE-5, RTE-6 (Draft 29) | Dot spellings such as X.Gravenward.Subject, X.HTTP.Method.Override, X.Real.IP and X.Forwarded.For | `HeaderSpoofingTests.DotSpellingsOfRemovedHeadersNeverReachTheOlderSystem`<br>`TrustedPeerHeaderTests.DotForwardedHeadersFromATrustedPeerAreRemovedNotRead` |
 | P7-01 | POL-7 | `/a/../admin` | `PathBypassTests.DotDotSegmentIsRejected` |
 | P7-02 | POL-7 | `/a/%2e%2e/admin` | `PathBypassTests.EncodedDotDotSegmentIsRejected` |
 | P7-03 | POL-7 | `/a/%252e%252e/admin` | `PathBypassTests.DoubleEncodedDotDotSegmentIsRejected` |
@@ -86,7 +88,9 @@ The requirement's paths `/a/...` and `/admin...` are sent under the route's pref
 | P7-19 | POL-7 | A bare : | `PathBypassTests.BareColonIsRejected` |
 | P7-20 | POL-7 | The % left by an encoded slash (%2F) | `PathBypassTests.PercentLeftByAnEncodedSlashIsRejected` |
 | P7-21 | POL-7, RTE-3 | The path forwarded is the path that was matched | `PathBypassTests.ForwardedPathIsTheMatchedPath`<br>`PathBypassTests.EncodedOrRecasedPlainPathIsTheDeniedPath` |
-| P7-22 | POL-7 (Draft 28) | Lookalikes `/a／..／admin`, `/admin．`, `＼` and `∕` (U+FF0F, U+FF0E, U+FF3C, U+2215) | `PathBypassTests.LookalikeCharacterIsRejected`<br>`RawTargetTests.RawLookalikeIsRefusedByKestrel` |
+| P7-22 | POL-7, section 6.4 (Draft 28) | Lookalikes `/a／..／admin`, `/admin．`, `＼` and `∕` (U+FF0F, U+FF0E, U+FF3C, U+2215) | `PathBypassTests.LookalikeCharacterIsRejected`<br>`RawTargetTests.RawLookalikeIsRefusedByKestrel` |
+| P7-23 | POL-7, section 6.4 (Draft 29) | `/admin：：$DATA`, `/ADMINI～１`, the rest of U+FF01 to U+FF5E (fullwidth letters too), `﹨`, `﹒`, `․`, `¥` and `₩` | `PathBypassTests.BestFitLookalikeIsRejected`<br>`PathBypassTests.CharacterOutsideSection64IsForwarded`<br>`RawTargetTests.RawBestFitLookalikeIsRefusedByKestrel` |
+| P7-24 | POL-7, section 6.4 (Draft 29) | Space separators other than U+0020, such as U+00A0 and U+3000 | `PathBypassTests.SpaceSeparatorIsRejected`<br>`PathBypassTests.CharacterOutsideSection64IsForwarded`<br>`RawTargetTests.RawSpaceSeparatorIsRefusedByKestrel` |
 | P6-01 | POL-6 | SOAPAction GetPermit, Body DeletePermit (SOAP 1.1): soap_action_mismatch | `SoapBypassTests.SoapActionNamingAnotherOperationIsMismatch` |
 | P6-02 | POL-6 | Content-Type action GetPermit, Body DeletePermit (SOAP 1.2): soap_action_mismatch | `SoapBypassTests.ContentTypeActionNamingAnotherOperationIsMismatch` |
 | P6-03 | POL-6 | SOAPAction and Content-Type action both present, one wrong: soap_action_mismatch | `SoapBypassTests.SoapActionAndContentTypeActionMustBothMatch` |
@@ -149,7 +153,7 @@ characters.
 
 | Test | Invariants |
 |---|---|
-| `PathFuzzTests.PathCheckAgreesWithTheRequirement` | `PathCheck` never throws and answers the same twice; it agrees with `PathRules`, POL-7 written again from the requirement (Draft 28's lookalikes included), with and without `allow_tilde_digit`; with it the allowed paths are a superset that differs only by 8.3 short names. |
+| `PathFuzzTests.PathCheckAgreesWithTheRequirement` | `PathCheck` never throws and answers the same twice; it agrees with `PathRules`, POL-7 written again from the requirement (section 6.4's lookalikes included, Draft 29), with and without `allow_tilde_digit`; with it the allowed paths are a superset that differs only by 8.3 short names. |
 | `PathFuzzTests.RawTargetCheckFindsEveryDotSegment` | `RawTargetCheck` never throws and answers the same twice; a target without `%` is rejected exactly when a segment of its path is `.` or `..`; every target agrees with `PathRules.IsRawTargetRejected`, which decodes each segment that holds a `%` once as strict UTF-8 and rejects exactly when a decode fails, a decoded segment is `.` or `..`, or there is no path to check. |
 | `PathFuzzTests.DecisionEngineRejectsAtThePathStepExactlyWhenTheCheckDoes` | The decision engine gives `path_rejected` exactly when a route matched and the path check (with that route's `allow_tilde_digit`) or the raw target check rejected the path; never `internal_error`; the same decision twice. |
 | `WireFuzzTests.ForwardedPathsPassThePathCheckAndAreTheMatchedPaths` | A few hundred random raw targets through the gateway: no 5xx; every request the upstream got has a path that passes POL-7 and equals the path its decision entry recorded, and the query as sent; only the gateway's own answers carry a request ID. |

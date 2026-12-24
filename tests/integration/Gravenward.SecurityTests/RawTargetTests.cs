@@ -73,6 +73,29 @@ public sealed class RawTargetTests(SecurityGateway gateway) : IClassFixture<Secu
         await gateway.AliasRejectedAsync(Encode(path), _admin);
     }
 
+    // Section 6.4 (Draft 29), as raw UTF-8 bytes.
+    [Theory]
+    [SecurityCase("P7-23")]
+    [InlineData("/api/records/admin\uFF1A\uFF1A$DATA")]
+    [InlineData("/api/records/\uFF41dmin")]
+    [InlineData("/api/records/a\u00A5..\u00A5admin")]
+    [InlineData("/api/records/admin\u2024")]
+    public async Task RawBestFitLookalikeIsRefusedByKestrel(string path)
+    {
+        await gateway.KestrelRefusedAsync(RawRequest.GetBytes(Encoding.UTF8.GetBytes(path), gateway.Token()));
+        await gateway.AliasRejectedAsync(Encode(path), _admin);
+    }
+
+    [Theory]
+    [SecurityCase("P7-24")]
+    [InlineData("/api/records/admin\u00A0")]
+    [InlineData("/api/records/admin\u3000")]
+    public async Task RawSpaceSeparatorIsRefusedByKestrel(string path)
+    {
+        await gateway.KestrelRefusedAsync(RawRequest.GetBytes(Encoding.UTF8.GetBytes(path), gateway.Token()));
+        await gateway.AliasRejectedAsync(Encode(path), _admin);
+    }
+
     private static string Encode(string path)
     {
         var encoded = new StringBuilder();

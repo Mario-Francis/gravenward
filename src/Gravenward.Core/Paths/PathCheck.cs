@@ -120,9 +120,15 @@ public static class PathCheck
         return false;
     }
 
-    // Fullwidth full stop, solidus and reverse solidus, and the division slash: a backend that converts the path to a
-    // non-Unicode code page may best-fit them to '.', '/' and '\' after the check (POL-7, Draft 28).
-    private static bool IsLookalike(char c) => c is '\uFF0E' or '\uFF0F' or '\uFF3C' or '\u2215';
+    // Requirements section 6.4 (POL-7, Draft 29): characters that a backend converting the path to a non-Unicode code
+    // page may best-fit to ASCII ones such as '.', '/', '\', ':', '~', a digit or a space. The space separators are the
+    // section's own list (today's category Zs but U+0020), not char.GetUnicodeCategory, so a later Unicode version
+    // cannot change what is rejected.
+    private static bool IsLookalike(char c) =>
+        c is (>= '\uFF01' and <= '\uFF5E') // the fullwidth forms of printable ASCII
+            or '\u2215' or '\uFE68' or '\uFE52' or '\u2024' // ∕, ﹨, ﹒ and ․
+            or '\u00A5' or '\u20A9' // yen and won signs: '\' in the Japanese and Korean code pages
+            or '\u00A0' or '\u1680' or (>= '\u2000' and <= '\u200A') or '\u202F' or '\u205F' or '\u3000';
 
     private static bool IsDotSegment(ReadOnlySpan<char> segment) => segment is "." or "..";
 }

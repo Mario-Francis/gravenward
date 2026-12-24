@@ -229,7 +229,7 @@ public sealed class GatewayTransformerTests
     }
 
     // RTE-3 (Draft 28): a server may serve the path or method these name instead of the one the gateway checked. The
-    // '_' spellings go too, as IIS maps both to the same server variable.
+    // '_' and '.' spellings go too (Draft 29), as IIS, CGI and PHP map them to the same server variable.
     [Theory]
     [InlineData("X-Original-URL")]
     [InlineData("x-original-url")]
@@ -243,6 +243,12 @@ public sealed class GatewayTransformerTests
     [InlineData("x_http_method")]
     [InlineData("X-Method-Override")]
     [InlineData("X_METHOD_OVERRIDE")]
+    [InlineData("X.Original.URL")]
+    [InlineData("x.rewrite.url")]
+    [InlineData("X.HTTP.Method.Override")]
+    [InlineData("X-HTTP.Method_Override")]
+    [InlineData("X.HTTP.Method")]
+    [InlineData("X.Method-Override")]
     public async Task UrlAndMethodOverrideHeadersAreRemoved(string name)
     {
         var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
@@ -255,8 +261,8 @@ public sealed class GatewayTransformerTests
         Assert.Equal("kept", Value(proxyRequest, "X-Custom"));
     }
 
-    // RTE-6 (Draft 28): the gateway is the trust boundary for the client IP. X_Forwarded_For is not X-Forwarded-For, so
-    // it is removed rather than read.
+    // RTE-6 (Draft 28): the gateway is the trust boundary for the client IP. X_Forwarded_For and X.Forwarded.For
+    // (Draft 29) are not X-Forwarded-For, so they are removed rather than read.
     [Theory]
     [InlineData("Forwarded")]
     [InlineData("X-Real-IP")]
@@ -273,6 +279,14 @@ public sealed class GatewayTransformerTests
     [InlineData("X_Forwarded_For")]
     [InlineData("X_Forwarded_Proto")]
     [InlineData("x_forwarded-host")]
+    [InlineData("X.Real.IP")]
+    [InlineData("True.Client.IP")]
+    [InlineData("X.Client_IP")]
+    [InlineData("cf.connecting.ip")]
+    [InlineData("X.Forwarded.Port")]
+    [InlineData("X.Forwarded.For")]
+    [InlineData("X.Forwarded.Proto")]
+    [InlineData("x.forwarded_host")]
     public async Task OtherClientIpHeadersAreRemoved(string name)
     {
         var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
@@ -286,13 +300,17 @@ public sealed class GatewayTransformerTests
         Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
     }
 
-    // RTE-6, RTE-19: a trusted peer's X-Forwarded-For is appended to; its X_Forwarded_For is not read or passed on.
-    [Fact]
-    public async Task UnderscoreForwardedForFromATrustedPeerIsRemovedNotAppended()
+    // RTE-6, RTE-19: a trusted peer's X-Forwarded-For is appended to; its X_Forwarded_For or X.Forwarded.For is not
+    // read or passed on.
+    [Theory]
+    [InlineData("X_Forwarded_For")]
+    [InlineData("X.Forwarded.For")]
+    [InlineData("x.forwarded_for")]
+    public async Task UnderscoreOrDotForwardedForFromATrustedPeerIsRemovedNotAppended(string name)
     {
         var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));
         context.Request.Headers["X-Forwarded-For"] = "203.0.113.7";
-        context.Request.Headers["X_Forwarded_For"] = "198.51.100.9";
+        context.Request.Headers[name] = "198.51.100.9";
         var decision = context.Features.Get<GatewayRequest>()!.Decision;
         var forwarded = ForwardedHeaders.Compute(
             context.Connection.RemoteIpAddress,
@@ -307,19 +325,23 @@ public sealed class GatewayTransformerTests
         var proxyRequest = await TransformAsync(context);
 
         Assert.Equal("203.0.113.7, 10.0.0.5", Value(proxyRequest, "X-Forwarded-For"));
-        Assert.False(Has(proxyRequest, "X_Forwarded_For"));
+        Assert.False(Has(proxyRequest, name), name);
         Assert.Equal(IPAddress.Parse("203.0.113.7"), forwarded.SourceIp);
     }
 
-    // RTE-5 (Draft 28): IIS, CGI and PHP read X_Gravenward_Subject as X-Gravenward-Subject.
+    // RTE-5 (Draft 28, Draft 29): IIS, CGI and PHP read X_Gravenward_Subject and X.Gravenward.Subject as
+    // X-Gravenward-Subject.
     [Theory]
     [InlineData("/plain/x", "user-1")]
     [InlineData("/plain/public", null)]
-    public async Task UnderscoreSpellingsOfGravenwardHeadersAreRemoved(string path, string? subject)
+    public async Task UnderscoreAndDotSpellingsOfGravenwardHeadersAreRemoved(string path, string? subject)
     {
         var context = await AllowedContextAsync(path, Signed("user-1", "client-1"));
         string[] forged =
-            ["X_Gravenward_Subject", "x_gravenward_client", "X-Gravenward_Role", "X_GRAVENWARD-Request-Id"];
+        [
+            "X_Gravenward_Subject", "x_gravenward_client", "X-Gravenward_Role", "X_GRAVENWARD-Request-Id",
+            "X.Gravenward.Subject", "x.gravenward.client", "X-Gravenward.Role", "X.GRAVENWARD_Request.Id",
+        ];
         foreach (var name in forged)
         {
             context.Request.Headers[name] = "admin";
@@ -345,6 +367,10 @@ public sealed class GatewayTransformerTests
     [InlineData("X-HTTP-Method-Overrides")]
     [InlineData("X-Real-IP-Hint")]
     [InlineData("X_Custom")]
+    [InlineData("X.Custom")]
+    [InlineData("X.Gravenward")]
+    [InlineData("X.Forwarded")]
+    [InlineData("X.Real.IP.Hint")]
     public async Task SimilarNamesArePassedOn(string name)
     {
         var context = await AllowedContextAsync("/plain/x", Signed("user-1", "client-1"));

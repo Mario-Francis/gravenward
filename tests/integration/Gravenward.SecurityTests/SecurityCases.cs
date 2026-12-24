@@ -37,8 +37,13 @@ public static class SecurityCases
         new("HDR-15", "RTE-5 (Draft 28)", "Underscore spellings such as X_Gravenward_Subject, public and signed in"),
         new("HDR-16", "RTE-3 (Draft 28)", "URL and method override headers removed; an overridden GET stays a GET"),
         new("HDR-17", "RTE-6 (Draft 28)", "X-Real-IP and other client IP headers, other X-Forwarded-*, X_Forwarded_*"),
+        new(
+            "HDR-18",
+            "RTE-3, RTE-5, RTE-6 (Draft 29)",
+            "Dot spellings such as X.Gravenward.Subject, X.HTTP.Method.Override, X.Real.IP and X.Forwarded.For"),
 
-        // Paths: POL-7's test column, then the other cases of its text, then Draft 28's lookalikes.
+        // Paths: POL-7's test column, then the other cases of its text, then the lookalikes of section 6.4 as Draft 28
+        // and Draft 29 added them.
         new("P7-01", "POL-7", "/a/../admin"),
         new("P7-02", "POL-7", "/a/%2e%2e/admin"),
         new("P7-03", "POL-7", "/a/%252e%252e/admin"),
@@ -62,8 +67,17 @@ public static class SecurityCases
         new("P7-21", "POL-7, RTE-3", "The path forwarded is the path that was matched"),
         new(
             "P7-22",
-            "POL-7 (Draft 28)",
+            "POL-7, section 6.4 (Draft 28)",
             "Lookalikes /a\uFF0F..\uFF0Fadmin, /admin\uFF0E, \uFF3C and \u2215 (U+FF0F, U+FF0E, U+FF3C, U+2215)"),
+        new(
+            "P7-23",
+            "POL-7, section 6.4 (Draft 29)",
+            "/admin\uFF1A\uFF1A$DATA, /ADMINI\uFF5E\uFF11, the rest of U+FF01 to U+FF5E (fullwidth letters too), "
+                + "\uFE68, \uFE52, \u2024, \u00A5 and \u20A9"),
+        new(
+            "P7-24",
+            "POL-7, section 6.4 (Draft 29)",
+            "Space separators other than U+0020, such as U+00A0 and U+3000"),
 
         // SOAP: POL-6's test column, with the other cases of its text where they belong.
         new("P6-01", "POL-6", "SOAPAction GetPermit, Body DeletePermit (SOAP 1.1): soap_action_mismatch"),

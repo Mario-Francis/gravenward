@@ -74,4 +74,27 @@ public sealed class TrustedPeerHeaderTests(TrustedProxyGateway gateway) : IClass
         Assert.Null(echo.Header("CF-Connecting-IP"));
         HeaderSpoofingTests.AssertNoUnderscoreHeader(echo);
     }
+
+    // RTE-6 (Draft 29): X.Forwarded.For is not X-Forwarded-For, so a trusted peer's is removed, not read or
+    // appended to.
+    [Fact]
+    [SecurityCase("HDR-18")]
+    public async Task DotForwardedHeadersFromATrustedPeerAreRemovedNotRead()
+    {
+        var forwarded = await gateway.ForwardedAsync(RawRequest.Get(
+            _target,
+            gateway.Token(),
+            "X-Forwarded-For: 203.0.113.7",
+            "X.Forwarded.For: 198.51.100.9",
+            "X.Forwarded_Proto: https",
+            "X-Forwarded.Host: evil.example.test",
+            "X.Real.IP: 198.51.100.9"));
+
+        var echo = forwarded.Echo;
+        Assert.Equal("203.0.113.7, 127.0.0.1", echo.Header("X-Forwarded-For"));
+        Assert.Equal("http", echo.Header("X-Forwarded-Proto"));
+        Assert.Equal(RawRequest.Host, echo.Header("X-Forwarded-Host"));
+        Assert.Equal("203.0.113.7", Text(forwarded.Decision, "source_ip"));
+        HeaderSpoofingTests.AssertNoDotOrUnderscoreHeader(echo);
+    }
 }

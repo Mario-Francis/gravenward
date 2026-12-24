@@ -16,7 +16,7 @@ internal static class ForwardedHeaders
     public const string HostHeader = "X-Forwarded-Host";
 
     /// <summary>
-    /// Every name starting with this, with <c>_</c> read as <c>-</c>, is removed before the three are set.
+    /// Every name starting with this, with <c>_</c> and <c>.</c> read as <c>-</c>, is removed before the three are set.
     /// </summary>
     public const string Prefix = "X-Forwarded-";
 

@@ -110,6 +110,16 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
     [InlineData("/api/records/R-2001%EF%BC%8E")] // /api/records/R-2001．
     [InlineData("/api/records/x%EF%BC%BC..%EF%BC%BCR-2001")] // /api/records/x＼..＼R-2001
     [InlineData("/api/records/x%E2%88%95..%E2%88%95R-2001")] // /api/records/x∕..∕R-2001
+    [InlineData("/api/records/R-2001%EF%BC%9A%EF%BC%9A$DATA")] // /api/records/R-2001：：$DATA (Draft 29)
+    [InlineData("/api/records/RECORD%EF%BD%9E%EF%BC%91")] // /api/records/RECORD～１
+    [InlineData("/api/records/%EF%BC%B2-2001")] // /api/records/Ｒ-2001: a fullwidth letter
+    [InlineData("/api/records/x%C2%A5..%C2%A5R-2001")] // /api/records/x¥..¥R-2001
+    [InlineData("/api/records/x%E2%82%A9..%E2%82%A9R-2001")] // /api/records/x₩..₩R-2001
+    [InlineData("/api/records/x%EF%B9%A8..%EF%B9%A8R-2001")] // /api/records/x﹨..﹨R-2001
+    [InlineData("/api/records/R-2001%EF%B9%92")] // /api/records/R-2001﹒
+    [InlineData("/api/records/R-2001%E2%80%A4")] // /api/records/R-2001․
+    [InlineData("/api/records/R-2001%E3%80%80")] // /api/records/R-2001 followed by U+3000
+    [InlineData("/api/records/R-2001%C2%A0")] // /api/records/R-2001 followed by U+00A0
     public async Task PathTricksArePathRejected(string target)
     {
         var request = $"GET {target} HTTP/1.1\r\nHost: {SamplesFixture.RecordsHost}\r\nAuthorization: Bearer {samples.Identity.Token()}\r\n\r\n";

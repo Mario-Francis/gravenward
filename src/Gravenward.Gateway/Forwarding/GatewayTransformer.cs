@@ -13,9 +13,9 @@ namespace Gravenward.Gateway.Forwarding;
 /// The header rules for an allowed request (RTE-3 to RTE-6, RTE-12, RTE-13, RTE-19). The base class copies the caller's
 /// headers. This removes the hop-by-hop ones, any named in <c>Connection</c>, <c>Authorization</c> unless the route
 /// forwards it and the caller signed in, the URL and method override headers, <c>X-Gravenward-*</c>, every
-/// <c>X-Forwarded-*</c> and the other client IP headers, and only then sets the gateway's own. Names are compared with
-/// <c>_</c> read as <c>-</c>, as IIS, CGI and PHP map both spellings to the same server variable. The caller's other
-/// headers, such as <c>X-Request-Id</c> and <c>traceparent</c>, are passed on.
+/// <c>X-Forwarded-*</c> and the other client IP headers, and only then sets the gateway's own. Names are compared
+/// case-insensitively with <c>_</c> and <c>.</c> read as <c>-</c>, as IIS, CGI and PHP map those spellings to the same
+/// server variable. The caller's other headers, such as <c>X-Request-Id</c> and <c>traceparent</c>, are passed on.
 /// </summary>
 internal sealed class GatewayTransformer : HttpTransformer
 {
@@ -45,7 +45,7 @@ internal sealed class GatewayTransformer : HttpTransformer
 
     // RTE-3 (Draft 28): some servers serve the path or method these name instead of the one the gateway checked. RTE-6
     // (Draft 28): the gateway is the trust boundary for the client IP, so other proxies' client IP headers never pass.
-    // Compared with '_' read as '-'; RTE-3 only names the hyphen spellings, but an IIS backend reads both alike.
+    // Compared with '_' and '.' read as '-' (RTE-3, Draft 29).
     private static readonly FrozenSet<string> _alwaysRemoved = FrozenSet.Create<string>(
         StringComparer.OrdinalIgnoreCase,
         [
@@ -147,7 +147,8 @@ internal sealed class GatewayTransformer : HttpTransformer
         }
 
         // RTE-3, RTE-5, RTE-6, RTE-19. X-Forwarded-For, -Proto and -Host go too, and are set again below; only their
-        // hyphen spellings are read from a trusted peer, so X_Forwarded_For and the like are removed, not passed on.
+        // hyphen spellings are read from a trusted peer, so X_Forwarded_For, X.Forwarded.For and the like are removed,
+        // not passed on.
         foreach (var name in AlwaysRemovedNames(proxyRequest))
         {
             Remove(proxyRequest, name);
@@ -247,11 +248,22 @@ internal sealed class GatewayTransformer : HttpTransformer
 
     private static bool IsAlwaysRemoved(string name)
     {
-        var hyphenated = name.Replace('_', '-');
+        var hyphenated = Hyphenated(name);
         return hyphenated.StartsWith(IdentityHeaders.Prefix, StringComparison.OrdinalIgnoreCase)
             || hyphenated.StartsWith(ForwardedHeaders.Prefix, StringComparison.OrdinalIgnoreCase)
             || _alwaysRemoved.Contains(hyphenated);
     }
+
+    // '_' and '.' read as '-' (RTE-3, RTE-5, RTE-6). Most names hold neither, and are compared without a copy.
+    private static string Hyphenated(string name) =>
+        name.AsSpan().IndexOfAny('_', '.') < 0
+            ? name
+            : string.Create(name.Length, name, static (hyphenated, source) =>
+            {
+                source.AsSpan().CopyTo(hyphenated);
+                hyphenated.Replace('_', '-');
+                hyphenated.Replace('.', '-');
+            });
 
     private static void AddIfPresent(HttpRequestHeaders headers, string name, string? value)
     {

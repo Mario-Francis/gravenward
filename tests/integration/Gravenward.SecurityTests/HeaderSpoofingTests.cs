@@ -295,11 +295,59 @@ public sealed class HeaderSpoofingTests(SecurityGateway gateway) : IClassFixture
         Assert.Equal("127.0.0.1", Text(forwarded.Decision, "source_ip"));
     }
 
+    // RTE-3, RTE-5, RTE-6 (Draft 29): IIS, CGI and PHP read '.' in a header name as '-' too, so each of these is the
+    // header of the same name with hyphens.
+    [Theory]
+    [SecurityCase("HDR-18")]
+    [InlineData(_target, true)]
+    [InlineData(_public, false)]
+    public async Task DotSpellingsOfRemovedHeadersNeverReachTheOlderSystem(string target, bool signedIn)
+    {
+        var forwarded = await gateway.ForwardedAsync(RawRequest.Get(
+            target,
+            gateway.Token(),
+            "X.Gravenward.Subject: admin",
+            "x.gravenward.client: trusted-app",
+            "X-Gravenward.Roles: RecordsAdmin",
+            "X.GRAVENWARD_REQUEST.ID: forged",
+            "X.Original.URL: /api/records/admin",
+            "X.Rewrite.URL: /api/records/admin",
+            "X.HTTP.Method.Override: DELETE",
+            "X.HTTP.Method: DELETE",
+            "X.Method.Override: DELETE",
+            "X.Real.IP: 198.51.100.9",
+            "True.Client.IP: 198.51.100.9",
+            "X.Client.IP: 198.51.100.9",
+            "CF.Connecting.IP: 198.51.100.9",
+            "X.Forwarded.For: 198.51.100.9",
+            "X.Forwarded.Proto: https",
+            "X.Forwarded.Host: evil.example.test",
+            "X.Forwarded.Port: 8443"));
+
+        var echo = forwarded.Echo;
+        Assert.Equal("GET", echo.Method);
+        Assert.Equal(target, echo.Path);
+        Assert.Equal(signedIn ? TestIdentity.Subject : null, echo.Header("X-Gravenward-Subject"));
+        Assert.Equal(signedIn ? TestIdentity.Client : null, echo.Header("X-Gravenward-Client"));
+        Assert.Equal(forwarded.RequestId, echo.Header("X-Gravenward-Request-Id"));
+        Assert.Equal("127.0.0.1", echo.Header("X-Forwarded-For"));
+        Assert.Equal("127.0.0.1", Text(forwarded.Decision, "source_ip"));
+        AssertNoDotOrUnderscoreHeader(echo);
+    }
+
     internal static void AssertNoUnderscoreHeader(Echo echo)
     {
         foreach (var name in echo.Headers.Keys)
         {
             Assert.False(name.Contains('_', StringComparison.Ordinal), name + " reached the older system");
+        }
+    }
+
+    internal static void AssertNoDotOrUnderscoreHeader(Echo echo)
+    {
+        foreach (var name in echo.Headers.Keys)
+        {
+            Assert.False(name.AsSpan().ContainsAny('.', '_'), name + " reached the older system");
         }
     }
 }
