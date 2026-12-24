@@ -1728,9 +1728,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
         const string after = ". The folder is left as it is; to start a new chain there on purpose, move the "
             + "folder's contents aside (section 7.5)";
         var lastSeq = found.NextSeq - 1;
+
+        // The file the last entry was read from: the one before an empty highest file, after a rotation cut short
+        // (section 7.6, ContinueInto).
+        var lastPath = found.PreviousLogPath ?? found.LogPath;
         if (!string.Equals(found.InstanceId, _chainInstanceId, StringComparison.Ordinal))
         {
-            return "the last entry of " + found.LogPath + " has instance_id " + found.InstanceId + ", not "
+            return "the last entry of " + lastPath + " has instance_id " + found.InstanceId + ", not "
                 + _chainInstanceId + ", the chain this gateway had open: another gateway started a chain there, or "
                 + "another folder was put in the place of this one" + after;
         }
@@ -1741,7 +1745,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
         {
             var lastText = lastSeq.ToString(CultureInfo.InvariantCulture);
             var syncedText = synced.Seq.ToString(CultureInfo.InvariantCulture);
-            return "the chain in " + found.LogPath + " (instance_id " + found.InstanceId + ") ends at seq " + lastText
+            return "the chain in " + lastPath + " (instance_id " + found.InstanceId + ") ends at seq " + lastText
                 + ", before seq " + syncedText + ", the last entry this gateway had forced to disk: the log files "
                 + "were cut back, or put back from an older copy" + after;
         }
@@ -1824,10 +1828,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
             [AuditFields.Reason] = AuditFields.FsyncFailedReason,
         };
 
-        // In a new chain (an empty folder or an unfinished first start) whose first sync failed no entry is known to be
-        // on disk, not even chain_start, so last_synced_seq is left out: a field with no value is never written as null
-        // (section 7.3), and -1 is not a seq. An entry synced in another chain is not of this one, also when the new
-        // chain kept its instance_id, so only a sync in this chain and generation counts.
+        // Written only by an opening that continues the chain (an opening that starts a new chain writes none). In a
+        // chain this writer started itself (in an empty folder, or finishing an unfinished first start) whose first
+        // sync failed, no entry is known to be on disk, not even chain_start, so last_synced_seq is left out: a field
+        // with no value is never written as null (section 7.3), and -1 is not a seq. Only a sync in this chain and
+        // generation counts: an entry synced in a chain that is gone is not of this one, also when this chain kept its
+        // instance_id.
         var synced = _lastSynced is { } point && point.IsInChain(_instanceId, change.Generation)
             ? point.Seq
             : (long?)null;

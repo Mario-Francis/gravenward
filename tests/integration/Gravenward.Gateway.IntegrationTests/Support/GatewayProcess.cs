@@ -52,8 +52,9 @@ internal sealed class GatewayProcess : IAsyncDisposable
 
     /// <summary>
     /// Starts the gateway with <paramref name="policyYaml"/> on <paramref name="auditDirectory"/> and two free loopback
-    /// ports, and waits until its <c>/healthz/ready</c> answers 200. A process that exits first is started again on
-    /// other ports, so the folder may hold the start entries of more than one run.
+    /// ports, and waits until its <c>/healthz/ready</c> answers 200 and it has said that it listens on both ports (see
+    /// <see cref="WaitUntilReadyAsync"/>). A process that exits first is started again on other ports, so the folder
+    /// may hold the start entries of more than one run.
     /// </summary>
     /// <param name="environment">More gateway settings, such as <c>GRAVENWARD_ALLOW_HTTP_ISSUERS</c>.</param>
     public static async Task<GatewayProcess> StartReadyAsync(
@@ -347,6 +348,31 @@ internal sealed class GatewayProcess : IAsyncDisposable
 
     private void DisposeProcess() => _process.Dispose();
 
+    // Whether the host's lifetime lines so far name both of this process's addresses (see WaitUntilReadyAsync). The
+    // console lines are JSON with the message last, so an address ends there with the closing quote, which also keeps
+    // port 1234 from matching 12345.
+    private bool ListensOnOwnPorts()
+    {
+        var lines = Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.Contains("\"category\":\"Microsoft.Hosting.Lifetime\"", StringComparison.Ordinal))
+            .ToList();
+        return ListensOn(lines, Address) && ListensOn(lines, HealthAddress);
+    }
+
+    private static bool ListensOn(List<string> lifetimeLines, Uri address)
+    {
+        var listening = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{address.Scheme}://{address.Host}:{address.Port}\"");
+        return lifetimeLines.Exists(line => line.Contains(listening, StringComparison.Ordinal));
+    }
+
+    // Ready once the health port answers 200 and this process has said that it listens on both of its ports. The ports
+    // are free when they are chosen, not reserved: another test's gateway, in this process or another, can bind the
+    // same port as its own health port before this one does. That gateway's 200 is not this one's, which then fails to
+    // bind the port and exits, leaving nothing on its main port; so a 200 counts only from a process that is still
+    // running and whose host has logged that it listens on both (the "Now listening on" lines of
+    // Microsoft.Hosting.Lifetime, written once Kestrel has bound every endpoint).
     private async Task<bool> WaitUntilReadyAsync(HttpClient client, CancellationToken cancellationToken)
     {
         var readyUri = new Uri(HealthAddress, "/healthz/ready");
@@ -356,7 +382,7 @@ internal sealed class GatewayProcess : IAsyncDisposable
             try
             {
                 using var response = await client.GetAsync(readyUri, cancellationToken);
-                if (response.StatusCode == HttpStatusCode.OK)
+                if (response.StatusCode == HttpStatusCode.OK && ListensOnOwnPorts() && !HasExited)
                 {
                     return true;
                 }

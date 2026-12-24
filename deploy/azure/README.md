@@ -250,9 +250,12 @@ What this means for operations:
   gateway started a chain in the folder, or another folder was put in its place), and a chain that ends before the
   last entry it had forced to disk (cut back, or put back from an older copy). It reads the folder again every 5
   seconds and stays not ready until someone decides what the folder should hold: to keep the gateway writing there,
-  start a new chain on purpose (see "Starting a new chain on purpose" under Operations), which it picks up at its
-  next retry without a restart. Only anchors show the loss of a chain that is gone (VER-3), and only for entries
-  that were forced to disk and anchored before the files went; `audit_chain_lost` says which check finds it. When the
+  start a new chain on purpose (see "Starting a new chain on purpose" under Operations), with the gateway stopped
+  while you move the files. What the start rules refuse at a first start fails the gateway for good here too: log
+  files without `instance_id` (missing pieces) or a changed last line keep it not ready, and it does not read the
+  folder again, so once you have put the folder right, restart the revision (deactivate, wait, then activate, as
+  above). Only anchors show the loss of a chain that is gone (VER-3), and only for entries that were forced to disk
+  and anchored before the files went; `audit_chain_lost` says which check finds it. When the
   new chain kept the old
   `instance_id` (the folder's `instance_id` file was still there),
   `gravenward verify <copy of the audit folder> --anchors anchors.jsonl` (see "Exporting anchors") reports the old
@@ -390,19 +393,21 @@ after `audit_chain_refused` (the folder holds another chain than the one the gat
 back), or to retire a chain, move the audit folder's contents aside. In this order:
 
 1. Stop the gateway as `update.sh` does: `az containerapp revision deactivate`, then wait until
-   `az containerapp revision show` reports the revision inactive and `Stopped` with no replica left. (A gateway that
-   is not ready with `audit_chain_refused` writes nothing, and also picks up the moved folder at its next retry,
-   within about 5 seconds, logging `audit_chain_lost` for the chain it had open; stopping it first keeps that
-   simple.)
+   `az containerapp revision show` reports the revision inactive and `Stopped` with no replica left (with the
+   Compose stack, `docker compose stop gateway`). Do not move the files while it runs, even while it is not ready
+   with `audit_chain_refused`: on Azure Files the files move one at a time, and the gateway reads the folder again
+   every 5 seconds, so it can find the folder half moved. Log files without `instance_id` (the `instance_id` file
+   moved first) fail it until it is restarted; an `instance_id` with no log file (the log files moved first) makes
+   it start a new chain under the old `instance_id`, in the folder you are emptying.
 2. Move every file in the audit share's root into a folder of its own outside the audit folder, such as another file
    share or a copy on a machine you control: `instance_id`, every `audit-NNNNNN.jsonl` and `.partial` file, and
    `gravenward.owner` and `gravenward.lock`, so that the folder is empty. Moving, rather than deleting, keeps the old
    chain: it is still the record of what the gateway decided, and `gravenward verify <moved folder> --anchors
    anchors.jsonl` checks it where it now is (see "Exporting anchors"). Do not move the files back into a folder a
    gateway uses.
-3. Start the gateway again with `az containerapp revision activate`. It finds the folder empty and starts a new chain
-   with a new `instance_id` (`chain_start`, then `gateway_start`). Anchors of the old chain are listed as another
-   instance's when you verify the new folder; verify the old one where you moved it.
+3. Start the gateway again with `az containerapp revision activate` (`docker compose start gateway`). It finds the
+   folder empty and starts a new chain with a new `instance_id` (`chain_start`, then `gateway_start`). Anchors of the
+   old chain are listed as another instance's when you verify the new folder; verify the old one where you moved it.
 
 Moving only the log files and leaving `instance_id` in place also gives a new chain, with the old `instance_id`; the
 old chain's anchors then read as `hash_differs` or `missing_from_chain` against the new chain. Move the whole folder

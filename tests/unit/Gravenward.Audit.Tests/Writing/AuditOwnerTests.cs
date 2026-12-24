@@ -1646,6 +1646,50 @@ public sealed class AuditOwnerTests : IDisposable
         Assert.Equal(instanceId + "\n", aside.ReadText("instance_id"));
     }
 
+    // Section 7.5 with section 7.6's empty highest file: the chain on disk, with another instance_id, ends in an empty
+    // audit-000002.jsonl, a rotation cut short, so its last entry is read from audit-000001.jsonl. The refusal names
+    // that file, the one the last entry came from, not the empty one, and changes neither (no file_rotated).
+    [Fact]
+    public async Task RefusalAfterARotationCutShortNamesTheFileOfTheLastEntry()
+    {
+        var openings = 0;
+        var writer = await TestWriters.StartAsync(Options(checkWritable: _ => Interlocked.Increment(ref openings)));
+        var lostInstanceId = _folder.ReadText("instance_id").TrimEnd('\n');
+        const string otherInstanceId = "7e6d5c4b-3a29-4180-9f8e-7d6c5b4a3928";
+        try
+        {
+            Assert.True((await AppendAsync(writer, "before")).IsWritten);
+            var first = _stream!;
+            first.Fault = new IOException("No space left on device");
+            Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "lost"));
+            await TestWriters.WaitForAsync(() => first.IsDisposed, () => $"{writer.State}");
+
+            // Another chain put in its place, whose rotation into audit-000002.jsonl was cut short.
+            _folder.Delete("audit-000001.jsonl");
+            _folder.WriteText("instance_id", otherInstanceId + "\n");
+            WriteNewChainAsOtherWriter(otherInstanceId, "chain_start", "gateway_start");
+            _folder.WriteText("audit-000002.jsonl", string.Empty);
+            var logBytes = _folder.ReadBytes("audit-000001.jsonl");
+
+            var reason = $"the last entry of {_folder.FirstLogPath} has instance_id {otherInstanceId}, not "
+                + $"{lostInstanceId}, the chain this gateway had open: another gateway started a chain there, or "
+                + "another folder was put in the place of this one. The folder is left as it is; to start a new chain "
+                + "there on purpose, move the folder's contents aside (section 7.5)";
+            await StepUntilAsync(writer, () => writer.State.Reason == reason, TimeSpan.FromMinutes(1));
+            await WaitForEventAsync("audit_chain_refused");
+
+            await StaysRefusedAsync(writer, () => Volatile.Read(ref openings), reason);
+            Assert.Equal(logBytes, _folder.ReadBytes("audit-000001.jsonl"));
+            Assert.Empty(_folder.ReadBytes("audit-000002.jsonl"));
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_chain_lost");
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+    }
+
     // Section 7.5, QA 2, the fence count: an append that read the writer's state as ready in its chain queues its entry
     // only after the writer has found that chain's log files gone and opened a new chain. It carries the count from
     // before the new chain, so the writer answers it NotReady and never writes it in the new chain.
