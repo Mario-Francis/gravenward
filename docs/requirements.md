@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 34, December 2026 |
+| Status | Draft 35, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -551,9 +551,9 @@ Incoming TLS is handled by the platform ingress in v1.
 
 ```
 /src
-  Gravenward.Gateway/ ASP.NET Core host, YARP setup, middleware
+  Gravenward.Gateway/ ASP.NET Core host, YARP setup, middleware, anchoring
   Gravenward.Core/    Policy model, matching, decisions, claim mapping (no web dependencies)
-  Gravenward.Audit/   Writer, canonical JSON, rotation, recovery, lock, anchoring
+  Gravenward.Audit/   Writer, canonical JSON, rotation, recovery, lock, owner record
   Gravenward.Cli/     "gravenward" command: verify, policy test, version
 /samples
   LegacyPermits/    Sample SOAP service
