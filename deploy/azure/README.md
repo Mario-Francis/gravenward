@@ -119,27 +119,41 @@ deploy/azure/update.sh --resource-group <group> --parameters <your>.bicepparam
 What it does, in order (`deploy/azure/update.sh --help` has the options and exit codes):
 
 1. Checks that `az` is signed in (it prints the subscription), that the app exists in Single revision mode (its name
-   is the `gatewayAppName` output of the newest successful deployment in the group, or `--app`), and validates the
-   deployment with `az deployment group validate`, so that a parameter file the template refuses stops the update
-   before anything changes.
+   is the `gatewayAppName` output of the newest successful deployment in the group, or `--app`), validates the
+   deployment with `az deployment group validate`, and checks with `az deployment group what-if --result-format
+   ResourceIdOnly --no-pretty-print` that the deployment updates this app (change type `Modify`, `NoChange` or
+   `Deploy`) and creates or updates no other container app (`Ignore`, an app in the group that the template does not
+   have, is fine), so that a parameter file the template refuses, or one with another `baseName` (which would
+   deploy a second gateway, with resources of its own, and leave this one stopped), stops the update before anything
+   changes. [Bicep deployment what-if](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/deploy-what-if)
+   has the change types; the app's name does not depend on a module output, so what-if can predict it.
 2. Shows the active revision and asks for confirmation, naming the outage (`--yes` skips the question).
 3. Deactivates every active revision (`az containerapp revision deactivate`), then waits until the old revision is
-   inactive and has no replica left (`az containerapp revision show`, `az containerapp replica list`): the old
-   gateway has had its 60 s grace period to finish requests in flight and write `gateway_stop` and its last anchor,
-   and has let go of the lock. **The outage starts here**: the ingress has no revision to send requests to.
+   inactive and `Stopped` (not `Deprovisioning`) with no replica left (`az containerapp revision show`, `az
+   containerapp replica list`; a list that fails counts as not stopped yet): the old gateway has had its 60 s grace
+   period to finish requests in flight and write `gateway_stop` and its last anchor, and has let go of the lock. **The outage starts here**: the ingress has no revision to send requests to.
 4. Deploys (`az deployment group create`, named `gravenward-update-<UTC time>`).
-5. Starts the revision to run. A change under the app's `template` (the image, `cpu`, `memory`) makes a new revision,
-   which the platform activates. A change to secrets only (`policyYaml`, `upstreamCaPem`) or to the environment
-   (`storageKeyIndex`) makes no new revision; the script then activates the latest revision again (`az containerapp
-   revision activate`). Its new replica mounts the current secrets and the share with the current key, which is why
-   a restart is not needed on top.
+5. Starts the revision to run. A change under the app's `template` (the image, `cpu`, `memory`, and adding or
+   removing `upstreamCaPem`, which changes the files of the secret volume in `template.volumes`) makes a new
+   revision, which the platform activates. A change to secret values only (a changed `policyYaml`, a changed CA
+   file) or to the environment (`storageKeyIndex`) makes no new revision; the script then activates the latest
+   revision again (`az containerapp revision activate`). Its new replica mounts the current secrets and the share
+   with the current key, which is why a restart is not needed on top.
 6. Waits until the revision is active, running and healthy, with one replica whose container is ready (the readiness
    probe: the gateway holds the lock and the owner record). The outage ends here.
 
 Each wait takes at most `--timeout` seconds (default 300, at least 90). If anything fails after step 3, the script
-says so, prints the `az containerapp revision activate` command that starts the previous revision again, and the
-commands to look at (the revision list, the revision's console and system logs, the deployment's operations). The
-first deployment of a group is not an update: use `az deployment group create` (Deploy, above).
+exits 1 (never `az`'s own exit code: 2 means that nothing changed) and says how to start the gateway again, going by
+the latest revision as it is then. With no new revision, it prints the `az containerapp revision activate` command
+for the previous one (also on a rerun that found nothing active). If the deployment made a new revision, activating
+the previous one is not the way back, as in Single revision mode the latest revision runs: it prints the `az
+containerapp revision deactivate` command for the new one, and says to run `update.sh` again with the parameter file
+that was deployed before. If it stopped during the deployment (a failure or Ctrl-C, which does not stop the
+deployment in Azure), it says first to wait until `az deployment group show --resource-group <group> --name
+<deployment> --query properties.provisioningState` shows `Succeeded`, `Failed` or `Canceled` before activating
+anything, and then to read the latest revision again. Then the commands to look at (the revision list, the
+revision's console and system logs, the deployment's operations). The first deployment of a group is not an
+update: use `az deployment group create` (Deploy, above).
 
 The outage lasts from step 3 to step 6: the old replica's stop (up to 60 s), the deployment, and the new replica's
 start (pulling the image, the startup probe, taking the lock and the owner record). A clean stop removes the owner
@@ -255,7 +269,8 @@ No figures here: prices depend on region, agreement and usage. Use the
 Use `update.sh`, as for any change. The policy and the CA file are Container Apps secrets. A changed secret does not
 reach a replica that is already running
 ([Manage secrets in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)),
-and a deployment that changes only `policyYaml` or `upstreamCaPem` makes no new revision. `update.sh` handles that:
+and a deployment that changes only the policy or the CA file's content makes no new revision (adding or removing
+`upstreamCaPem` does make one, as it changes the secret volume's files). `update.sh` handles that:
 it stops the revision before the deployment and activates it again after (step 5 of Updating), so a new replica
 mounts the new files. Do not use `az containerapp revision restart` for this: it is not part of the update procedure,
 and how its new replica takes over the lock from the old one is not checked.
@@ -346,11 +361,20 @@ Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
       `gateway_stop` as the last entry of the chain.
 - [ ] `update.sh` end to end, with the timings of its outage: an image change (a new revision); a change to the
       policy only (no new revision: the reactivated revision's replica has the new `/etc/gravenward/policy.yaml`;
-      the same for the CA); `storageKeyIndex` switched (the share mounted with the other key, then the old key
-      renewed); and a failed deployment (the printed `az containerapp revision activate` starts the previous revision
-      again). Check too that `az deployment group validate` takes the `.bicepparam` file, that the app name is found
-      from the deployment list's `gatewayAppName` output, and the `runningState` and replica `ready` values the
-      script waits for (`Running` or `RunningAtMaxScale`, `Healthy`, one replica ready).
+      the same for a changed CA file, while adding or removing `upstreamCaPem` makes a new revision);
+      `storageKeyIndex` switched (the share mounted with the other key, then the old key renewed); a failed
+      deployment that made no new revision (the printed `az containerapp revision activate` starts the previous
+      revision again) and one that did (the printed deactivate, then `update.sh` with the earlier parameter file);
+      and Ctrl-C during the deployment (the deployment goes on in Azure; the printed `az deployment group show`
+      shows it). Check too that `az deployment group validate` takes the `.bicepparam` file and evaluates the template's
+      `fail()` checks (a parameter file with the all-zero placeholder digest must stop `update.sh` at step 1, with
+      nothing changed); that `az deployment group what-if --result-format ResourceIdOnly --no-pretty-print --query
+      "changes[].[changeType, resourceId]" --output tsv` lists the app as `Deploy` (not short-circuited or `Ignore`)
+      and a parameter file with another `baseName` is refused; that the app name is found from the deployment
+      list's `gatewayAppName` output; the `runningState` and replica `ready` values the script waits for (`Running`
+      or `RunningAtMaxScale`, `Healthy`, one replica ready); and those of a deactivated revision (`Stopped` once its
+      replica is gone, and that `az containerapp replica list` of an inactive revision answers an empty list, not an
+      error, or the stop wait never ends).
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
 - [ ] The owner record on the real share (see "Audit lock on Azure Files"): with two replicas forced for the test
       (`minReplicas` and `maxReplicas` 2, or a second app that mounts the same share), the second never becomes ready

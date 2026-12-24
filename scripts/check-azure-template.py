@@ -18,8 +18,9 @@ the share key from listKeys() and in no output of any template, the fail() check
 hex digits, not all zeros), upstreamUrl (http or https, URL characters only), the subnet ID's shape, a new subnet of
 at least a /27 and OTLP metrics headers, stable API versions only, diagnosticSettings excepted, and Key Vault purge
 protection on by default and the storage CanNotDelete lock off by default and optional, each passed unchanged to the
-vault and the lock. For each example: the all-zero placeholder digest (which the template refuses, so an example deployed unchanged
-fails), the protection parameters bools when set, and an upstream URL the template accepts.
+vault and the lock, and the lock named gravenward-audit-no-delete on the module's own storage account. For each
+example: the all-zero placeholder digest (which the template refuses, so an example deployed unchanged fails), each
+protection parameter a bool when the example sets it, and an upstream URL the template accepts.
 
 Prints one line per failed check, then a count; exit 0 all passed, 1 some failed, 2 usage or input error.
 """
@@ -411,6 +412,15 @@ def check_protection_wiring(checks, template):
         if checks.check(len(locks) == 1, "the storage module has no single lock"):
             checks.equal(locks[0].get("condition"), "[parameters('enableDeleteLock')]", "storage lock condition")
             checks.equal(locks[0].get("properties", {}).get("level"), "CanNotDelete", "storage lock level")
+            # On the account this module deploys, by the name the README's teardown removes (az lock delete).
+            checks.equal(locks[0].get("name"), "gravenward-audit-no-delete", "storage lock name")
+            checks.equal(locks[0].get("scope"), "[resourceId('Microsoft.Storage/storageAccounts', "
+                         "parameters('storageAccountName'))]", "storage lock scope")
+        accounts = [r for r in resources_of(storage_module.get("properties", {}).get("template", {}))
+                    if r.get("type") == STORAGE]
+        if checks.check(len(accounts) == 1, "the storage module deploys no single storage account"):
+            checks.equal(accounts[0].get("name"), "[parameters('storageAccountName')]",
+                         "the storage module's account name (the lock's scope)")
 
 
 def check_params(checks, name, document):

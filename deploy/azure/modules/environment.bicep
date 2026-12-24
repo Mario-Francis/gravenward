@@ -144,8 +144,8 @@ resource environmentDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-0
 }
 
 // SMB, read and write. The key goes straight from listKeys() into the environment and is never a parameter or an
-// output. To rotate keys, deploy with the other storageKeyIndex, restart the revision, then renew the old key
-// (README.md).
+// output. To rotate keys, run deploy/azure/update.sh with the other storageKeyIndex, which starts a new replica that
+// mounts the share with that key, then renew the old key (README.md, "Rotating the storage account key").
 resource auditStorage 'Microsoft.App/managedEnvironments/storages@2026-07-01' = {
   parent: environment
   name: environmentStorageName

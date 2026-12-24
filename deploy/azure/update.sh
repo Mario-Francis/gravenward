@@ -17,17 +17,20 @@ and the new one started after it (DEP-2). Never update the gateway through the p
 alone: use this script for every change, the policy, the CA file and storageKeyIndex included.
 
   1. Checks that az is signed in (and shows the subscription), that the app exists and is in Single revision mode,
-     and validates the deployment (az deployment group validate), so that a bad parameter file stops the update
-     before the outage.
+     validates the deployment (az deployment group validate), and checks with az deployment group what-if that the
+     deployment updates this app and deploys no other container app (a parameter file with another baseName would
+     deploy a second gateway and leave this one stopped), so that a bad parameter file stops the update before the
+     outage.
   2. Shows the active revision and, unless --yes, asks for confirmation.
   3. Deactivates every active revision (az containerapp revision deactivate) and waits until the old revision is
-     inactive with no replica left, so that the old gateway has stopped (it has up to 60 s, its termination grace
-     period) and released the audit lock. The gateway is unavailable from here on.
+     inactive and Stopped with no replica left, so that the old gateway has stopped (it has up to 60 s, its
+     termination grace period) and released the audit lock. The gateway is unavailable from here on.
   4. Deploys (az deployment group create).
-  5. Starts the new revision. A change under the app's template (the image, cpu, memory, mounts) makes a new
-     revision, which the platform activates. A change only to secrets (policyYaml, upstreamCaPem) or to the
-     environment (storageKeyIndex) makes none; the script then activates the latest revision again, whose new
-     replica mounts the current policy, CA file and share key (a replica that kept running would not see them).
+  5. Starts the new revision. A change under the app's template (the image, cpu, memory, mounts, and adding or
+     removing upstreamCaPem, which changes the files of the secret volume) makes a new revision, which the platform
+     activates. A change only to secret values (a changed policyYaml, a changed CA file) or to the environment
+     (storageKeyIndex) makes none; the script then activates the latest revision again, whose new replica mounts
+     the current policy, CA file and share key (a replica that kept running would not see them).
   6. Waits until the revision is running and healthy and its one replica is ready (the readiness probe on
      /healthz/ready, which turns true once the gateway holds the audit lock and the owner record; about 40 s later
      than usual when the old replica did not stop cleanly).
@@ -48,9 +51,10 @@ alone: use this script for every change, the policy, the CA file and storageKeyI
 The first deployment of a resource group is not an update: run az deployment group create (deploy/azure/README.md).
 Nothing secret is printed: the script shows revision and app names, states and the subscription only.
 
-Exit codes: 0 updated and ready; 1 failed or not confirmed (after the outage began, the message says how to start
-the previous revision again and what to look at); 2 usage or setup error (bad option, missing file, az missing or not
-signed in, app not found or not in Single revision mode), with nothing changed.
+Exit codes: 0 updated and ready; 1 failed or not confirmed (once the outage has begun, every failure is 1, whatever
+az returned, and the message says how to start the gateway again and what to look at); 2 usage or setup error (bad
+option, missing file, az missing or not signed in, app not found or not in Single revision mode, a deployment that
+does not validate or would not update this app), with nothing changed.
 EOF
 }
 
@@ -133,7 +137,7 @@ account=$(az account show --query "[name, id]" --output tsv 2> /dev/null | tr -d
   setup_error "az is not signed in (run az login)"
 [ -n "${account// /}" ] || setup_error "az is not signed in (run az login)"
 progress "subscription: ${account% }"
-az containerapp revision deactivate --help > /dev/null 2>&1 ||
+az containerapp revision deactivate --help > /dev/null 2>&1 < /dev/null ||
   setup_error "az containerapp does not run; update the Azure CLI (or: az extension add --name containerapp)"
 
 if [ -z "$app" ]; then
@@ -165,6 +169,44 @@ progress "validating the deployment (nothing changes yet)"
 az deployment group validate "${deploy_args[@]}" --only-show-errors --output none ||
   setup_error "the deployment does not validate; nothing changed"
 
+# The deployment must update this app and deploy no other container app: a parameter file with another baseName
+# would deploy a second gateway with names of its own (its own share too) and leave this one stopped. what-if lists each
+# resource the deployment would touch with its change type: Modify or NoChange for an existing resource (Deploy with
+# --result-format ResourceIdOnly), Create for a new one, Ignore for one in the group that the template does not have.
+progress "checking with what-if that the deployment updates $app and no other container app (nothing changes yet)"
+changes=$(az deployment group what-if "${deploy_args[@]}" --result-format ResourceIdOnly --no-pretty-print \
+  --only-show-errors --query "changes[].[changeType, resourceId]" --output tsv < /dev/null | tr -d '\r') ||
+  setup_error "az deployment group what-if failed; nothing changed"
+app_lower=$(printf '%s' "$app" | tr '[:upper:]' '[:lower:]')
+app_change=
+other_apps=
+while IFS=$'\t' read -r change resource_id; do
+  change=$(printf '%s' "$change" | tr '[:upper:]' '[:lower:]')
+  resource_id=$(printf '%s' "$resource_id" | tr '[:upper:]' '[:lower:]')
+  case $resource_id in
+    */providers/microsoft.app/containerapps/*) ;;
+    *) continue ;;
+  esac
+  name=${resource_id##*/providers/microsoft.app/containerapps/}
+  case $name in
+    '' | */*) continue ;; # a child resource of an app, not an app
+  esac
+  [ "$change" != ignore ] || continue
+  if [ "$name" = "$app_lower" ]; then
+    app_change=$change
+  else
+    other_apps="$other_apps $name ($change)"
+  fi
+done <<< "$changes"
+[ -z "$other_apps" ] || setup_error "the deployment would also deploy the container app(s)$other_apps, not only \
+$app (another baseName?); nothing changed"
+case $app_change in
+  modify | nochange | deploy) ;;
+  '') setup_error "what-if does not list $app among the resources the deployment updates (another baseName?); \
+nothing changed" ;;
+  *) setup_error "what-if gives the change type '$app_change' for $app, not an update; nothing changed" ;;
+esac
+
 active=$(az containerapp revision list --resource-group "$group" --name "$app" \
   --query "[?properties.active].name" --output tsv | tr -d '\r') ||
   setup_error "cannot list the revisions of $app"
@@ -191,39 +233,61 @@ if ! $yes; then
   fi
 fi
 
-# From here on the gateway may be down: on any failure the EXIT trap says how to start it again.
+# From here on the gateway may be down: on any failure the EXIT trap says how to start it again, and exits 1.
 stopped=false
+deploying=false
 done_ok=false
 target=
 deployment_name="gravenward-update-$(date -u +%Y%m%d-%H%M%S)"
 
 # shellcheck disable=SC2329 # invoked by the EXIT trap below
 on_exit() {
-  local code=$?
+  local code=$? latest_now look
   if [ "$code" -ne 0 ] && $stopped && ! $done_ok; then
+    # The latest revision as it is now: a new one means that the deployment made it.
+    latest_now=$(az containerapp show --resource-group "$group" --name "$app" \
+      --query "properties.latestRevisionName" --output tsv < /dev/null 2> /dev/null | tr -d '\r') || latest_now=
     {
       echo
       echo "update: FAILED after the outage began; the gateway may be down."
-      if [ -n "$active" ]; then
-        echo "To start the previous revision again (its image and settings; secrets are as the deployment left them):"
-        while IFS= read -r revision; do
-          [ -n "$revision" ] || continue
-          echo "  az containerapp revision activate --resource-group $group --name $app --revision $revision"
-        done <<< "$active"
-        echo "If the platform refuses that (Single mode keeps the latest revision), run update.sh again with the"
-        echo "parameter file that was deployed before."
+      if $deploying; then
+        echo "The deployment $deployment_name may still be running (stopping az does not stop it). Before you"
+        echo "activate or deactivate anything, wait until this prints Succeeded, Failed or Canceled:"
+        echo "  az deployment group show --resource-group $group --name $deployment_name --query properties.provisioningState --output tsv"
+        echo "Then read the latest revision again, as the deployment may have made a new one since (what follows is"
+        echo "for the latest revision when update.sh stopped, ${latest_now:-not known}):"
+        echo "  az containerapp show --resource-group $group --name $app --query properties.latestRevisionName --output tsv"
       fi
+      if [ -n "$latest_now" ] && [ "$latest_now" != "$previous_latest" ]; then
+        echo "There is a new revision, $latest_now, which the deployment made, so starting $previous_latest again"
+        echo "is not the way back (in Single revision mode the latest revision is the one that runs). Stop the new"
+        echo "revision and run update.sh again with the parameter file that was deployed before:"
+        echo "  az containerapp revision deactivate --resource-group $group --name $app --revision $latest_now"
+        echo "  deploy/azure/update.sh --resource-group $group --parameters <the parameter file deployed before>"
+      elif [ -n "$latest_now" ]; then
+        echo "There is no new revision: the latest is still $previous_latest. To start it again (its image and"
+        echo "settings; secrets and the share key are as the deployment, if any, left them):"
+        echo "  az containerapp revision activate --resource-group $group --name $app --revision $previous_latest"
+      else
+        echo "The latest revision cannot be read now. If it is still $previous_latest, start it again with:"
+        echo "  az containerapp revision activate --resource-group $group --name $app --revision $previous_latest"
+        echo "If it is another (a new revision), deactivate that one and run update.sh again with the parameter"
+        echo "file that was deployed before."
+      fi
+      look=${target:-$latest_now}
       echo "What to look at:"
       echo "  az containerapp revision list --resource-group $group --name $app --all --output table"
-      if [ -n "$target" ]; then
-        echo "  az containerapp revision show --resource-group $group --name $app --revision $target"
-        echo "  az containerapp logs show --resource-group $group --name $app --revision $target --type console --tail 100"
+      if [ -n "$look" ]; then
+        echo "  az containerapp revision show --resource-group $group --name $app --revision $look"
+        echo "  az containerapp logs show --resource-group $group --name $app --revision $look --type console --tail 100"
       fi
       echo "  az containerapp logs show --resource-group $group --name $app --type system --tail 100"
       echo "  az deployment operation group list --resource-group $group --name $deployment_name --output table"
       echo "A gateway that stays not ready may be waiting for the audit lock or another gateway's owner record: see"
       echo "'Audit lock on Azure Files' and 'Handles left open after a crash' in deploy/azure/README.md."
     } >&2
+    # Never az's own exit code: 2 means that nothing changed, and the outage has begun.
+    exit 1
   fi
 }
 trap on_exit EXIT
@@ -244,22 +308,25 @@ fi
 # The revisions to wait for: those that were active, and the latest one (in case an earlier run stopped it).
 old_revisions=$(printf '%s\n%s\n' "$active" "$previous_latest" | sed '/^$/d' | sort -u)
 
-# Succeeds when the revision is inactive and has no replica: none counted on the revision and none listed.
+# Succeeds when the revision is inactive, stopped (not still Deprovisioning) and has no replica: none counted on the
+# revision and none listed. Any az call that fails counts as not stopped yet.
 revision_stopped() {
   local state replicas
   state=$(az containerapp revision show --resource-group "$group" --name "$app" --revision "$1" \
-    --query "[properties.active, properties.replicas]" --output tsv 2> /dev/null | normalize) || return 1
+    --query "[properties.active, properties.replicas, properties.runningState]" --output tsv 2> /dev/null |
+    normalize) || return 1
   [ "$(printf '%s\n' "$state" | sed -n 1p)" = false ] || return 1
   case $(printf '%s\n' "$state" | sed -n 2p) in
     '' | 0 | none) ;;
     *) return 1 ;;
   esac
-  # An inactive revision may have no replica list at all; a list that comes back must be empty.
-  if replicas=$(az containerapp replica list --resource-group "$group" --name "$app" --revision "$1" \
-    --query "length(@)" --output tsv 2> /dev/null | normalize); then
-    [ "$replicas" = 0 ] || [ -z "$replicas" ] || return 1
-  fi
-  return 0
+  case $(printf '%s\n' "$state" | sed -n 3p) in
+    '' | stopped | none) ;;
+    *) return 1 ;;
+  esac
+  replicas=$(az containerapp replica list --resource-group "$group" --name "$app" --revision "$1" \
+    --query "length(@)" --output tsv 2> /dev/null | normalize) || return 1
+  [ "$replicas" = 0 ] || [ -z "$replicas" ]
 }
 
 while IFS= read -r revision; do
@@ -277,8 +344,10 @@ progress "the old gateway has stopped"
 
 # Step 4: deploy.
 progress "deploying ($deployment_name)"
+deploying=true
 deployed_app=$(az deployment group create "${deploy_args[@]}" --name "$deployment_name" --only-show-errors \
   --query "properties.outputs.gatewayAppName.value" --output tsv | tr -d '\r')
+deploying=false
 if [ "$deployed_app" != "$app" ]; then
   echo "update: the deployment's gatewayAppName is '$deployed_app', not $app (another baseName?); not starting it" >&2
   exit 1

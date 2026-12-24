@@ -325,13 +325,18 @@ jobs:
           /bin/bash scripts/demo.sh --help > /dev/null
           /bin/bash scripts/tamper-test.sh --help > /dev/null
           /bin/bash deploy/azure/update.sh --help > /dev/null
-          for script in scripts/demo.sh deploy/azure/update.sh; do
+          /bin/bash scripts/update-test.sh --help > /dev/null
+          for script in scripts/demo.sh deploy/azure/update.sh scripts/update-test.sh; do
             set +e
             /bin/bash "$script" --no-such-option 2> /dev/null
             code=$?
             set -e
             test "$code" -eq 2 || { echo "$script --no-such-option exited $code, expected 2"; exit 1; }
           done
+
+      - name: update.sh against a fake az with /bin/bash 3.2 (DEP-2)
+        # The same cases as the bicep job, with update.sh run by /bin/bash.
+        run: /bin/bash scripts/update-test.sh
 
   docker:
     # T18: the gateway image (NFR-5) and the Compose stack (NFR-7), with the Compose suite against it (TST-2).
@@ -601,7 +606,8 @@ jobs:
   bicep:
     # T21: the Azure template (DEP-1 to DEP-4) with a pinned Bicep CLI: lint with every rule of deploy/azure/bicepconfig.json
     # and no result at all, every file compiles, and the compiled template keeps DEP-2, the ingress, the probes and the
-    # secure defaults (scripts/check-azure-template.py). Nothing is deployed and there is no what-if.
+    # secure defaults (scripts/check-azure-template.py); and update.sh against a fake az (scripts/update-test.sh).
+    # Nothing is deployed and there is no what-if.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -663,26 +669,16 @@ jobs:
           done
           python3 -I scripts/check-azure-template.py "$RUNNER_TEMP/main.json" "${args[@]}"
 
-      - name: update.sh parses and handles its options (DEP-2)
-        # No Azure here: only what the script does before it calls az. ShellCheck and the bash 3.2 checks are in
-        # build-and-test and macos-bash.
+      - name: update.sh deactivates the active revision before deploying (DEP-2)
+        # No Azure here: scripts/update-test.sh runs update.sh with a fake az first on the PATH and checks the order
+        # of its calls (deactivate, the stop polls, deploy, activate or the new revision, the ready polls), its exit
+        # codes and its recovery hints, with no new revision, a new revision, a failed or interrupted deployment and
+        # a rerun with nothing active; and that each usage error exits 2 with its message and calls no az at all.
+        # ShellCheck and the bash 3.2 checks are in build-and-test and macos-bash.
         run: |
           bash -n deploy/azure/update.sh
           bash deploy/azure/update.sh --help > /dev/null
-          expect_usage_error() {
-            set +e
-            bash deploy/azure/update.sh "$@" 2> /dev/null < /dev/null
-            code=$?
-            set -e
-            test "$code" -eq 2 || { echo "update.sh $* exited $code, expected 2"; exit 1; }
-          }
-          params=deploy/azure/examples/public-upstream.bicepparam
-          expect_usage_error --no-such-option
-          expect_usage_error --parameters "$params"
-          expect_usage_error --resource-group rg --parameters no-such-file.bicepparam
-          expect_usage_error --resource-group rg --parameters "$params" --timeout 30 --yes
-          # Not a terminal and no --yes: refused before any az call.
-          expect_usage_error --resource-group rg --parameters "$params"
+          bash scripts/update-test.sh
 
   smb-lock:
     # T21 (AUD-13, section 7.5): two gateways on two cifs mounts of one Samba share on 127.0.0.1, as two hosts on one
