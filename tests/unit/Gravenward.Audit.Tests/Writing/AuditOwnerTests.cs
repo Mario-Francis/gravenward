@@ -1227,9 +1227,18 @@ public sealed class AuditOwnerTests : IDisposable
             await AdvanceToTimerAsync(_second);
             Directory.Move(audit, moved);
             Directory.CreateDirectory(audit);
+            // The lock file is held, and a copy would need a lock of its own to read it: an empty file stands in for it.
             foreach (var path in Directory.GetFiles(moved))
             {
-                File.Copy(path, Path.Combine(audit, Path.GetFileName(path)));
+                var copy = Path.Combine(audit, Path.GetFileName(path));
+                if (Path.GetFileName(path) == AuditFolder.LockFileName)
+                {
+                    File.WriteAllBytes(copy, []);
+                }
+                else
+                {
+                    File.Copy(path, copy);
+                }
             }
 
             await AdvanceToTimerAsync(_heartbeat);

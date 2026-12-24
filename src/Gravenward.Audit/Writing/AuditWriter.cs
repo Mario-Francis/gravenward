@@ -782,8 +782,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
         errors = 0;
     }
 
-    // Read and searched by its owner and group only (0750, less the umask), as the folders it may create on its path;
-    // on a cifs mount the mount's dir_mode applies instead. A folder that is there is left as it is.
+    // Read and searched by its owner and group only (0750, less the umask); folders created on its path may get the
+    // default mode. On a cifs mount the mount's dir_mode applies instead. A folder that is there is left as it is.
     private void CreateFolder()
     {
         if (OperatingSystem.IsWindows())

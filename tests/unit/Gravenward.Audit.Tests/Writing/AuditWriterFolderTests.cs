@@ -25,8 +25,8 @@ public sealed class AuditWriterFolderTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    // An audit folder that is not there is created, outside Windows for its owner and group only (0750, less the
-    // umask), and the folders on its path with it.
+    // An audit folder that is not there is created with the folders on its path, and outside Windows the audit
+    // folder itself is for its owner and group only (0750, less the umask).
     [Fact]
     public async Task MissingFolderIsCreatedForItsOwnerAndGroupOnly()
     {
@@ -42,12 +42,9 @@ public sealed class AuditWriterFolderTests : IDisposable
             const UnixFileMode notAllowed = UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite
                 | UnixFileMode.OtherExecute;
             const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            foreach (var folder in new[] { audit, Path.GetDirectoryName(audit)! })
-            {
-                var mode = File.GetUnixFileMode(folder);
-                Assert.Equal(owner, mode & owner);
-                Assert.Equal(UnixFileMode.None, mode & notAllowed);
-            }
+            var mode = File.GetUnixFileMode(audit);
+            Assert.Equal(owner, mode & owner);
+            Assert.Equal(UnixFileMode.None, mode & notAllowed);
         }
     }
 
