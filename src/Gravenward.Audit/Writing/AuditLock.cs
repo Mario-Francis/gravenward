@@ -12,7 +12,8 @@ namespace Gravenward.Audit.Writing;
 // ignores every other errno, leaving the file open and unlocked. A cifs mount (Azure Files over SMB) refuses a lock
 // held elsewhere with EACCES, so there the writer's check got a second open, and the writer, failing closed, never
 // started.
-// Here EWOULDBLOCK and EACCES both mean the lock is held elsewhere, and any other errno fails the open.
+// Here EWOULDBLOCK and EACCES both mean the lock is held elsewhere, and any other errno fails the open, which is never
+// taken as the lock: the writer stays not ready and tries again (section 7.5).
 //
 // Elsewhere it is .NET's FileShare.None as before: flock(LOCK_EX | LOCK_NB) on macOS, a sharing violation on Windows.
 internal static class AuditLock

@@ -683,9 +683,10 @@ jobs:
   smb-lock:
     # T21 (AUD-13, section 7.5): two gateways on two cifs mounts of one Samba share on 127.0.0.1, as two hosts on one
     # Azure Files share: the second is never ready while the first runs and becomes ready after the first is killed
-    # (not sooner than 33 s), two starters racing on a stale owner record leave one writer, a paused holder fences
-    # itself, a clean stop releases the record, a clean stop with two waiters on different mounts leaves one writer,
-    # and the chain verifies. The gateway checks fail the job (exit 1); the kernel lock probes only report.
+    # (not sooner than 33 s), a paused holder fences itself and takes over by itself once the other stops cleanly,
+    # two starters racing on a stale owner record leave one writer, a clean stop releases the record, a clean stop with
+    # two waiters on different mounts leaves one writer, and the chain verifies. The gateway checks fail the job
+    # (exit 1); the kernel lock probes only report.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

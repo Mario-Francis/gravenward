@@ -77,6 +77,13 @@ public sealed class AuditWriterOptions
     /// </summary>
     internal Action<AuditOwnerOperation>? BeforeOwnerRecord { get; init; }
 
+    /// <summary>
+    /// Awaited by an append that has read the writer's fence count and found it ready, before it queues its entry, so
+    /// that a test can hold an append there while the writer stops writing and takes the owner record again (section
+    /// 7.5). Null does nothing.
+    /// </summary>
+    internal Func<Task>? AfterAppendSawReady { get; init; }
+
     /// <summary>How long <see cref="AuditWriter.DisposeAsync"/> waits for the background task to finish.</summary>
     internal TimeSpan StopTimeout { get; init; } = AuditWriter.DefaultStopTimeout;
 

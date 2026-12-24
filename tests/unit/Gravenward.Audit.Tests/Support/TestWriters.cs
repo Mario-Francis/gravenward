@@ -37,7 +37,8 @@ internal static class TestWriters
         TimeSpan? ownerStaleAfter = null,
         TimeSpan? ownerPollInterval = null,
         Guid? bootId = null,
-        Action<AuditOwnerOperation>? beforeOwnerRecord = null) => new()
+        Action<AuditOwnerOperation>? beforeOwnerRecord = null,
+        Func<Task>? afterAppendSawReady = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -60,6 +61,7 @@ internal static class TestWriters
             OwnerPollInterval = ownerPollInterval ?? TimeSpan.FromMilliseconds(20),
             BootId = bootId,
             BeforeOwnerRecord = beforeOwnerRecord,
+            AfterAppendSawReady = afterAppendSawReady,
         };
 
     /// <summary>

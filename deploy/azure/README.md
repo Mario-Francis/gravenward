@@ -168,7 +168,10 @@ T21 tested the lock on cifs mounts of an SMB share (CI's `smb-lock` job, `script
 one Samba share, each its own SMB session, as two hosts would mount Azure Files). The result: **operating-system
 locks do not reliably reach across SMB clients**, so `gravenward.lock` alone cannot keep a gateway on another host
 out of the folder. The lock is kept: it still guards the folder between processes on one host, and the gateway still
-refuses to start where the file system does not enforce it at all.
+refuses to start where the file system does not enforce it at all. A folder or lock file that cannot be created,
+opened or locked just now (an SMB reconnect can answer `EIO`, `ENOLCK` or `ENOTCONN` for a while) keeps the gateway not
+ready and is tried again every second for as long as it takes, as a lock held elsewhere is; it logs
+`audit_lock_failed` once after 30 failures in a row and `audit_lock_recovered` once the lock can be tried again.
 
 What guards the chain across hosts is the **owner record**, `gravenward.owner` in the audit folder (AUD-13, section
 7.5). The gateway that holds the folder writes its boot ID (new at each start) and a counter that goes up every 5
@@ -184,11 +187,13 @@ reads the chain from the last line on disk, as a start does (the other gateway m
 before it writes anything. A heartbeat that takes 5 seconds or more from its read to its forced write (an SMB stall,
 or a pause between the two) could have written over another gateway's takeover unseen, so the holder then writes
 nothing until it has taken the record again as a takeover does (write, wait 10 seconds, read back): it is ready
-again about 15 seconds later if no other gateway is there, and waits as above if one is. Reads and writes of the
+again about 15 seconds later if no other gateway is there (and writes `gateway_start` first if another gateway wrote
+to the chain meanwhile, `audit_written_while_unsure`), and waits as above if one is. Reads and writes of the
 record that fail are tried again every second, for as long as it takes. The CI job checks each of these cases: the
 second gateway is never ready while the first runs, is ready about 40 seconds after the first is killed, two gateways
-racing for a stale record leave one writer, a paused holder writes nothing after another took over and waits for
-that one's record, a clean stop with two gateways waiting on two mounts leaves one writer, and the chain verifies.
+racing for a stale record leave one writer, a paused holder writes nothing after another took over, waits for that
+one's record and becomes ready by itself once that one stops cleanly, with its `gateway_start` right after that one's
+`gateway_stop`, a clean stop with two gateways waiting on two mounts leaves one writer, and the chain verifies.
 
 What this means for operations:
 
@@ -207,9 +212,12 @@ What this means for operations:
   gateway's boot ID (when the record can be read as one) and its own; `audit_owner_stale` and `audit_owner_taken`
   when it takes the folder over; `audit_owner_record_failed` once when the record could not be read or written 30
   times in a row (about 30 seconds; it keeps trying) and `audit_owner_record_recovered` once it can be again;
-  `audit_faulted` and `audit_owner_retake` after a slow heartbeat; `audit_owner_lost` with the reason, both boot IDs
-  included, when it stops writing because another gateway has taken over; and `audit_owner_rejoined` once it holds
-  the record again and has read the chain again from disk. Boot IDs are not secret; the holder's is also in
+  `audit_faulted` and `audit_owner_retake` after a slow heartbeat, and `audit_written_while_unsure` when another
+  gateway wrote to the chain meanwhile; `audit_owner_lost` with the reason, both boot IDs included, when it stops
+  writing because another gateway has taken over; `audit_owner_own_record_from_before` when, waiting after that, it
+  finds its own record from before it stopped writing (a late write of its own, which may lie over the other
+  gateway's takeover, so it is watched as another gateway's record is); and `audit_owner_rejoined` once it holds the
+  record again and has read the chain again from disk. Boot IDs are not secret; the holder's is also in
   `gravenward.owner` itself. A replica that keeps logging `audit_owner_held_elsewhere`, or that logged
   `audit_owner_lost`, means another gateway is writing to the share: find it before anything else.
 - **A gateway that stopped writing because another took over waits, and takes over by itself once the other writer
@@ -217,11 +225,14 @@ What this means for operations:
   replica nor sends it traffic, and none is needed: once the other writer's record has not changed for 30 seconds
   (it was killed or lost the share) the gateway takes the folder over as after a crash, about 40 seconds, and once
   the other writer stopped cleanly, which removes its record, at once. It then continues the chain after the other
-  writer's last entry. Still find the other writer and stop it (a second app or revision on the share, or a replica
-  the platform left running): while it runs, this gateway stays not ready, and two copies on one share are a
-  deployment fault that the owner record only contains. A restart is not needed, but if you restart the revision,
-  do it as `update.sh` does, not with `az containerapp revision restart` (see "After changing the policy or the
-  CA"): `az containerapp revision deactivate`, wait until `az containerapp revision show` reports it inactive and
+  writer's last entry; if the folder's log files are gone by then (moved aside or deleted), it starts a new chain
+  there as a start in an empty folder does and logs `audit_chain_lost` with the `instance_id` of the chain that is
+  gone and the last `seq` it wrote there, and the anchors of that chain show the loss (VER-3). The same holds when a
+  gateway recovers from a write error. Still find the other writer and stop it (a second app or revision on the
+  share, or a replica the platform left running): while it runs, this gateway stays not ready, and two copies on one
+  share are a deployment fault that the owner record only contains. A restart is not needed, but if you restart the
+  revision, do it as `update.sh` does, not with `az containerapp revision restart` (see "After changing the policy or
+  the CA"): `az containerapp revision deactivate`, wait until `az containerapp revision show` reports it inactive and
   `Stopped` with no replica left, then `az containerapp revision activate`.
 
 ## OpenTelemetry route (DEP-1, ANC-3)

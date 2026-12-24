@@ -141,32 +141,153 @@ public sealed class AuditLockTests : IDisposable
         Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
     }
 
-    // Fails closed: a flock refused with any other errno, at the lock or at its check, stops the writer and names it.
-    [Fact]
-    public async Task FlockThatFailsWithAnotherErrnoFailsTheWriter()
+    // Section 7.5: a process that cannot get the lock retries every second and stays not ready. A flock refused with
+    // another errno (as a cifs mount that reconnects answers EIO or ENOLCK), at the lock or at its check, or a check
+    // whose open is denied, is not the lock held elsewhere and is not taken as the lock: the writer waits, says why,
+    // writes nothing and is never failed, and once the lock can be taken and checked it starts.
+    [Theory]
+    [InlineData("lock")]
+    [InlineData("check")]
+    [InlineData("denied")]
+    public async Task LockOrCheckThatFailsKeepsTheWriterWaitingUntilItWorks(string failing)
     {
-        static FileStream LockFails(string _) => throw AuditLock.FlockRefused(37);
-        var opens = 0;
-        FileStream CheckFails(string path) =>
-            Interlocked.Increment(ref opens) == 1 ? AuditLock.Open(path) : throw AuditLock.FlockRefused(5);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var log = new TestLog();
+        var fail = 1;
+        var failures = 0;
+        FileStream Open(string path)
+        {
+            if (failing == "lock" && Volatile.Read(ref fail) == 1)
+            {
+                Interlocked.Increment(ref failures);
+                throw AuditLock.FlockRefused(37);
+            }
 
-        await using var atTheLock = await TestWriters.StartAsync(
-            TestWriters.Options(_folder.Root, openLock: LockFails),
-            AuditWriterStatus.Failed);
-        Assert.StartsWith(
-            $"cannot open the lock file {_folder.LockPath}: flock failed with errno 37 (",
-            atTheLock.State.Reason,
-            StringComparison.Ordinal);
-        await atTheLock.DisposeAsync();
+            try
+            {
+                return AuditLock.Open(path);
+            }
+            catch (IOException ex) when (AuditLock.IsHeldElsewhere(ex) && Volatile.Read(ref fail) == 1)
+            {
+                // The writer's own check: the lock is held by its first open.
+                Interlocked.Increment(ref failures);
+                throw failing == "check"
+                    ? AuditLock.FlockRefused(5)
+                    : (Exception)new UnauthorizedAccessException("Access to the path is denied.");
+            }
+        }
 
-        await using var atTheCheck = await TestWriters.StartAsync(
-            TestWriters.Options(_folder.Root, openLock: CheckFails),
-            AuditWriterStatus.Failed);
+        await using var writer = new AuditWriter(TestWriters.Options(_folder.Root, log: log, openLock: Open));
+        writer.Start();
+        await WaitForAsync(() => Volatile.Read(ref failures) >= 3);
+
+        var reason = writer.State.Reason!;
+        Assert.Equal(AuditWriterStatus.WaitingForLock, writer.State.Status);
+        Assert.False(writer.State.IsReady);
+        Assert.False(writer.Started.IsCompleted);
         Assert.StartsWith(
-            $"cannot check the lock on {_folder.LockPath}: flock failed with errno 5 (",
-            atTheCheck.State.Reason,
+            failing switch
+            {
+                "lock" => $"cannot open the lock file {_folder.LockPath}: flock failed with errno 37 (",
+                "check" => $"cannot check the lock on {_folder.LockPath}: flock failed with errno 5 (",
+                _ => $"cannot check the lock on {_folder.LockPath}: Access to the path is denied.; trying again",
+            },
+            reason,
             StringComparison.Ordinal);
-        Assert.False(File.Exists(_folder.FirstLogPath));
+        Assert.EndsWith("; trying again (AUD-13)", reason, StringComparison.Ordinal);
+        Assert.Equal(
+            AuditAppendResult.NotWritten(AuditAppendStatus.NotReady),
+            await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken));
+        Assert.False(File.Exists(_folder.InstanceIdPath));
+
+        // A failed check let the lock go, so another writer could take it meanwhile.
+        if (failing != "lock")
+        {
+            await WaitForAsync(LockIsFree);
+        }
+
+        Volatile.Write(ref fail, 0);
+        var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.DoesNotContain(log.Records, record => record.EventName == "audit_failed");
+    }
+
+    // Failures that go on are logged once, at the 30th in a row, and once more when the lock can be taken again.
+    [Fact]
+    public async Task LockThatKeepsFailingIsLoggedOnceAfterThirtyFailuresAndOnceWhenItWorks()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var log = new TestLog();
+        var fail = 1;
+        var failures = 0;
+        FileStream Open(string path)
+        {
+            if (Volatile.Read(ref fail) == 1)
+            {
+                Interlocked.Increment(ref failures);
+                throw new IOException("Input/output error");
+            }
+
+            return AuditLock.Open(path);
+        }
+
+        await using var writer = new AuditWriter(TestWriters.Options(_folder.Root, log: log, openLock: Open));
+        writer.Start();
+        await WaitForAsync(() => Volatile.Read(ref failures) >= 35);
+
+        Assert.Equal(AuditWriterStatus.WaitingForLock, writer.State.Status);
+        Assert.Equal(
+            $"cannot open the lock file {_folder.LockPath}: Input/output error; trying again (AUD-13)",
+            writer.State.Reason);
+        var logged = Assert.Single(log.Records);
+        Assert.Equal(LogLevel.Warning, logged.Level);
+        Assert.Equal("audit_lock_failed", logged.EventName);
+        Assert.StartsWith(
+            $"cannot open the lock file {_folder.LockPath} (30 failures in a row, the last: Input/output error); still "
+                + "not ready, trying again every ",
+            logged.Message,
+            StringComparison.Ordinal);
+
+        Volatile.Write(ref fail, 0);
+        var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.Equal("audit_lock_failed,audit_lock_recovered", Joined(log.Records.Select(record => record.EventName!)));
+        var recovered = log.Records[^1];
+        Assert.Equal(LogLevel.Information, recovered.Level);
+        Assert.Equal(
+            $"the audit folder {_folder.Root} and its lock file can be used again, after {Volatile.Read(ref failures)} "
+                + "failures in a row (AUD-13)",
+            recovered.Message);
+    }
+
+    // The audit folder cannot be created yet (here a file stands where a folder on its path should be, as a mount that
+    // is not there yet would leave it): the writer waits, trying again every second, and starts once it can be.
+    [Fact]
+    public async Task FolderThatCannotBeCreatedYetKeepsTheWriterWaiting()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var blocker = _folder.PathOf("mount");
+        File.WriteAllText(blocker, string.Empty);
+        var auditFolder = Path.Combine(blocker, "audit");
+        await using var writer = new AuditWriter(TestWriters.Options(auditFolder));
+        writer.Start();
+        await WaitForAsync(() => writer.State.Status == AuditWriterStatus.WaitingForLock);
+
+        Assert.StartsWith(
+            $"cannot create the audit folder {auditFolder}: ", writer.State.Reason, StringComparison.Ordinal);
+        Assert.False(writer.Started.IsCompleted);
+        await Task.Delay(_stillWaiting, cancellationToken);
+        Assert.Equal(AuditWriterStatus.WaitingForLock, writer.State.Status);
+
+        File.Delete(blocker);
+        var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.Equal(
+            "chain_start,gateway_start", Types(ReadChain(Path.Combine(auditFolder, "audit-000001.jsonl"))));
     }
 
     [Fact]
@@ -247,21 +368,6 @@ public sealed class AuditLockTests : IDisposable
         Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
     }
 
-    [Fact]
-    public async Task LockCheckThatCannotOpenTheFileFailsTheWriter()
-    {
-        var opens = 0;
-        FileStream SecondOpenDenied(string path) =>
-            Interlocked.Increment(ref opens) == 1 ? AuditLock.Open(path) : throw new UnauthorizedAccessException("Access to the path is denied.");
-
-        await using var writer = await TestWriters.StartAsync(
-            TestWriters.Options(_folder.Root, openLock: SecondOpenDenied),
-            AuditWriterStatus.Failed);
-
-        Assert.Equal($"cannot check the lock on {_folder.LockPath}: Access to the path is denied.", writer.State.Reason);
-        Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
-    }
-
     // A writer disposed just as it takes the lock lets the lock go and writes nothing.
     [Fact]
     public async Task DisposeAsTheLockIsTakenWritesNothingAndReleasesTheLock()
@@ -318,6 +424,19 @@ public sealed class AuditLockTests : IDisposable
         Assert.True(log.Calls >= 2, $"{log.Calls} log calls");
         Assert.True((await second.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken)).IsWritten);
         Assert.Equal("chain_start,gateway_start,gateway_start,test", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    private bool LockIsFree()
+    {
+        try
+        {
+            using var lockFile = AuditLock.Open(_folder.LockPath);
+            return true;
+        }
+        catch (IOException ex) when (AuditLock.IsHeldElsewhere(ex))
+        {
+            return false;
+        }
     }
 
     private static async Task WaitForAsync(Func<bool> condition)

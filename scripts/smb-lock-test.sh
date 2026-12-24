@@ -41,16 +41,21 @@ checks, with the owner record's stale time of 30 s and the takeover's 10 s:
      over, and A2 is still ready. This needs the lock not to reach across the mounts (the paused B would keep it, and
      A2 could never take over), so it first checks that in step 1 B got past the lock and waited for the owner
      record.
-  4. Two starters racing on a stale record leave one writer: after a kill -9 of A2 and B, C (mount A) and D (mount B)
-     start at once; one is ready within 90 s, and 20 s later exactly one of them is ready.
-  5. A clean stop removes the record: the one that is ready exits 0 after SIGTERM and gravenward.owner is gone; E on
+  4. The fenced B takes over by itself: A2 exits 0 after SIGTERM, which removes its record, and B, still running
+     and never restarted, is ready within 45 s, sooner than a stale record would allow (30 s), as it finds no record
+     and creates its own. It logged audit_owner_rejoined, the chain grew by exactly two entries and ends in A2's
+     gateway_stop and then B's gateway_start, and gravenward verify passes on the folder.
+  5. Two starters racing on a stale record leave one writer: after a kill -9 of B, C (mount A) and D (mount B) start
+     at once; one is ready within 90 s, and 20 s later exactly one of them is ready.
+  6. A clean stop removes the record: the one that is ready exits 0 after SIGTERM and gravenward.owner is gone; E on
      mount B is then ready within 20 s.
-  6. A clean stop with two waiters on different mounts leaves one writer: F (mount A) and G (mount B) start while E
+  7. A clean stop with two waiters on different mounts leaves one writer: F (mount A) and G (mount B) start while E
      runs and are not ready; E exits 0 after SIGTERM; one of F and G is ready within 20 s, and 15 s later exactly
      one is. The other is killed, and the one that is ready exits 0 after SIGTERM.
-  7. gravenward verify (the CLI) checks the folder: it exits 0 (so no bad_json and no break in the chain), and the
-     chain holds one chain_start, six gateway_start entries (A, B, A2, the winners of 4 and 6, and E) and three
-     gateway_stop entries (those winners and E), so neither the paused B nor the losers of 4 and 6 wrote anything.
+  8. gravenward verify (the CLI) checks the folder: it exits 0 (so no bad_json and no break in the chain), and the
+     chain holds one chain_start, seven gateway_start entries (A, B, A2, B again, the winners of 5 and 7, and E) and
+     four gateway_stop entries (A2, those winners and E), so neither the paused B while A2 held the folder nor the
+     losers of 5 and 7 wrote anything.
 
 Then the gateways' logs, the CLI's report and a SUMMARY block.
 
@@ -605,6 +610,20 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], "audit-*.jsonl"))):
 print("%d %d %d" % (counts["chain_start"], counts["gateway_start"], counts["gateway_stop"]))
 PY
 
+# Prints the types of the last N complete lines of a folder's log files, in file order, separated by spaces.
+tail_types=$work/tail-types.py
+cat > "$tail_types" <<'PY'
+import glob, json, os, sys
+
+types = []
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "audit-*.jsonl"))):
+    with open(path, "rb") as log:
+        for line in log:
+            if line.endswith(b"\n"):
+                types.append(str(json.loads(line).get("type")))
+print(" ".join(types[-int(sys.argv[2]):]))
+PY
+
 chain_a=$brl_a/brl
 chain_b=$brl_b/brl
 guard_b=
@@ -701,9 +720,39 @@ check "$ok" "nothing written after A2 took over ($lines_at_takeover lines then, 
 succeeds is_ready 18222
 check "$ok" "A2 still ready (answer: $ready_answer)"
 
-echo "4. two starters racing on a stale record leave one writer"
-kill_gateway "$pid_a2" KILL
-echo "  kill -9 of A2: $stopped"
+echo "4. the holder stops cleanly: the fenced B takes over by itself"
+lines_before_stop=$(line_count)
+kill_gateway "$pid_a2" TERM
+succeeds [ "$stopped" = 'exited with 0' ]
+check "$ok" "A2 exits 0 after SIGTERM ($stopped)"
+a2_stopped_at=$SECONDS
+succeeds wait_ready "$pid_b" 18212 45
+b_ready=$ok
+rejoined=$((SECONDS - a2_stopped_at))
+check "$b_ready" "B ready by itself within 45 s of A2's stop (after $rejoined s; last answer: $ready_answer)"
+# A clean stop removes the record, so B finds none and creates its own at once; a record left behind would only be
+# taken once stale, 40 s on.
+ok=no
+if [ "$b_ready" = yes ] && [ "$rejoined" -lt 30 ]; then
+  ok=yes
+fi
+check "$ok" "B found A2's record removed, not stale: ready $rejoined s after the stop, sooner than 30 s"
+succeeds logged B '"event":"audit_owner_rejoined"'
+check "$ok" "B logged audit_owner_rejoined: it read the chain again from disk and wrote gateway_start"
+lines_now=$(line_count)
+succeeds [ "$lines_now" = "$((lines_before_stop + 2))" ]
+check "$ok" "two entries since: A2's gateway_stop and B's gateway_start ($lines_before_stop lines, now $lines_now)"
+last_two=$(python3 -I "$tail_types" "$chain_a" 2 2> "$work/tail.err") \
+  || last_two="(the read failed: $(cat "$work/tail.err"))"
+succeeds [ "$last_two" = 'gateway_stop gateway_start' ]
+check "$ok" "the chain ends in A2's gateway_stop, then B's gateway_start (last two: $last_two)"
+verify_code=0
+dotnet "$cli_dll" verify "$chain_a" --json > "$work/verify-rejoin.json" 2> "$work/verify-rejoin.err" || verify_code=$?
+succeeds [ "$verify_code" -eq 0 ]
+check "$ok" "gravenward verify exits 0 on the folder B continued (exit $verify_code)"
+echo "  owner record: $(owner_record)"
+
+echo "5. two starters racing on a stale record leave one writer"
 kill_gateway "$pid_b" KILL
 echo "  kill -9 of B: $stopped"
 start_gateway C "$chain_a" 18231 18232
@@ -738,7 +787,7 @@ fi
 guard_cd="C: $(guard_of C); D: $(guard_of D)"
 echo "  ready: $winner; kept not ready: $guard_cd; owner record: $(owner_record)"
 
-echo "5. a clean stop removes the record, so the next start does not wait"
+echo "6. a clean stop removes the record, so the next start does not wait"
 # The other one first: it watches the record, and would take the folder as soon as the record is gone.
 kill_gateway "$pid_loser" KILL
 echo "  kill -9 of $loser: $stopped"
@@ -754,7 +803,7 @@ pid_e=$gateway_pid
 succeeds wait_ready "$pid_e" 18252 20
 check "$ok" "E on mount B ready within 20 s (last answer: $ready_answer)"
 
-echo "6. a clean stop with two waiters on different mounts leaves one writer"
+echo "7. a clean stop with two waiters on different mounts leaves one writer"
 start_gateway F "$chain_a" 18261 18262
 pid_f=$gateway_pid
 start_gateway G "$chain_b" 18271 18272
@@ -802,7 +851,7 @@ kill_gateway "$pid_winner" TERM
 succeeds [ "$stopped" = 'exited with 0' ]
 check "$ok" "$winner exits 0 after SIGTERM ($stopped)"
 
-echo "7. the chain"
+echo "8. the chain"
 verify_code=0
 dotnet "$cli_dll" verify "$chain_a" --json > "$work/verify.json" 2> "$work/verify.err" || verify_code=$?
 succeeds [ "$verify_code" -eq 0 ]
@@ -810,8 +859,8 @@ check "$ok" "gravenward verify exits 0 (exit $verify_code)"
 fails grep -q bad_json "$work/verify.json"
 check "$ok" "the report names no bad_json"
 counts=$(python3 -I "$counter" "$chain_a" 2> "$work/count.err") || counts="(the count failed: $(cat "$work/count.err"))"
-succeeds [ "$counts" = '1 6 3' ]
-check "$ok" "one chain_start, six gateway_start and three gateway_stop entries (counted: $counts)"
+succeeds [ "$counts" = '1 7 4' ]
+check "$ok" "one chain_start, seven gateway_start and four gateway_stop entries (counted: $counts)"
 
 echo
 for name in $instances; do
@@ -826,6 +875,12 @@ for name in $instances; do
     cat "$work/$name.out"
   fi
 done
+echo "--- gravenward verify --json, after B continued the chain (step 4)"
+cat "$work/verify-rejoin.json" 2> /dev/null || echo '(none)'
+if [ -s "$work/verify-rejoin.err" ]; then
+  echo "--- gravenward verify stderr (step 4)"
+  cat "$work/verify-rejoin.err"
+fi
 echo "--- gravenward verify --json"
 cat "$work/verify.json"
 if [ -s "$work/verify.err" ]; then
@@ -842,6 +897,7 @@ echo "  kernel, default mount: flock from another mount:       $brl_probe_other"
 echo "  kernel, nobrl mount:   second flock in the holder:     $nobrl_probe_second"
 echo "  kernel, nobrl mount:   flock from another mount:       $nobrl_probe_other"
 echo "  B, while A ran, was kept not ready by:                 $guard_b"
+echo "  B, fenced, was ready after A2's clean stop in:         ${rejoined:-?} s"
 echo "  the racing starters were kept not ready by:            $guard_cd"
 echo "  the waiters at the clean stop were kept not ready by:  $guard_fg"
 echo "  gateway checks:$checks"

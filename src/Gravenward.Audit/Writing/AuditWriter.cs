@@ -21,7 +21,10 @@ namespace Gravenward.Audit.Writing;
 /// and acts as a starting gateway: it waits for the record, takes it over once it has not changed for 30 seconds, and
 /// before it writes again reruns the startup checks from the last line on disk. After a heartbeat so slow that a
 /// takeover could have been written over unseen, it writes nothing until it has taken the record again as a takeover
-/// does. It never gives up on the record.
+/// does. It never gives up on the lock or the record: one that is held elsewhere, or cannot be read, opened or created
+/// just now, is tried again for as long as it takes. Every reopening of the chain, after a fault or after taking the
+/// record again, applies the start rules to what is on disk, so a folder whose log files are gone gets a new chain, as
+/// at a first start (deleted logs are detected by anchors, section 7.5).
 /// </summary>
 public sealed partial class AuditWriter : IAsyncDisposable
 {
@@ -63,9 +66,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // Section 7.5: while a writer waits for or takes the owner record, a read, create or write of it that fails is
     // tried again at the next poll, for ever, as an SMB share can refuse an open for a moment (a reconnect, or a record
     // that a clean stop removed and the server has not let go of yet) or for longer (an outage of the share). The
-    // writer logs once when this many fail in a row, about 30 s at the 1 s poll, the stale time, and once more when one
-    // succeeds after that. A success starts the count again.
+    // writer logs once when one step (a read, a create or a write) fails this many times in a row, about 30 s at the
+    // 1 s poll, the stale time, and once more when that step succeeds after that. Only a success of the same step
+    // starts its count again, so a takeover's write that keeps failing is logged although the reads between its tries
+    // work.
     internal const int OwnerErrorsBeforeLog = 30;
+
+    // Section 7.5: a process that cannot get the lock retries every second and stays not ready, also when the folder or
+    // the lock file cannot be created, opened, locked or checked just now (as on a cifs mount that reconnects: EIO,
+    // ENOLCK, ENOTCONN). It logs once when this many fail in a row, about 30 s at the 1 s retry, and once more when the
+    // lock can be tried again after that.
+    internal const int LockErrorsBeforeLog = 30;
 
     private const int _formatVersion = 1;
 
@@ -152,6 +163,18 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // start, gateway_start included, because the writer has taken the record again after stopping (RejoinAsync).
     private long _fences;
     private bool _rejoining;
+
+    // Section 7.5, used only by the background task: whether the writer has taken the record again after a heartbeat
+    // so slow that another gateway may have taken the folder over and written to the chain unseen (RetakeOwnerAsync),
+    // until a reopening has succeeded; that reopening writes gateway_start unless the last line on disk is still this
+    // writer's own (OpenChainAsync).
+    private bool _retaken;
+
+    // Used only by the background task: the last line this writer wrote, in whichever chain. Unlike _lastWritten it is
+    // kept when a failed fsync leaves that line's place on disk unknown and when the writer forgets the chain
+    // (RejoinAsync), so that a reopening can tell whether the last line on disk is its own, and can name the chain it
+    // wrote when that chain's log files are gone (OpenChainAsync).
+    private AuditSyncPoint? _ownLast;
 
     // Used only by the background task, and by DisposeAsync once that task has ended.
     private FileStream? _lockFile;
@@ -353,6 +376,11 @@ public sealed partial class AuditWriter : IAsyncDisposable
         if (state.Status != AuditWriterStatus.Ready)
         {
             return AuditAppendResult.NotWritten(NotWrittenStatus(state));
+        }
+
+        if (_options.AfterAppendSawReady is { } sawReady)
+        {
+            await sawReady();
         }
 
         // Read before the queue is tried, so that only a batch written after this point can end a full queue.
@@ -589,40 +617,61 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
-    // Nothing in the folder is read or written before the lock is held (proposal 3).
+    // Nothing in the folder is read or written before the lock is held (proposal 3). Section 7.5: a process that cannot
+    // get the lock retries every second and stays not ready (WaitingForLock), whether the lock is held elsewhere or the
+    // folder, the lock file or the check of the lock fails with a file system error (an SMB reconnect can answer EIO,
+    // ENOLCK or ENOTCONN for a while, and a folder can be unreadable for a time). A lock taken before a check that
+    // failed is let go and taken again. Such errors never fail the writer: it logs once when LockErrorsBeforeLog come
+    // in a row and once when the lock can be tried again after that. Only a lock that the file system does not enforce
+    // fails it for good (LockIsEnforced), as that never changes while the gateway runs. A stop ends the wait.
     private async Task<bool> TakeLockAsync(CancellationToken cancellationToken)
     {
-        try
-        {
-            Directory.CreateDirectory(_folder);
-        }
-        catch (Exception ex)
-        {
-            Fail($"cannot create the audit folder {_folder}: {Describe(ex)}");
-            return false;
-        }
-
         var lockPath = Path.Combine(_folder, AuditFolder.LockFileName);
-        var waited = false;
+        var heldElsewhere = new AuditWriterState(
+            AuditWriterStatus.WaitingForLock, $"the audit lock on {lockPath} is held elsewhere");
+        var heldLogged = false;
+        var errors = 0;
         while (true)
         {
+            var what = $"cannot create the audit folder {_folder}";
+            var opening = false;
             try
             {
+                Directory.CreateDirectory(_folder);
+                what = $"cannot open the lock file {lockPath}";
+                opening = true;
                 _lockFile = OpenLock(lockPath);
+                opening = false;
+                what = $"cannot check the lock on {lockPath}";
+                var enforced = LockIsEnforced(lockPath);
+                LockWorked(ref errors);
+                if (!enforced)
+                {
+                    Fail($"the file system does not enforce the audit lock on {lockPath} (AUD-13)");
+                    return false;
+                }
+
                 break;
             }
-            catch (IOException ex) when (AuditLock.IsHeldElsewhere(ex))
+            catch (IOException ex) when (opening && AuditLock.IsHeldElsewhere(ex))
             {
-                if (!waited)
+                LockWorked(ref errors);
+                ShowWaiting(heldElsewhere);
+                if (!heldLogged)
                 {
-                    waited = true;
-                    SetState(new AuditWriterState(AuditWriterStatus.WaitingForLock, $"the audit lock on {lockPath} is held elsewhere"));
+                    heldLogged = true;
                     LogLockHeldElsewhere(_logger, lockPath);
                 }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await ReleaseLockAsync();
+                LockFailed(what, ex, ref errors);
+            }
             catch (Exception ex)
             {
-                Fail($"cannot open the lock file {lockPath}: {Describe(ex)}");
+                // Not a file system error: nothing to wait for.
+                Fail($"{what}: {Describe(ex)}");
                 return false;
             }
 
@@ -636,19 +685,20 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return false;
         }
 
-        if (waited)
+        if (heldLogged)
         {
             LogLockTaken(_logger, lockPath);
         }
 
-        return await LockIsEnforcedAsync(lockPath);
+        return true;
     }
 
     // AUD-13 fails closed. The lock is held per open file, so a second open in this process must be refused just as
     // another holder's would be (on Linux with EWOULDBLOCK on a local file system and EACCES on cifs, see AuditLock).
     // Where it is not, the file system does not enforce the lock (or, outside Linux, file locking is turned off, as with
     // DOTNET_SYSTEM_IO_DISABLEFILELOCKING) and a second writer could share the folder, so the writer does not start.
-    private async Task<bool> LockIsEnforcedAsync(string lockPath)
+    // Any other error of the second open is thrown, and the caller tries again.
+    private bool LockIsEnforced(string lockPath)
     {
         FileStream probe;
         try
@@ -659,23 +709,47 @@ public sealed partial class AuditWriter : IAsyncDisposable
         {
             return true;
         }
-        catch (Exception ex)
-        {
-            Fail($"cannot check the lock on {lockPath}: {Describe(ex)}");
-            return false;
-        }
 
-        Fail($"the file system does not enforce the audit lock on {lockPath} (AUD-13)");
         try
         {
-            await probe.DisposeAsync();
+            probe.Dispose();
         }
         catch (Exception)
         {
-            // The writer has failed either way.
+            // The lock is not enforced either way.
         }
 
         return false;
+    }
+
+    // Section 7.5, while the writer waits for the lock: one more failure in a row. It stays not ready and tries again;
+    // it logs once when the count reaches LockErrorsBeforeLog.
+    private void LockFailed(string what, Exception exception, ref int errors)
+    {
+        if (errors < int.MaxValue)
+        {
+            errors++;
+        }
+
+        var problem = Describe(exception);
+        ShowWaiting(new AuditWriterState(
+            AuditWriterStatus.WaitingForLock, $"{what}: {problem}; trying again (AUD-13)"));
+        if (errors == LockErrorsBeforeLog && _logger.IsEnabled(LogLevel.Warning))
+        {
+            LogLockFailed(_logger, what, errors, problem, _options.LockRetryInterval.TotalSeconds);
+        }
+    }
+
+    // The folder and the lock file could be used: the lock was taken, or found held elsewhere. The failures in a row
+    // end, and their log is followed by one that says so.
+    private void LockWorked(ref int errors)
+    {
+        if (errors >= LockErrorsBeforeLog && _logger.IsEnabled(LogLevel.Information))
+        {
+            LogLockRecovered(_logger, _folder, errors);
+        }
+
+        errors = 0;
     }
 
     private FileStream OpenLock(string path) => _options.OpenLock is { } open ? open(path) : AuditLock.Open(path);
@@ -721,7 +795,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
         byte[]? seen = null;
         var seenAt = 0L;
         var waited = false;
-        var errors = 0;
+        var foreignLogged = false;
+        var ownLogged = false;
+        var errors = new OwnerStepErrors();
 
         // When this writer last wrote, or tried to write, its record over another's: its own record found later counts
         // only once the takeover's wait has passed since then, as a write that failed may still have reached the file.
@@ -737,14 +813,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
 
             byte[]? found;
+            var step = AuditOwnerOperation.Read;
             try
             {
                 found = ReadOwner();
+                OwnerRecordWorked(step, errors);
                 if (found is null)
                 {
+                    step = AuditOwnerOperation.Create;
                     var record = AuditOwnerRecord.Format(_bootId, 0);
                     var created = CreateOwner(record);
-                    OwnerRecordWorked(ref errors);
+                    OwnerRecordWorked(step, errors);
                     if (created)
                     {
                         HoldOwner(record, 0);
@@ -761,16 +840,14 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                OwnerRecordFailed(ex, ref errors);
+                OwnerRecordFailed(ex, step, errors);
                 seen = null;
                 await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                 continue;
             }
 
-            OwnerRecordWorked(ref errors);
-            if (AuditOwnerRecord.TryParse(found, out var bootId, out var counter)
-                && bootId == _bootId
-                && (wroteAt is not null || !rejoining))
+            var parsed = AuditOwnerRecord.TryParse(found, out var bootId, out var counter);
+            if (parsed && bootId == _bootId && (wroteAt is not null || !rejoining))
             {
                 if (wroteAt is not { } at || time.GetElapsedTime(at) >= takeoverWait)
                 {
@@ -783,19 +860,39 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 continue;
             }
 
-            // Not this writer's: a stop must leave it.
+            // Not this writer's: a stop must leave it. A rejoining writer's own bytes from before it stopped writing
+            // are watched as another gateway's are, and said to be its own.
             _ownerRecord = null;
             wroteAt = null;
-            ShowWaiting(new AuditWriterState(
-                AuditWriterStatus.WaitingForOwner,
-                $"the owner record {_ownerPath} holds another gateway's record (AUD-13)"));
-            if (!waited)
+            waited = true;
+            if (parsed && bootId == _bootId)
             {
-                waited = true;
-                if (_logger.IsEnabled(LogLevel.Warning))
+                ShowWaiting(new AuditWriterState(
+                    AuditWriterStatus.WaitingForOwner,
+                    $"the owner record {_ownerPath} holds this gateway's own record from before it stopped writing, "
+                        + "which may lie over another gateway's takeover (AUD-13)"));
+                if (!ownLogged)
                 {
-                    LogOwnerHeldElsewhere(
-                        _logger, _ownerPath, Holder(found), _bootId, _options.OwnerStaleAfter.TotalSeconds);
+                    ownLogged = true;
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                    {
+                        LogOwnRecordFromBefore(_logger, _ownerPath, _bootId, _options.OwnerStaleAfter.TotalSeconds);
+                    }
+                }
+            }
+            else
+            {
+                ShowWaiting(new AuditWriterState(
+                    AuditWriterStatus.WaitingForOwner,
+                    $"the owner record {_ownerPath} holds another gateway's record (AUD-13)"));
+                if (!foreignLogged)
+                {
+                    foreignLogged = true;
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                    {
+                        LogOwnerHeldElsewhere(
+                            _logger, _ownerPath, Holder(found), _bootId, _options.OwnerStaleAfter.TotalSeconds);
+                    }
                 }
             }
 
@@ -815,18 +912,22 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
                 var mine = AuditOwnerRecord.Format(_bootId, 0);
                 byte[]? back;
+                step = AuditOwnerOperation.Write;
                 try
                 {
                     // Before the write: one that fails may still reach the file, and a stop then removes it.
                     _ownerRecord = mine;
                     wroteAt = time.GetTimestamp();
                     WriteOwner(mine);
+                    OwnerRecordWorked(step, errors);
                     await Task.Delay(takeoverWait, time, cancellationToken);
+                    step = AuditOwnerOperation.Read;
                     back = ReadOwner();
                 }
                 catch (FileNotFoundException)
                 {
                     // Removed meanwhile, by a clean stop: create it.
+                    OwnerRecordWorked(step, errors);
                     _ownerRecord = null;
                     wroteAt = null;
                     seen = null;
@@ -835,13 +936,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     // The record may be this writer's now: the next good read says, once the wait has passed.
-                    OwnerRecordFailed(ex, ref errors);
+                    OwnerRecordFailed(ex, step, errors);
                     seen = null;
                     await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                     continue;
                 }
 
-                OwnerRecordWorked(ref errors);
+                OwnerRecordWorked(step, errors);
                 if (back is not null && back.AsSpan().SequenceEqual(mine))
                 {
                     HoldOwner(mine, 0);
@@ -866,35 +967,30 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
-    // Section 7.5, while the writer waits for or takes the record: one more failure in a row. The writer stays not
-    // ready and tries again; it logs once when the count reaches OwnerErrorsBeforeLog.
-    private void OwnerRecordFailed(Exception exception, ref int errors)
+    // Section 7.5, while the writer waits for or takes the record: one more failure in a row of that step. The writer
+    // stays not ready and tries again; it logs once when the step's count reaches OwnerErrorsBeforeLog.
+    private void OwnerRecordFailed(Exception exception, AuditOwnerOperation step, OwnerStepErrors errors)
     {
-        if (errors < int.MaxValue)
-        {
-            errors++;
-        }
-
+        var count = errors.Failed(step);
         var problem = Describe(exception);
         ShowWaiting(new AuditWriterState(
             AuditWriterStatus.WaitingForOwner,
             $"cannot read or write the owner record {_ownerPath}: {problem}; trying again (AUD-13)"));
-        if (errors == OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Warning))
+        if (count == OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Warning))
         {
-            LogOwnerRecordFailed(_logger, _ownerPath, errors, problem, _options.OwnerPollInterval.TotalSeconds);
+            LogOwnerRecordFailed(_logger, _ownerPath, count, problem, _options.OwnerPollInterval.TotalSeconds);
         }
     }
 
-    // A read, create or write of the record that succeeded: the failures in a row end, and their log is followed by one
-    // that says so.
-    private void OwnerRecordWorked(ref int errors)
+    // A read, create or write of the record that succeeded: that step's failures in a row end, and their log is
+    // followed by one that says so.
+    private void OwnerRecordWorked(AuditOwnerOperation step, OwnerStepErrors errors)
     {
-        if (errors >= OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Information))
+        var count = errors.Worked(step);
+        if (count >= OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Information))
         {
-            LogOwnerRecordRecovered(_logger, _ownerPath, errors);
+            LogOwnerRecordRecovered(_logger, _ownerPath, count);
         }
-
-        errors = 0;
     }
 
     // Sets a waiting state only when it says something new, as the wait loop runs every poll interval.
@@ -1093,16 +1189,19 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // lines it wrote before), answers every queued entry as not ready and forgets the chain, as the other writer may
     // have appended to it. It waits for the record as a start does, for as long as that takes, and once it holds the
     // record again, heartbeat first, it reruns the startup checks from the last line on disk (OpenChainAsync, as a
-    // start: the partial-line recovery, the Restart and Missing pieces rules, and gateway_start), never from what it
-    // last wrote. Once the last entry has been asked for (AppendLastAsync) the gateway is stopping: the writer does not
-    // take the record, or does not open the chain if it took it meanwhile, and waits for the stop, which removes a
-    // record of its own. A stop ends the wait.
+    // start: the partial-line recovery, the Restart, Missing pieces and start rules, and gateway_start), never from
+    // what it last wrote. Once the last entry has been asked for (AppendLastAsync) the gateway is stopping: the writer
+    // does not take the record, or does not open the chain if it took it meanwhile (OpenChainAsync looks again before
+    // it writes), and waits for the stop, which removes a record of its own. A stop ends the wait.
     private async Task RejoinAsync()
     {
         await CloseLogAsync();
         AnswerQueued();
         ForgetChain();
         _ownerUnsure = false;
+
+        // A rejoin writes gateway_start whatever the last line on disk is.
+        _retaken = false;
         if (!Volatile.Read(ref _closing))
         {
             await TakeOwnershipAsync(rejoining: true, _stopping.Token);
@@ -1121,7 +1220,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
     }
 
     // What the writer knew of the chain: the next start reads it again from the folder (OpenChainAsync). What is still
-    // owed (partial lines moved, fsync failures, denies dropped) stays owed.
+    // owed (partial lines moved, fsync failures, denies dropped) stays owed, unless that chain's log files turn out to
+    // be gone (LoseChain).
     private void ForgetChain()
     {
         _own.Clear();
@@ -1173,15 +1273,21 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // A start until gateway_start has been written, and a recovery after a fault (proposal 6) after that: checks that the
     // folder is writable, recovers it (AUD-12), opens the log file, and writes the writer's own entries, in this order:
-    // chain_start on a first start; file_rotated where the log file is an empty highest file (added before the first
+    // chain_start in a new chain; file_rotated where the log file is an empty highest file (added before the first
     // entry of the batch); chain_recovered with reason fsync_failed after a failed fsync not yet recorded (section 7.6);
     // chain_recovered with reason partial_line for each partly written line moved and not yet recorded, in file order;
-    // gateway_start on a start. A start is also the first opening after the writer took the owner record again, having
-    // stopped writing because another gateway took the folder over (section 7.5, RejoinAsync). A problem in the folder
-    // fails the writer for good; any other error leaves it faulted, to try again.
+    // gateway_start on a start and in a new chain. A start is also the first opening after the writer took the owner
+    // record again, having stopped writing because another gateway took the folder over (section 7.5, RejoinAsync).
+    // After the writer took its record again following a slow heartbeat (RetakeOwnerAsync), gateway_start is written
+    // only when the last line on disk is not the last one this writer wrote: another gateway wrote meanwhile, and the
+    // chain shows where this one went on. Every opening reads the chain from the folder and applies the start rules
+    // (section 7.5): an empty folder starts a new chain and an unfinished first start is finished, also after this
+    // writer has written entries, when its log files are gone (deleted logs are detected by anchors, VER-3). A problem
+    // in the folder fails the writer for good; any other error leaves it faulted, to try again.
     private async Task OpenChainAsync()
     {
-        var isStart = !_startWritten || _rejoining;
+        var rejoining = _rejoining;
+        var writeStart = !_startWritten || rejoining;
         _own.Clear();
         if (!CheckWritable())
         {
@@ -1202,11 +1308,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 return;
             }
 
+            var newChain = found.IsEmpty || found.IsUnfinishedFirstStart;
+
             // Only the first inspection: a later one may find lines that this run wrote and never synced.
             if (!_folderRead)
             {
                 _folderRead = true;
-                _lastSeqAtStart = found.IsEmpty || found.IsUnfinishedFirstStart ? null : found.NextSeq - 1;
+                _lastSeqAtStart = newChain ? null : found.NextSeq - 1;
             }
 
             // The last point at which a stop writes nothing.
@@ -1217,13 +1325,24 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 return;
             }
 
-            // After a start, log files that are gone are never replaced by a new chain (section 7.5), also after the
-            // record was taken again: this writer has written entries of that chain, which anchors may name.
-            if (_startWritten && (found.IsEmpty || found.IsUnfinishedFirstStart))
+            if (newChain)
             {
-                RecordFailure(AuditOperation.Recover);
-                Fail($"the audit log files in {_folder} are gone; a new chain is not started over them (section 7.5)");
-                return;
+                // AUD-5: every chain has its gateway_start.
+                writeStart = true;
+                if (_ownLast is { } lost)
+                {
+                    LoseChain(lost);
+                }
+            }
+            else if (_retaken && !writeStart && !IsOwnLastLine(found))
+            {
+                writeStart = true;
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    var lastSeq = found.NextSeq - 1;
+                    var ownSeq = _ownLast?.Seq ?? -1;
+                    LogWrittenWhileUnsure(_logger, _folder, lastSeq, ownSeq);
+                }
             }
 
             var createLog = false;
@@ -1238,7 +1357,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 var instancePath = Path.Combine(_folder, AuditFolder.InstanceIdFileName);
                 LogUnfinishedFirstStart(_logger, instancePath);
                 StartChain(found.InstanceId!, found.LogPath!);
-                createLog = !File.Exists(found.LogPath);
+                createLog = !AuditFolder.FileExists(found.LogPath!);
             }
             else
             {
@@ -1283,7 +1402,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 LogContinuedFromPrevious(_logger, _logPath, _rotatedFrom);
             }
 
-            if (isStart)
+            if (writeStart)
             {
                 gatewayStart = new PendingEntry(GatewayStartEntry());
                 _own.Enqueue(gatewayStart);
@@ -1313,12 +1432,22 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return;
         }
 
+        // OPS-3: the last entry was asked for after RejoinAsync last looked, while the writer took the record again. A
+        // writer that stopped writing writes nothing more then, gateway_start included, and waits for the stop, which
+        // removes its record.
+        if (rejoining && Volatile.Read(ref _closing))
+        {
+            await CloseLogAsync();
+            await Task.Delay(Timeout.InfiniteTimeSpan, _stopping.Token);
+        }
+
         _phase = Phase.Ready;
         await WriteBatchAsync(_own);
         if (gatewayStart is not null && IsWritten(gatewayStart))
         {
             Interlocked.Exchange(ref _gatewayStartSeq, gatewayStart.Completion.Task.Result.Seq);
         }
+
         foreach (var (moved, entry) in recovered)
         {
             if (IsWritten(entry))
@@ -1339,8 +1468,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
 
         _startWritten = true;
-        var rejoined = _rejoining;
         _rejoining = false;
+        _retaken = false;
 
         // At once, rather than within a second: a start or recovery is rare, and it leaves every line in the file on disk.
         if (_unsynced && !SyncLog())
@@ -1355,7 +1484,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
             LogReadyAgain(_logger);
         }
 
-        if (rejoined)
+        if (rejoining)
         {
             var startSeq = Interlocked.Read(ref _gatewayStartSeq);
             LogOwnerRejoined(_logger, _ownerPath, _logPath, startSeq);
@@ -1402,8 +1531,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
         // In a new chain (an empty folder or an unfinished first start) whose first sync failed no entry is known to be
         // on disk, not even chain_start, so last_synced_seq is left out: a field with no value is never written as null
-        // (section 7.3), and -1 is not a seq.
-        if ((_lastSynced?.Seq ?? _lastSeqAtStart) is { } lastSyncedSeq)
+        // (section 7.3), and -1 is not a seq. An entry synced in a chain whose log files are gone is not of this chain.
+        var synced = _lastSynced is { } point && point.InstanceId == _instanceId ? point.Seq : (long?)null;
+        if ((synced ?? _lastSeqAtStart) is { } lastSyncedSeq)
         {
             entry[AuditFields.LastSyncedSeq] = lastSyncedSeq;
         }
@@ -1424,6 +1554,31 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _nextSeq = 0;
         _prevHash = EntryHash.ZeroHash;
         _own.Enqueue(new PendingEntry(new JsonObject { [AuditFields.Type] = AuditFields.ChainStart }));
+    }
+
+    // Section 7.5: whether the last complete entry on disk is the last line this writer wrote.
+    private bool IsOwnLastLine(AuditFolderInspection found) =>
+        _ownLast is { } own
+        && string.Equals(found.InstanceId, own.InstanceId, StringComparison.Ordinal)
+        && found.NextSeq == own.Seq + 1
+        && string.Equals(found.PrevHash, own.Hash, StringComparison.Ordinal);
+
+    // Section 7.5: the log files of the chain this writer wrote are gone (moved aside or deleted while it ran or had
+    // stopped writing), and the start rules start or finish a new chain. Deleted logs are detected by anchors (VER-3),
+    // so the writer says which chain is gone and goes on. What was owed to that chain is dropped with it: a
+    // chain_recovered for an fsync failure names a seq of that chain, and one for a moved partial line a file of it.
+    // Denies dropped are this run's, and are still recorded.
+    private void LoseChain(AuditSyncPoint lost)
+    {
+        if (_logger.IsEnabled(LogLevel.Warning))
+        {
+            LogChainLost(_logger, _folder, lost.InstanceId, lost.Seq);
+        }
+
+        _ownLast = null;
+        _lastSeqAtStart = null;
+        _recovered.Clear();
+        _fsyncFailuresRecorded = _fsyncFailures;
     }
 
     private JsonObject GatewayStartEntry()
@@ -1505,8 +1660,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // Faulted (proposal 6): closes the log file, after forcing to disk the lines written before the fault, and answers
     // every entry that arrives as failed, then after the retry interval recovers the folder as a start does, from the
     // last line on disk, after a heartbeat (section 7.5), or, after a heartbeat that may have written over a takeover,
-    // after taking the record again (RetakeOwnerAsync). The heartbeat goes on meanwhile, as the writer still holds the
-    // folder; one that finds another gateway's record ends it (LoseOwner). A stop ends it too.
+    // after taking the record again (RetakeOwnerAsync), and then with gateway_start first if another gateway wrote
+    // meanwhile (OpenChainAsync). The heartbeat goes on meanwhile, as the writer still holds the folder; one that finds
+    // another gateway's record ends it (LoseOwner). A stop ends it too.
     private async Task RetryAsync()
     {
         await CloseLogAsync();
@@ -1546,7 +1702,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return;
         }
 
-        if (_ownerUnsure ? await RetakeOwnerAsync() : KeepOwner(force: true))
+        if (_ownerUnsure)
+        {
+            if (await RetakeOwnerAsync())
+            {
+                // Another gateway may have written meanwhile: the chain is read from disk only, as a start reads it.
+                ForgetChain();
+                _retaken = true;
+                await OpenChainAsync();
+            }
+        }
+        else if (KeepOwner(force: true))
         {
             await OpenChainAsync();
         }
@@ -1836,6 +2002,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _nextSeq = _bufferSeq;
         _prevHash = _bufferPrevHash;
         _lastWritten = new AuditSyncPoint(_instanceId, _bufferSeq - 1, _bufferPrevHash, _bufferLastTimestamp);
+        _ownLast = _lastWritten;
         _unsynced = true;
 
         // Before the callers hear of it, so that a caller who sees its entry written also sees readiness updated.
@@ -2337,7 +2504,61 @@ public sealed partial class AuditWriter : IAsyncDisposable
             + "disk and wrote gateway_start at seq {Seq} (AUD-13)")]
     private static partial void LogOwnerRejoined(ILogger logger, string ownerPath, string logPath, long seq);
 
+    [LoggerMessage(EventId = 27, EventName = "audit_lock_failed", Level = LogLevel.Warning,
+        Message = "{What} ({Count} failures in a row, the last: {Problem}); still not ready, trying again every "
+            + "{Seconds} s; logged once until then (AUD-13)")]
+    private static partial void LogLockFailed(ILogger logger, string what, int count, string problem, double seconds);
+
+    [LoggerMessage(EventId = 28, EventName = "audit_lock_recovered", Level = LogLevel.Information,
+        Message = "the audit folder {Folder} and its lock file can be used again, after {Count} failures in a row "
+            + "(AUD-13)")]
+    private static partial void LogLockRecovered(ILogger logger, string folder, int count);
+
+    [LoggerMessage(EventId = 29, EventName = "audit_chain_lost", Level = LogLevel.Warning,
+        Message = "the audit log files in {Folder} of the chain this gateway wrote (instance_id {InstanceId}, last "
+            + "written at seq {Seq}) are gone: applying the start rules, which start or finish a new chain there "
+            + "(section 7.5); the anchors of the chain that is gone show the loss (VER-3)")]
+    private static partial void LogChainLost(ILogger logger, string folder, string instanceId, long seq);
+
+    [LoggerMessage(EventId = 30, EventName = "audit_owner_own_record_from_before", Level = LogLevel.Warning,
+        Message = "the owner record {OwnerPath} holds this gateway's own record from before it stopped writing (boot "
+            + "ID {BootId}), which may lie over another gateway's takeover; not ready until it has not changed for "
+            + "{Seconds} s (AUD-13)")]
+    private static partial void LogOwnRecordFromBefore(ILogger logger, string ownerPath, Guid bootId, double seconds);
+
+    [LoggerMessage(EventId = 31, EventName = "audit_written_while_unsure", Level = LogLevel.Warning,
+        Message = "the last entry in {Folder} (seq {Seq}) is not the last one this gateway wrote (seq {OwnSeq}): "
+            + "another gateway wrote while this one's owner record was in doubt; writing gateway_start before anything "
+            + "more (AUD-13)")]
+    private static partial void LogWrittenWhileUnsure(ILogger logger, string folder, long seq, long ownSeq);
+
     private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
+
+    // Section 7.5: the failures in a row of each step on the owner record while the writer waits for it or takes it.
+    private sealed class OwnerStepErrors
+    {
+        private readonly int[] _counts = new int[Enum.GetValues<AuditOwnerOperation>().Length];
+
+        // One more failure of the step; the count in a row.
+        public int Failed(AuditOwnerOperation step)
+        {
+            ref var count = ref _counts[(int)step];
+            if (count < int.MaxValue)
+            {
+                count++;
+            }
+
+            return count;
+        }
+
+        // The step succeeded; the failures in a row it ends.
+        public int Worked(AuditOwnerOperation step)
+        {
+            var count = _counts[(int)step];
+            _counts[(int)step] = 0;
+            return count;
+        }
+    }
 
     // An entry of the writer's own is made by the background task, which checks the fence count only for queued ones.
     private sealed class PendingEntry(JsonObject fields, long fence = 0, bool isLast = false)

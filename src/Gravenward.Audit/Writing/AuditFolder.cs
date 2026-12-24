@@ -144,7 +144,7 @@ public static class AuditFolder
     internal static AuditFolderInspection Inspect(string folder)
     {
         var instancePath = Path.Combine(folder, InstanceIdFileName);
-        var hasInstanceId = File.Exists(instancePath);
+        var hasInstanceId = FileExists(instancePath);
         var logs = ListLogFiles(folder);
         if (!hasInstanceId)
         {
@@ -161,17 +161,17 @@ public static class AuditFolder
         // Section 7.5, unfinished first start: the first start writes instance_id, then opens the first log file, then
         // writes chain_start. No log file, or only an empty first one, means it stopped before chain_start, so no entry
         // and no anchor can exist for this instance_id yet.
-        var firstLog = new FileInfo(Path.Combine(folder, LogFileName(FirstLogNumber)));
-        var firstLogIsEmpty = firstLog.Exists && firstLog.Length == 0;
+        var firstLog = Path.Combine(folder, LogFileName(FirstLogNumber));
+        var firstLogIsEmpty = TryGetFileLength(firstLog, out var firstLogLength) && firstLogLength == 0;
         if (logs.Count == 0 || (logs.Count == 1 && firstLogIsEmpty))
         {
-            return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog.FullName);
+            return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog);
         }
 
         // Section 7.5, missing pieces: an empty first log file beside other log files is not an unfinished first start.
         if (firstLogIsEmpty)
         {
-            return AuditFolderInspection.Failed($"{firstLog.FullName} is empty but the folder has other audit log files");
+            return AuditFolderInspection.Failed($"{firstLog} is empty but the folder has other audit log files");
         }
 
         var newest = logs[^1];
@@ -206,7 +206,7 @@ public static class AuditFolder
         // complete line the writer is not ready: an older file is never used in its place.
         var contents = tail.Length == 0 ? "is empty" : "holds no complete line";
         var previous = Path.Combine(folder, LogFileName(newestNumber - 1));
-        if (!File.Exists(previous))
+        if (!FileExists(previous))
         {
             return AuditFolderInspection.Failed(
                 $"{newest} {contents} and the file before it, {previous}, is missing, so the chain cannot continue (section 7.6)");
@@ -234,6 +234,34 @@ public static class AuditFolder
         return previousProblem is null
             ? AuditFolderInspection.ContinueInto(instanceId, newest, seq + 1, hash, previous, previousTail, tail)
             : AuditFolderInspection.Failed($"{newest} {contents} and the chain cannot continue from the file before it: {previousProblem}");
+    }
+
+    /// <summary>
+    /// Whether a file is at the path: false only when it, or a folder on its path, does not exist, or a folder is there
+    /// in its place. Any other error, such as a share that cannot be reached or a folder that cannot be searched, is
+    /// thrown rather than read as a missing file, as <see cref="File.Exists"/> would, so that a start that cannot read
+    /// the folder is tried again rather than taken for missing pieces (section 7.5).
+    /// </summary>
+    internal static bool FileExists(string path) => TryGetFileLength(path, out _);
+
+    /// <summary>
+    /// The length of the file at the path, or false when it is missing, as <see cref="FileExists"/> says. Other errors
+    /// are thrown.
+    /// </summary>
+    internal static bool TryGetFileLength(string path, out long length)
+    {
+        try
+        {
+            // Unlike FileInfo.Exists, Length throws the error that kept the file from being read; a missing file, or a
+            // folder in its place, throws FileNotFoundException.
+            length = new FileInfo(path).Length;
+            return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>

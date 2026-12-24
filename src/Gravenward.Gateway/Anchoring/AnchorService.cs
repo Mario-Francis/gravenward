@@ -216,6 +216,20 @@ internal sealed partial class AnchorService : BackgroundService
     {
         var synced = _writer.LastSynced;
 
+        // Section 7.5: the writer started a new chain, as the log files of the last anchor's chain were gone. The new
+        // chain is anchored as at a start, at once once its gateway_start is on disk, and its seq are not compared with
+        // the other chain's; an anchor_emitted still owed to the chain that is gone goes with it.
+        if (_last is { } anchored
+            && synced is not null
+            && !string.Equals(synced.InstanceId, anchored.InstanceId, StringComparison.Ordinal))
+        {
+            _last = null;
+            _lastTriedAt = null;
+            _lastEntrySeq = null;
+            _recordOwed = false;
+            _lastDroppedSeq = 0;
+        }
+
         // A new anchor waits for a writer that can record it, and for the last one's entry; meanwhile the interval
         // emits the last anchor again.
         var canRecord = _writer.State.IsReady && !_recordOwed;
