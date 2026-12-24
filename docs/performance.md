@@ -16,6 +16,13 @@ This page reports the load test of T24: added latency (NFR-1), memory (NFR-3) an
 | k6 | `grafana/k6:2.4.0`, pinned by digest (see [k6](#k6)) |
 | Artifact | `load-test-results-<run id>-<attempt>` of that run: `results.json`, `summary.md`, the k6 summaries, the `docker stats` samples, the start times and `gravenward verify`'s output |
 
+### Earlier runs
+
+These two runs of the same job came before the recorded one. Their numbers are not copied here, because they cannot be checked from their logs.
+
+- [Run 1](https://github.com/Mario-Francis/gravenward/actions/runs/51638164881): every set passed. Its numbers went only into the artifact and the job summary page, so they cannot be read from the log; the job now also prints them to the log.
+- [Run 2](https://github.com/Mario-Francis/gravenward/actions/runs/51640011320): set 3 did not count. Its gateway run had 8 dropped iterations, and reached 199.88 requests per second.
+
 ## Hardware
 
 Filled from the recorded run's `hardware.json` and `limits.json`, which `scripts/load-test.sh` writes from `/proc/cpuinfo`, `nproc`, `free -m`, `docker info` and `docker inspect` on the runner itself.
