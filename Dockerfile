@@ -10,14 +10,12 @@
 #
 # Both images are pinned by tag and by the digest of their multi-platform index, and move together: the SDK image is
 # the one that ships the runtime of the base image (SDK 10.0.405 with runtime 10.0.16; global.json allows any 10.0
-# SDK from 10.0.100 up). The samples' Dockerfiles use the same two.
-ARG SDK_IMAGE=mcr.microsoft.com/dotnet/sdk:10.0.405-noble
-ARG SDK_DIGEST=sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e
-ARG RUNTIME_IMAGE=mcr.microsoft.com/dotnet/aspnet:10.0.16-noble-chiseled
-ARG RUNTIME_DIGEST=sha256:b0d2fb5222beaf8dd6501192a8cafbef42a04fcfcc72602ecd4c4e756aacc2fb
+# SDK from 10.0.100 up). The samples' Dockerfiles use the same two. Each FROM line names its image in full, not
+# through a build argument, so that Dependabot can read and update it (T25); its monthly pull request, with minor and
+# patch updates grouped, moves both images of a Dockerfile together.
 
 # The build runs on the builder's own platform: the output is portable IL, the same for every target platform.
-FROM --platform=$BUILDPLATFORM ${SDK_IMAGE}@${SDK_DIGEST} AS build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.405-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS build
 WORKDIR /src
 
 # Restore first, from the project files only, so that a source change reuses this layer.
@@ -60,7 +58,7 @@ RUN install -d -m 0755 /out/empty /out/certs-state/ca /out/certs-state/tls \
 # The certs service of deploy/compose (tests/tools/Gravenward.DemoCerts): the throwaway CA of the demo (RTE-7).
 # /certs/ca and /certs/tls belong to the app user, so that the empty named volumes Compose mounts there take that
 # owner, and the tool runs as that user, the same user as LegacyPermits, which then can read the key it writes.
-FROM ${RUNTIME_IMAGE}@${RUNTIME_DIGEST} AS certs
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-noble-chiseled@sha256:b0d2fb5222beaf8dd6501192a8cafbef42a04fcfcc72602ecd4c4e756aacc2fb AS certs
 COPY --from=build /out/certs/ /app/
 COPY --from=build /out/empty/ /certs/
 COPY --from=build --chown=1654:1654 /out/certs-state/ /certs/
@@ -74,7 +72,7 @@ CMD ["/certs/ca", "/certs/tls", "legacy-permits"]
 # there; without one, a read-only root file system leaves the gateway not ready (AUD-9). There is no VOLUME, so no
 # anonymous volume is made by accident, and no HEALTHCHECK: the image has no shell or HTTP client, and platforms probe
 # /healthz/live and /healthz/ready on port 8081 themselves (OPS-2).
-FROM ${RUNTIME_IMAGE}@${RUNTIME_DIGEST} AS gateway
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-noble-chiseled@sha256:b0d2fb5222beaf8dd6501192a8cafbef42a04fcfcc72602ecd4c4e756aacc2fb AS gateway
 ARG GRAVENWARD_VERSION=
 ARG GRAVENWARD_COMMIT=
 LABEL org.opencontainers.image.title="gravenward" \

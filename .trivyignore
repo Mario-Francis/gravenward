@@ -1,0 +1,21 @@
+# Image scan findings accepted for now (T25, NFR-6). CI's image-scan job runs Trivy on the gateway image and fails on
+# any HIGH or CRITICAL vulnerability, fixed or not, that is not listed here; scripts/check-trivyignore.py checks every
+# entry first and fails CI on one that breaks the rules below.
+#
+# One finding per line:
+#
+#   <ID> exp:<review-by> added:<date added> reason: <why the finding is accepted for now>
+#
+# - <ID>: the CVE ID Trivy reports, or the GHSA ID for a finding without one.
+# - exp:<review-by>: YYYY-MM-DD, after the date added and no more than 90 days later. Trivy reads it as the entry's
+#   expiry and stops honouring the entry from the start of that day (UTC); the check fails CI from that day too.
+#   Review the finding by then: remove the entry, or add it again with new dates and a reason that still holds.
+# - added:<date added>: YYYY-MM-DD, the day the entry was added (not in the future).
+# - reason: required free text on the same line: why it does not affect the gateway, or what it waits for (such as a
+#   fixed base image).
+#
+# For example (a made-up ID, commented out):
+#
+#   CVE-2026-0000 exp:2027-03-01 added:2026-12-01 reason: no fixed package in the base image yet; the gateway never calls the affected API
+#
+# Trivy itself reads only the ID and exp: of each line; the rest is for the reader and the check.

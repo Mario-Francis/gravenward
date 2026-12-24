@@ -1,8 +1,8 @@
 # T22: Python jsonschema for CI's step "Control mapping matches its schema", which runs
 # scripts/check-controls-schema.py. Installed with:
 #   pip install --require-hashes --only-binary :all: -r scripts/requirements-controls.txt
-# Each hash is that of the one wheel CI installs, from PyPI's JSON API: the pure Python wheels, and rpds-py's for
-# CPython 3.13 on x86_64 Linux. All five are MIT licensed. The step sets up Python 3.13 itself, so the wheels do not
+# The hashes were first those of the one wheel CI installs, from PyPI's JSON API (Dependabot's updates list every
+# file of a release): the pure Python wheels, and rpds-py's for CPython 3.13 on x86_64 Linux. All five are MIT licensed. The step sets up Python 3.13 itself, so the wheels do not
 # change with the runner image, and on 3.13 referencing needs no typing-extensions (PSF-2.0 licensed), which
 # Ubuntu 24.04's Python 3.12 would need.
 jsonschema==4.26.0 \

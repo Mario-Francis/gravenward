@@ -1,0 +1,67 @@
+# T25, REL-1, REL-7: monthly version updates. In each ecosystem, minor and patch updates are grouped into one pull
+# request (for docker, one per directory); a major update comes as a pull request of its own. Security updates are
+# separate and need Dependabot security updates turned on in the repository settings.
+version: 2
+updates:
+  # Directory.Packages.props (central package management) for every project of Gravenward.slnx, which Dependabot
+  # finds from the root.
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      nuget-minor-and-patch:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  # The FROM lines of the gateway's Dockerfile and the two samples' (the .NET SDK and ASP.NET Core runtime images,
+  # by tag and digest).
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /samples/LegacyPermits
+      - /samples/LegacyRecords
+    schedule:
+      interval: monthly
+    groups:
+      docker-minor-and-patch:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  # deploy/compose/compose.yaml: Keycloak and the OpenTelemetry Collector, by tag and digest. Not covered, so moved by
+  # hand: the same two images in the Testcontainers tests (KeycloakFixture.cs, CollectorFixture.cs), in the same pull
+  # request, and k6 in scripts/load-test.sh.
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
+    schedule:
+      interval: monthly
+    groups:
+      docker-compose-minor-and-patch:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  # The actions in .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions-minor-and-patch:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  # scripts/requirements-controls.txt, installed with --require-hashes (T22). Dependabot finds it by its name, which
+  # holds "requirements", and writes the new hashes itself.
+  - package-ecosystem: pip
+    directory: /scripts
+    schedule:
+      interval: monthly
+    groups:
+      pip-minor-and-patch:
+        applies-to: version-updates
+        patterns: ['*']
+        update-types: [minor, patch]
