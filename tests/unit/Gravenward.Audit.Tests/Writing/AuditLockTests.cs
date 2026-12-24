@@ -209,8 +209,11 @@ public sealed class AuditLockTests : IDisposable
         Volatile.Write(ref fail, 0);
         var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
 
+        // Ready, and the folder holds one valid chain, as verify reads it, that the writer goes on writing.
         Assert.Equal(AuditWriterStatus.Ready, state.Status);
-        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.True(
+            (await writer.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken)).IsWritten);
+        Assert.Equal("chain_start,gateway_start,test", Types(ReadFolderChain(_folder.Root)));
         Assert.DoesNotContain(log.Records, record => record.EventName == "audit_failed");
     }
 
@@ -254,6 +257,7 @@ public sealed class AuditLockTests : IDisposable
         var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
 
         Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(_folder.Root)));
         Assert.Equal("audit_lock_failed,audit_lock_recovered", Joined(log.Records.Select(record => record.EventName!)));
         var recovered = log.Records[^1];
         Assert.Equal(LogLevel.Information, recovered.Level);

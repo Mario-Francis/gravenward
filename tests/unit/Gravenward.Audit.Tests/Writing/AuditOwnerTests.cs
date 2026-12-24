@@ -493,7 +493,11 @@ public sealed class AuditOwnerTests : IDisposable
         Assert.Equal(TimeSpan.FromSeconds(25), _time.Elapsed);
         Assert.Equal(AuditOwnerRecord.Format(_boot, 5), ReadRecord());
         Assert.True((await AppendAsync(writer, "after")).IsWritten);
-        Assert.Equal("chain_start,gateway_start,before,after", Types(ReadChain(_folder.FirstLogPath)));
+
+        // No other writer wrote meanwhile: the last line on disk was this writer's, so no gateway_start is added, and
+        // the folder holds one valid chain.
+        Assert.Equal(1L, writer.GatewayStartSeq);
+        Assert.Equal("chain_start,gateway_start,before,after", Types(ReadFolderChain(_folder.Root)));
         Assert.Equal(
             $"not ready: {reason}; trying again every 5 s (AUD-9)"
                 + $"|taking the owner record {OwnerPath} again: written, and read back in 10 s before anything "
@@ -913,7 +917,9 @@ public sealed class AuditOwnerTests : IDisposable
     // Section 7.5 (Draft 32): deleted logs are detected by anchors, not by the folder rules, and a writer that stopped
     // writing, or recovers from a fault, reruns the startup checks. Log files that are gone while it runs (moved aside
     // or deleted) therefore start a new chain in the empty folder, or finish the first start whose instance_id is still
-    // there, as at a start: the writer is ready again, never failed for good, and says which chain of its is gone.
+    // there, as at a start: the writer is ready again with one valid chain in the folder, never failed for good, and
+    // says which chain of its is gone. A fenced writer acts as a starting gateway: it finds no record, creates it at
+    // once, reruns the startup checks from disk and writes gateway_start before any other entry.
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
@@ -934,11 +940,18 @@ public sealed class AuditOwnerTests : IDisposable
 
             if (fenced)
             {
-                // The record went with the files: the next heartbeat stops the writer, which then finds no record and
-                // takes the folder again at once.
+                // The record went with the files: the heartbeat at 5 s (after the sync at 1 s) finds it gone and stops
+                // the writer, which then finds no record and takes the folder again at once, with no clock moved. The
+                // heartbeat runs on the thread pool after the clock moves, and until then the writer still shows the
+                // ready state it had before, so the test waits for the rejoin itself, not for a ready state: an entry
+                // appended before the heartbeat would be answered not ready by the fence.
                 _folder.Delete(AuditFolder.OwnerFileName);
                 await AdvanceToTimerAsync(_second);
                 await AdvanceToTimerAsync(_heartbeat);
+                await TestWriters.WaitForAsync(
+                    () => _log.Records.Any(record => record.EventName == "audit_owner_rejoined"), () => $"{_log}");
+                Assert.Equal(_heartbeat, _time.Elapsed);
+                Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
             }
             else
             {
@@ -950,8 +963,11 @@ public sealed class AuditOwnerTests : IDisposable
 
             Assert.True((await AppendAsync(writer, "after")).IsWritten);
             Assert.Equal(1L, writer.GatewayStartSeq);
-            var chain = ReadChain(_folder.FirstLogPath);
+
+            // One valid chain in the folder, as verify reads it: the new chain's own file and nothing of the old one.
+            var chain = ReadFolderChain(_folder.Root);
             Assert.Equal("chain_start,gateway_start,after", Types(chain));
+            Assert.Equal("audit-000001.jsonl", Joined(LogFiles(_folder.Root).Select(path => Path.GetFileName(path))));
             var instanceId = Text(chain[0], "instance_id");
             Assert.Equal(keepInstanceId, instanceId == lostInstanceId);
             Assert.Equal(instanceId + "\n", _folder.ReadText("instance_id"));
@@ -965,6 +981,12 @@ public sealed class AuditOwnerTests : IDisposable
             Assert.Equal(
                 keepInstanceId, _log.Records.Any(record => record.EventName == "audit_unfinished_first_start"));
             Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+            if (fenced)
+            {
+                // Stopped, then the startup checks from disk, then back: nothing failed or waited in between.
+                var finished = keepInstanceId ? "audit_unfinished_first_start," : string.Empty;
+                Assert.Equal($"audit_owner_lost,audit_chain_lost,{finished}audit_owner_rejoined", Events());
+            }
         }
         finally
         {
