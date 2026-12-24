@@ -2,7 +2,7 @@
 
 This page covers the gateway's container image, the local Compose demo, the Azure template, and the jobs that stay with the operator once the gateway runs. Requirement IDs point to [requirements.md](requirements.md), the source of truth.
 
-No image is published yet: signed images in GitHub Container Registry are planned for the release (REL-2). Until then, build the image yourself from the repository.
+Release images are published to GitHub Container Registry, signed, with an attested SBOM (REL-2, REL-3); see [Releases](#releases). You can also build the image yourself from the repository.
 
 ## The container image
 
@@ -71,6 +71,25 @@ All settings are environment variables (OPS-1, section 8). A value that does not
 | `OTEL_SDK_DISABLED` | `false` | `true` turns all export and anchoring off |
 
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT` work as the OpenTelemetry SDK defines them. The per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` and `*_PROTOCOL` variables are not supported. The gateway removes `OTEL_LOG_LEVEL` and the `OTEL_DOTNET_SELF_DIAGNOSTICS_*` variables at startup, with a warning that names them.
+
+## Releases
+
+A tag `vX.Y.Z`, or `vX.Y.Z-rc.N` for a release candidate, on a commit of `main` runs `.github/workflows/release.yml`. It publishes `ghcr.io/mario-francis/gravenward:X.Y.Z` for linux/amd64 and linux/arm64 (`latest` too, for a version without a pre-release suffix) and a GitHub release whose notes are the version's section of `CHANGELOG.md`, headed `## [X.Y.Z] - YYYY-MM-DD` (or `## [X.Y.Z-rc.N] - YYYY-MM-DD`), followed by the image's digests. Before anything is pushed it requires that section, no open high or critical code scanning alert, Trivy's image scan of each platform as in CI, and an SBOM of each platform that lists the image's Ubuntu packages and the gateway's NuGet packages. Run by hand from the Actions tab, the workflow is a dry run of those steps on `main` that publishes nothing.
+
+The image index and each platform image are signed with Sigstore cosign keyless signing by that workflow, and each platform's CycloneDX SBOM is attested to its image and attached to the release. To verify, with cosign v3 or later, take the digests from the release notes and pin the identity to the release's tag:
+
+```sh
+cosign verify \
+  --certificate-identity https://github.com/Mario-Francis/gravenward/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/mario-francis/gravenward@sha256:<image index digest>
+cosign verify-attestation --type cyclonedx \
+  --certificate-identity https://github.com/Mario-Francis/gravenward/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/mario-francis/gravenward@sha256:<platform image digest>
+```
+
+Deploy the image by digest, as the Azure template requires. The package's visibility in GitHub Container Registry (private when first published) is set by the repository owner in the package's settings; the workflow does not change it. Until the package is public, pulling and verifying need a `docker login ghcr.io` with read access to it.
 
 ## The Compose demo
 
