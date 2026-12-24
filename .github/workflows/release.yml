@@ -16,6 +16,8 @@ name: Release
 on:
   push:
     tags: ['v*.*.*']
+  # TEMPORARY (removed before review): a dry run on this pull request.
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
