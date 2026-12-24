@@ -354,7 +354,7 @@ public sealed class VerifyWriterTests : IDisposable
             Assert.True(restarted.GatewayStartSeq > stopSeq, $"gateway_start at {restarted.GatewayStartSeq}");
             Assert.Equal(startAnchor.InstanceId, restarted.LastSynced!.InstanceId);
             Assert.True((await restarted.AppendAsync(Decision(n++), cancellationToken)).IsWritten);
-            var stopped = await restarted.AppendLastAsync(stop, cancellationToken);
+            var stopped = await restarted.AppendLastAsync(new JsonObject { ["type"] = "gateway_stop" }, cancellationToken);
             Assert.True(stopped.IsWritten, stopped.Status.ToString());
             restartStopSeq = stopped.Seq;
         }
