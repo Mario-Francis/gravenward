@@ -53,7 +53,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private const int _formatVersion = 1;
 
     private readonly AuditWriterOptions _options;
-    private readonly ILogger _logger;
+    private readonly GuardedLogger _logger;
     private readonly string _folder;
     private readonly long _rotateBytes;
     private readonly Channel<PendingEntry> _queue;
