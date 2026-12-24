@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    T18, TST-2: the Compose suite, black-box against a running deploy/compose stack. It references no Gravenward
+    project. The GRAVENWARD_COMPOSE_* variables name the stack (see Support/ComposeStack.cs); without them every test
+    is skipped, so a plain `dotnet test` needs no stack. CI's docker job sets them.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Gravenward.ComposeTests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\ConsoleLog.cs" Link="Shared/ConsoleLog.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\Echo.cs" Link="Shared/Echo.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\RawHttp.cs" Link="Shared/RawHttp.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

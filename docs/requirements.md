@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 26, December 2026 |
+| Status | Draft 27, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -468,7 +468,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | NFR-2 | Any internal error in token checks, policy evaluation or audit writing ends in a deny, never an allow. | Fault injection tests. |
 | NFR-3 | Memory at the NFR-1 load is measured and reported (target under 256 MB). | Load test. |
 | NFR-4 | Starts in under 5 s with reachable issuers (OPS-6 covers unreachable ones). | Measured. |
-| NFR-5 | Container runs as a non-root user and works with a read-only root filesystem except the audit folder. | `docker run --read-only` test. |
+| NFR-5 | Container runs as a non-root user and works with a read-only root filesystem except the audit folder. ASP.NET Data Protection keys are kept in memory only, since the gateway issues no cookies or protected data, so a read-only start logs no warning. | `docker run --read-only` test. |
 | NFR-6 | No known high or critical vulnerabilities at release. | `dotnet list package --vulnerable` and a container image scan (Trivy or Grype) in CI. |
 | NFR-7 | Runs on any Linux container host, not only Azure. | Docker Compose demo. |
 | NFR-8 | An IT generalist can follow the README to run the local demo. | One outside tester tries it; time recorded. |
@@ -508,7 +508,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | ID | Type | Covers |
 |---|---|---|
 | TST-1 | Unit | Policy matching and decisions, path checks, SOAP extraction, claim mapping, canonical JSON and hashing. Target 80% line coverage on core libraries. |
-| TST-2 | Integration | Docker Compose with gateway, sample SOAP and REST services, Keycloak and an OpenTelemetry collector; every automatable test in section 5. |
+| TST-2 | Integration | Two suites. The in-process suite (its own gateway, a fake identity provider and a policy per test) covers every automatable test in section 5. The Compose suite runs black-box against the Docker Compose stack (gateway, sample SOAP and REST services, Keycloak, OpenTelemetry collector, and LegacyPermits over HTTPS with a throwaway test CA): real token mapping and audience checks, both routes, the POL-6 denies including `soap_action_mismatch`, spoofed headers, health ports, audit entries, the anchor and spans in the collector, and no token text anywhere. After it, CI stops the gateway, checks that the last entry is `gateway_stop`, and runs `gravenward verify` and the tamper script on the audit folder. |
 | TST-3 | Entra | Run manually once per release with a free Entra ID tenant, following IDN-9 docs; results recorded. |
 | TST-4 | Load | NFR-1, NFR-3, and chain verification after the run (AUD-8). |
 | TST-5 | Tamper | Script that changes a field, deletes a line, swaps lines, cuts off the end, and replaces a file; each caught by VER-2 or VER-3. It also rewrites the end of the chain with every later hash recomputed, which only anchors catch (VER-3, section 10.1). Part of the demo. |

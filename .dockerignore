@@ -7,3 +7,6 @@
 .vscode/
 .idea/
 *.user
+# Not needed by any image: the Compose files and the docs.
+deploy/
+docs/

@@ -229,9 +229,33 @@ jobs:
           soap 0 --soap-operation DeletePermit --issuer keycloak --role PermitsSupervisor --expect deny
           soap 0 --soap-operation GetPermit --expect deny --json
 
-          # T16: the policy of deploy/compose.
-          check 0 policy test --policy deploy/compose/policy.yaml --method GET --path /api/records/health --expect allow
-          check 0 policy test --policy deploy/compose/policy.yaml --method GET --path /api/records/R-2001 --expect deny
+          # T18: the policy of deploy/compose, with DEMO-1's outcomes for the demo realm's roles and clients.
+          compose=deploy/compose/policy.yaml
+          compose_soap() {
+            expected=$1
+            shift
+            check "$expected" policy test --policy "$compose" --method POST --path /PermitService.asmx "$@"
+          }
+          compose_soap 0 --soap-operation SubmitPermit --issuer keycloak --role ContractorPortal --expect allow
+          compose_soap 0 --soap-operation GetPermitStatus --issuer keycloak --role ContractorPortal --expect allow
+          compose_soap 0 --soap-operation GetPermit --issuer keycloak --role ContractorPortal --expect deny
+          compose_soap 0 --soap-operation DeletePermit --issuer keycloak --role ContractorPortal --expect deny
+          compose_soap 0 --soap-operation GetPermit --issuer keycloak --role VendorSupport --expect allow
+          compose_soap 0 --soap-operation DeletePermit --issuer keycloak --role PermitsSupervisor --expect allow
+          compose_soap 0 --soap-operation GetPermit --issuer keycloak --client permits-sync-app --expect allow
+          compose_soap 0 --soap-operation GetPermit --expect deny
+          check 0 policy test --policy "$compose" --method GET --path /api/records/health --expect allow
+          check 0 policy test --policy "$compose" --method GET --path /api/records/R-2001 --issuer keycloak \
+            --scope records.read --expect allow
+          check 0 policy test --policy "$compose" --method GET --path /api/records/R-2001 --issuer keycloak --expect deny
+          # The two DEMO-1 denies give their own reasons.
+          reason() {
+            dotnet src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll policy test --policy "$compose" --method POST \
+              --path /PermitService.asmx --issuer keycloak --role ContractorPortal --soap-operation "$1" 2> /dev/null \
+              | grep '^reason: '
+          }
+          test "$(reason GetPermit)" = 'reason: no_matching_rule' || { echo "GetPermit: $(reason GetPermit)"; exit 1; }
+          test "$(reason DeletePermit)" = 'reason: explicit_deny' || { echo "DeletePermit: $(reason DeletePermit)"; exit 1; }
 
           # records-rest
           records 0 --path /api/records/health --expect allow
@@ -254,37 +278,263 @@ jobs:
             'rule: no-delete-for-apps' 'operation: DeletePermit' 'caller: keycloak')
           test "$out" = "$expected" || { echo "unexpected output:"; echo "$out"; exit 1; }
 
-  samples-docker:
+
+  docker:
+    # T18: the gateway image (NFR-5) and the Compose stack (NFR-7), with the Compose suite against it (TST-2).
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      COMPOSE_FILE_PATH: ${{ github.workspace }}/deploy/compose/compose.yaml
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Compose file of the telemetry stack is valid
-        # T16: the gateway it runs is a local publish, which config does not need.
-        run: docker compose -f deploy/compose/compose.yaml config --quiet
-
-      - name: Build sample images
+      - name: Build metadata
+        # OPS-5: the values --version and gateway_start report. Compose passes the same ones to its build.
         run: |
-          docker build -f samples/LegacyPermits/Dockerfile -t legacy-permits .
-          docker build -f samples/LegacyRecords/Dockerfile -t legacy-records .
+          {
+            echo "GRAVENWARD_VERSION=0.1.0-ci.$GITHUB_RUN_NUMBER"
+            echo "GRAVENWARD_COMMIT=$(git rev-parse --short=12 HEAD)"
+            echo "GRAVENWARD_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
 
-      - name: Run the samples and check they answer
+      - name: Compose file is valid
+        run: docker compose -f "$COMPOSE_FILE_PATH" config --quiet
+
+      - name: Build the gateway image
         run: |
-          docker run -d --name legacy-permits -p 8081:8080 legacy-permits
-          docker run -d --name legacy-records -p 8082:8080 legacy-records
-          curl="curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 60"
-          $curl http://localhost:8082/api/records/health | grep -q '"status":"ok"'
-          $curl http://localhost:8082/api/records/R-2001 | grep -q 'R-2001'
-          $curl http://localhost:8081/PermitService.asmx \
-            -H 'Content-Type: text/xml; charset=utf-8' \
-            -d '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetPermit xmlns="urn:gravenward:samples:legacy-permits"><PermitId>P-1001</PermitId></GetPermit></soap:Body></soap:Envelope>' \
-            | grep -q 'P-1001'
+          docker build --build-arg GRAVENWARD_VERSION --build-arg GRAVENWARD_COMMIT --build-arg GRAVENWARD_BUILD_DATE \
+            -t gravenward:ci .
+          docker image ls gravenward:ci
+
+      - name: Image runs read-only as the app user (NFR-5)
+        run: |
+          image=gravenward:ci
+          fail() {
+            echo "$1"
+            docker logs gravenward-smoke 2>&1 || true
+            exit 1
+          }
+
+          # OPS-5: the gateway and the CLI in the image print the same line, with the build arguments.
+          version=$(docker run --rm "$image" --version)
+          echo "$version"
+          test "$version" = "gravenward $GRAVENWARD_VERSION (commit $GRAVENWARD_COMMIT, built $GRAVENWARD_BUILD_DATE)" \
+            || fail "unexpected --version line: $version"
+          cli=$(docker run --rm --entrypoint dotnet "$image" /app/cli/gravenward.dll --version)
+          test "$cli" = "$version" || fail "the CLI in the image prints: $cli"
+
+          user=$(docker image inspect -f '{{.Config.User}}' "$image")
+          test "$user" = 1654:1654 || fail "the image runs as '$user'"
+          # The app files belong to root; the app user owns the audit folder and not its parent.
+          docker create --name gravenward-files "$image" > /dev/null
+          docker export gravenward-files > "$RUNNER_TEMP/gateway-files.tar"
+          docker rm gravenward-files > /dev/null
+          python3 -I - "$RUNNER_TEMP/gateway-files.tar" <<'PY' || fail 'unexpected file owners in the image'
+          import sys, tarfile
+          names = ["app/Gravenward.Gateway.dll", "app/cli/gravenward.dll", "var/lib/gravenward", "var/lib/gravenward/audit"]
+          with tarfile.open(sys.argv[1]) as files:
+              owners = {m.name.rstrip("/"): (m.uid, m.gid) for m in files.getmembers() if m.name.rstrip("/") in names}
+          print("owners:", owners)
+          expected = {name: (0, 0) for name in names[:3]} | {names[3]: (1654, 1654)}
+          sys.exit(0 if owners == expected else 1)
+          PY
+          rm "$RUNNER_TEMP/gateway-files.tar"
+
+          labels=$(docker image inspect -f '{{json .Config.Labels}}' "$image")
+          echo "$labels"
+          grep -qF "\"org.opencontainers.image.revision\":\"$GRAVENWARD_COMMIT\"" <<< "$labels" || fail 'no revision label'
+          grep -qF '"org.opencontainers.image.licenses":"Apache-2.0"' <<< "$labels" || fail 'no licenses label'
+
+          # A policy with one public rule and no issuer, so that ready needs only the policy and the audit folder.
+          policy=$RUNNER_TEMP/smoke-policy.yaml
+          cat > "$policy" <<'YAML'
+          version: 1
+          routes:
+            - id: records
+              match:
+                path_prefix: /api/records
+              upstream: http://127.0.0.1:9
+              protocol: http
+              rules:
+                - id: health
+                  effect: allow
+                  methods: [GET]
+                  path: /api/records/health
+                  public: true
+          YAML
+          chmod 644 "$policy"
+
+          # Read-only root file system, no capabilities, no privilege gain, and only an audit volume to write to.
+          # OTEL off: no endpoint is set.
+          docker volume create gravenward-smoke-audit
+          docker run -d --name gravenward-smoke --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -v gravenward-smoke-audit:/var/lib/gravenward/audit -v "$policy:/etc/gravenward/policy.yaml:ro" \
+            -p 127.0.0.1:18081:8081 "$image"
+          ready=
+          for _ in $(seq 1 60); do
+            ready=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:18081/healthz/ready) || true
+            [ "$ready" = '{"status":"ready"} 200' ] && break
+            sleep 1
+          done
+          test "$ready" = '{"status":"ready"} 200' || fail "not ready within 60 s: $ready"
+
+          # OPS-3: a stop ends the chain with gateway_stop; the chain starts with chain_start and gateway_start.
+          docker stop --time 60 gravenward-smoke
+          docker cp gravenward-smoke:/var/lib/gravenward/audit/. "$RUNNER_TEMP/smoke-audit"
+          python3 -I - "$RUNNER_TEMP/smoke-audit/audit-000001.jsonl" <<'PY' || fail 'unexpected audit entries'
+          import json, sys
+          types = [json.loads(line)["type"] for line in open(sys.argv[1], encoding="utf-8")]
+          print("audit entries:", ", ".join(types))
+          sys.exit(0 if types[:2] == ["chain_start", "gateway_start"] and types[-1] == "gateway_stop" else 1)
+          PY
+
+          # TEL-3: stderr is JSON lines only, stdout is empty, and the only warning is that anchoring is off (no OTLP
+          # endpoint): no Data Protection warning about keys on a read-only file system (NFR-5).
+          docker logs gravenward-smoke > "$RUNNER_TEMP/smoke-out.txt" 2> "$RUNNER_TEMP/smoke-err.txt"
+          cat "$RUNNER_TEMP/smoke-err.txt"
+          test ! -s "$RUNNER_TEMP/smoke-out.txt" || fail 'the gateway wrote to stdout'
+          python3 -I - "$RUNNER_TEMP/smoke-err.txt" <<'PY' || fail 'a console line is not JSON, or an unexpected warning'
+          import json, sys
+          records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          warnings = [r.get("event") or r.get("category") for r in records if r["level"] in ("warning", "error", "critical")]
+          print("warnings:", warnings)
+          sys.exit(0 if records and warnings == ["anchoring_off"] else 1)
+          PY
+
+          # AUD-9, OPS-2: without an audit volume the read-only root leaves nowhere to write: live, but never ready.
+          docker run -d --name gravenward-no-audit --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$policy:/etc/gravenward/policy.yaml:ro" -p 127.0.0.1:18091:8081 "$image"
+          live=
+          for _ in $(seq 1 30); do
+            live=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:18091/healthz/live) || true
+            [ "$live" = '{"status":"live"} 200' ] && break
+            sleep 1
+          done
+          test "$live" = '{"status":"live"} 200' || fail "the gateway without an audit volume is not live: $live"
+          for _ in $(seq 1 10); do
+            ready=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:18091/healthz/ready) || true
+            test "$ready" = '{"status":"not_ready"} 503' || fail "without an audit volume: $ready"
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Running}}' gravenward-no-audit)" = true || fail 'it exited'
+          docker logs gravenward-no-audit 2>&1 | tail -n 20
+
+      - name: Start the Compose stack
+        # Waits for the certs service to finish and Keycloak to be healthy before it starts the gateway.
+        run: docker compose -f "$COMPOSE_FILE_PATH" up -d --build
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the Compose tests and the tamper test tools
+        run: |
+          for project in tests/integration/Gravenward.ComposeTests/Gravenward.ComposeTests.csproj \
+            src/Gravenward.Cli/Gravenward.Cli.csproj \
+            tests/tools/Gravenward.AuditStress/Gravenward.AuditStress.csproj \
+            tests/tools/Gravenward.ChainRewrite/Gravenward.ChainRewrite.csproj; do
+            dotnet build "$project" --configuration Release
+          done
+
+      - name: Wait until the gateway is ready
+        run: |
+          ready=
+          for _ in $(seq 1 180); do
+            ready=$(curl -s --max-time 2 -w ' %{http_code}' http://127.0.0.1:8081/healthz/ready) || true
+            [ "$ready" = '{"status":"ready"} 200' ] && break
+            sleep 1
+          done
+          docker compose -f "$COMPOSE_FILE_PATH" ps -a
+          test "$ready" = '{"status":"ready"} 200' || { echo "not ready within 180 s: $ready"; exit 1; }
+
+      - name: Compose tests (TST-2)
+        # Without the variables every test skips, so here a skipped test fails the run (xunit's --fail-skips), and
+        # so does a run of fewer tests than the suite has (Microsoft.Testing.Platform's --minimum-expected-tests).
+        # Raise the number when tests are added.
+        env:
+          GRAVENWARD_COMPOSE_GATEWAY: http://127.0.0.1:8080
+          GRAVENWARD_COMPOSE_HEALTH: http://127.0.0.1:8081
+          GRAVENWARD_COMPOSE_KEYCLOAK: http://127.0.0.1:8180
+          GRAVENWARD_COMPOSE_FILE: ${{ env.COMPOSE_FILE_PATH }}
+        run: >-
+          dotnet test --project tests/integration/Gravenward.ComposeTests/Gravenward.ComposeTests.csproj
+          --no-build --configuration Release --fail-skips on --minimum-expected-tests 23
+
+      - name: Traffic until the audit log has rotated
+        # The tamper test replaces the second file and cuts 100 entries off the newest one, so the chain needs at
+        # least two files and a newest one well past 100 entries. Rotation is at 1 MiB in compose.yaml; stop with room
+        # left in the newest file, so that the last entries do not start a file of their own.
+        run: |
+          urls=()
+          for _ in $(seq 1 200); do
+            urls+=(http://127.0.0.1:8080/api/records/health)
+          done
+          copy=$RUNNER_TEMP/rotation-check
+          for batch in $(seq 1 60); do
+            curl -s --max-time 10 "${urls[@]}" > /dev/null
+            rm -rf "$copy"
+            docker compose -f "$COMPOSE_FILE_PATH" cp gateway:/var/lib/gravenward/audit/. "$copy"
+            files=$(find "$copy" -name 'audit-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl' | sort)
+            newest=$(printf '%s\n' "$files" | tail -n 1)
+            count=$(printf '%s\n' "$files" | wc -l)
+            lines=$(wc -l < "$newest")
+            bytes=$(wc -c < "$newest")
+            echo "after $((batch * 200)) requests: $count files, the newest with $lines lines in $bytes bytes"
+            if [ "$count" -ge 2 ] && [ "$lines" -ge 300 ] && [ "$bytes" -le 917504 ]; then
+              exit 0
+            fi
+          done
+          echo 'the audit log did not reach two files'
+          exit 1
+
+      - name: Stop the gateway and check its audit log
+        run: |
+          # OPS-3: SIGTERM, within the 60 s stop_grace_period.
+          docker compose -f "$COMPOSE_FILE_PATH" stop gateway
+          audit=$RUNNER_TEMP/compose-audit
+          docker compose -f "$COMPOSE_FILE_PATH" cp gateway:/var/lib/gravenward/audit/. "$audit"
+          ls -l "$audit"
+          python3 -I - "$audit" <<'PY'
+          import json, pathlib, sys
+          logs = sorted(pathlib.Path(sys.argv[1]).glob("audit-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl"))
+          if not logs:
+              sys.exit("the audit copy has no log files")
+          data = logs[-1].read_bytes()
+          if not data:
+              sys.exit(f"the newest log file, {logs[-1].name}, is empty")
+          if not data.endswith(b"\n"):
+              sys.exit("the newest log file ends in a partly written line")
+          entry = json.loads(data.splitlines()[-1])
+          print(f"{len(logs)} log files; the last entry is seq {entry['seq']}, {entry['type']}")
+          sys.exit(0 if entry["type"] == "gateway_stop" else 1)
+          PY
+
+          # VER-1, VER-4: the CLI in the gateway image, on the audit volume of the stopped gateway.
+          docker compose -f "$COMPOSE_FILE_PATH" run --rm --no-deps -T --entrypoint dotnet gateway \
+            /app/cli/gravenward.dll verify /var/lib/gravenward/audit
+
+      - name: Tamper test on the Compose audit log (TST-5)
+        run: bash scripts/tamper-test.sh --audit-dir "$RUNNER_TEMP/compose-audit" --no-build
+
+      - name: Image sizes
+        if: always()
+        run: docker image ls --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}' | grep -E 'REPOSITORY|gravenward|keycloak|otel'
 
       - name: Show container logs
+        if: failure()
+        run: |
+          docker compose -f "$COMPOSE_FILE_PATH" ps -a || true
+          docker compose -f "$COMPOSE_FILE_PATH" logs --no-color || true
+          docker logs gravenward-smoke || true
+          docker logs gravenward-no-audit || true
+
+      - name: Remove the stack and its volumes
         if: always()
         run: |
-          docker logs legacy-permits || true
-          docker logs legacy-records || true
+          docker compose -f "$COMPOSE_FILE_PATH" down -v || true
+          docker rm -f gravenward-smoke gravenward-no-audit || true
+          docker volume rm gravenward-smoke-audit || true

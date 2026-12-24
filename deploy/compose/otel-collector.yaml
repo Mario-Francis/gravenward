@@ -1,4 +1,6 @@
-# The collector of compose.yaml: OTLP in, over gRPC and HTTP, and every signal printed by the debug exporter.
+# The collector of compose.yaml: OTLP in, over gRPC and HTTP, and every signal printed by the debug exporter, so
+# `docker compose logs otel-collector` shows the spans, the metrics, the gateway's log records and its anchors (event
+# gravenward.audit.anchor). The Compose tests read the same output.
 receivers:
   otlp:
     protocols:

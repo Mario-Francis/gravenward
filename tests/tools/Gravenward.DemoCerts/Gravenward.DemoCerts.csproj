@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    T18, RTE-7: the throwaway test CA of the Compose demo (deploy/compose), run once by its certs service from the root
+    Dockerfile. Demo only; never packaged.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Gravenward.DemoCerts</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\shared\TestCertificates.cs" Link="Shared/TestCertificates.cs" />
+  </ItemGroup>
+</Project>

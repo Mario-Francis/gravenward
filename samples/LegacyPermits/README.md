@@ -32,7 +32,9 @@ HTTP is always on, on the address the host is given (`ASPNETCORE_URLS`, `ASPNETC
 
 If only one of the two paths is set, or a file can't be loaded, the service prints the reason and exits with code 1. No certificate is part of the repo or the image; the tests make throwaway ones at runtime.
 
-A throwaway CA and server certificate with OpenSSL 3, valid for one day, in a temp folder so no key lands in the repo:
+In the Compose demo (`deploy/compose`) this is how LegacyPermits runs: the one-shot `certs` service makes a throwaway CA and a certificate for `legacy-permits` into a volume that LegacyPermits mounts read-only, and the gateway trusts that CA alone through the route's `upstream_ca_file`. See [deploy/compose/README.md](../../deploy/compose/README.md).
+
+To run it on its own, a throwaway CA and server certificate with OpenSSL 3, valid for one day, in a temp folder so no key lands in the repo:
 
 ```sh
 CERTS="$(mktemp -d)" && chmod 755 "$CERTS"
@@ -64,7 +66,7 @@ curl -s http://localhost:8080/PermitService.asmx \
   -d '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetPermit xmlns="urn:gravenward:samples:legacy-permits"><PermitId>P-1001</PermitId></GetPermit></soap:Body></soap:Envelope>'
 ```
 
-With HTTPS, mounting the files from above (the image runs as a non-root user, UID 1654, which must be able to read the key: for example `sudo chown 1654 "$CERTS/server-key.pem"`):
+With HTTPS, mounting the files from above (the image is the .NET chiseled runtime image, with no shell, and runs as a non-root user, UID 1654, which must be able to read the key: for example `sudo chown 1654 "$CERTS/server-key.pem"`):
 
 ```sh
 docker run -p 8080:8080 -p 8443:8443 -v "$CERTS:/certs:ro" \

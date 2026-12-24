@@ -14,8 +14,11 @@ internal static class TestCertificates
 {
     private const string _serverAuthenticationOid = "1.3.6.1.5.5.7.3.1";
 
-    /// <summary>A self-signed CA (ECDSA P-256), valid from five minutes ago for one day. The result has its private key.</summary>
-    public static X509Certificate2 CreateAuthority(string commonName)
+    /// <summary>
+    /// A self-signed CA (ECDSA P-256), valid from five minutes ago for <paramref name="validity"/> (one day when not
+    /// given). The result has its private key.
+    /// </summary>
+    public static X509Certificate2 CreateAuthority(string commonName, TimeSpan? validity = null)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest(new X500DistinguishedName("CN=" + commonName), key, HashAlgorithmName.SHA256);
@@ -25,7 +28,7 @@ internal static class TestCertificates
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
 
         var now = DateTimeOffset.UtcNow;
-        return request.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1));
+        return request.CreateSelfSigned(now.AddMinutes(-5), now + (validity ?? TimeSpan.FromDays(1)));
     }
 
     /// <summary>

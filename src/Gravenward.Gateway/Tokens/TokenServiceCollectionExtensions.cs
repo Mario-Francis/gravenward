@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using Gravenward.Core.Policy;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Gravenward.Gateway.Tokens;
@@ -42,6 +43,7 @@ internal static class TokenServiceCollectionExtensions
 
         var authentication = services.AddAuthentication();
         services.Replace(ServiceDescriptor.Singleton<IAuthenticationSchemeProvider, NoDefaultSchemeProvider>());
+        KeepDataProtectionInMemory(services);
         foreach (var issuer in policy.Issuers)
         {
             var name = issuer.Name;
@@ -51,6 +53,39 @@ internal static class TokenServiceCollectionExtensions
         }
 
         return services;
+    }
+
+    /// <summary>
+    /// Removes the hosted service of ASP.NET Data Protection (see <see cref="KeepDataProtectionInMemory"/>). Any later
+    /// <c>AddDataProtection()</c> adds it back, so <see cref="GatewayHost.AddGatewayServices"/> runs this again last.
+    /// </summary>
+    public static void RemoveDataProtectionHostedService(this IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        var dataProtectionAssembly = typeof(EphemeralDataProtectionProvider).Assembly;
+        for (var index = services.Count - 1; index >= 0; index--)
+        {
+            var descriptor = services[index];
+            if (descriptor.ServiceType == typeof(IHostedService)
+                && !descriptor.IsKeyedService
+                && descriptor.ImplementationType?.Assembly == dataProtectionAssembly)
+            {
+                services.RemoveAt(index);
+            }
+        }
+    }
+
+    /// <summary>
+    /// NFR-5: AddAuthentication brings in ASP.NET Data Protection, which the gateway never uses (it issues no cookies
+    /// or protected data). Its keys stay in memory, so nothing is written to disk, and its hosted service, which only
+    /// loads the file-backed key ring at startup, is removed: that load is what warns on a read-only or container file
+    /// system, even with the ephemeral provider in place.
+    /// </summary>
+    private static void KeepDataProtectionInMemory(IServiceCollection services)
+    {
+        services.AddDataProtection().UseEphemeralDataProtectionProvider();
+        services.RemoveDataProtectionHostedService();
     }
 
     // The scheme shares the issuer's key cache and parameters, so both see the same keys and refreshes.

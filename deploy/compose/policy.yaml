@@ -1,9 +1,56 @@
-# The policy of compose.yaml: the LegacyRecords sample, with its health and echo endpoints public and nothing else
-# allowed, so that the stack needs no identity provider.
+# The policy of compose.yaml: the section 6.1 example adapted to the Compose stack. One issuer, the demo realm of
+# keycloak/county-realm.json (over http, so the gateway runs with GRAVENWARD_ALLOW_HTTP_ISSUERS=true, IDN-12), and the
+# two sample services: LegacyPermits over HTTPS, trusted through the throwaway CA that the certs service writes
+# (RTE-7), and LegacyRecords over plain HTTP.
+#
+# DEMO-1 with the realm's users:
+#   demo-contractor  SubmitPermit, GetPermitStatus: allowed (portal-submit)
+#   demo-contractor  GetPermit: 403 no_matching_rule (the role is missing)
+#   demo-contractor  DeletePermit: 403 explicit_deny (no-delete-for-apps)
+#   any caller       a SOAPAction that is not the Body operation: 403 soap_action_mismatch
 version: 1
 
+issuers:
+  - name: keycloak
+    # The address inside the Compose network. Keycloak puts the same URL in every token's iss, also for tokens fetched
+    # from the host on 127.0.0.1:8180, because compose.yaml sets KC_HOSTNAME to it (IDN-11).
+    authority: http://keycloak:8080/realms/county
+    audiences: [permits-gateway]
+    claims: { subject: sub, client: [azp, appid, client_id], roles: roles, scopes: [scp, scope] }
+
 routes:
-  - id: records
+  - id: permits-soap
+    match:
+      path_prefix: /PermitService.asmx
+    upstream: https://legacy-permits:8443
+    # Written by the certs service into the permits-ca volume, mounted read-only.
+    upstream_ca_file: /etc/gravenward/ca/ca.pem
+    protocol: soap
+    timeout_seconds: 30
+    max_body_mb: 10
+    rules:
+      - id: portal-submit
+        effect: allow
+        soap_operation: [SubmitPermit, GetPermitStatus]
+        require: { roles: [ContractorPortal] }
+      - id: vendor-read
+        effect: allow
+        soap_operation: [GetPermit, ListPermits]
+        require: { roles: [VendorSupport] }
+      - id: staff-delete
+        effect: allow
+        soap_operation: [DeletePermit]
+        require: { roles: [PermitsSupervisor], issuer: keycloak }
+      - id: no-delete-for-apps
+        effect: deny
+        soap_operation: [DeletePermit]
+        require: { roles: [ContractorPortal, VendorSupport] }
+      - id: integration-read
+        effect: allow
+        soap_operation: [GetPermit]
+        require: { client: permits-sync-app }
+
+  - id: records-rest
     match:
       path_prefix: /api/records
     upstream: http://legacy-records:8080
@@ -15,7 +62,8 @@ routes:
         methods: [GET]
         path: /api/records/health
         public: true
-      - id: echo
+      - id: read-records
         effect: allow
-        path: /api/records/echo/**
-        public: true
+        methods: [GET]
+        path: /api/records/**
+        require: { scopes: [records.read] }
