@@ -242,7 +242,9 @@ done
 # --- The kernel's own answers, without .NET.
 probe=$work/flock-probe.py
 cat > "$probe" <<'PY'
-import errno, fcntl, os, sys, time
+import errno, fcntl, os, struct, sys, time
+
+F_OFD_SETLK = 37  # Linux; not exported by Python's fcntl module
 
 
 def name(error):
@@ -251,10 +253,19 @@ def name(error):
     return text + " (EWOULDBLOCK)" if code == errno.EWOULDBLOCK else text
 
 
-def flock(path):
+def take(fd, kind):
+    if kind == "flock":
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif kind == "posix":
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        fcntl.fcntl(fd, F_OFD_SETLK, struct.pack("@hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+
+
+def lock(path, kind):
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take(fd, kind)
         return fd, "ok"
     except OSError as error:
         os.close(fd)
@@ -262,13 +273,13 @@ def flock(path):
 
 
 if sys.argv[1] == "hold":
-    # hold <path> <report> <stop>: takes the lock, then opens the file again in this process, as the gateway's check
-    # does, and holds the first lock until <stop> exists.
-    path, report, stop = sys.argv[2:5]
-    fd, held = flock(path)
+    # hold <kind> <path> <report> <stop>: takes the lock, then opens the file again in this process and tries the same
+    # kind of lock, as the gateway's check does, and holds the first lock until <stop> exists.
+    kind, path, report, stop = sys.argv[2:6]
+    fd, held = lock(path, kind)
     second = "(not tried)"
     if fd is not None:
-        fd2, second = flock(path)
+        fd2, second = lock(path, kind)
         if fd2 is not None:
             os.close(fd2)
     with open(report + ".tmp", "w") as out:
@@ -278,25 +289,20 @@ if sys.argv[1] == "hold":
     while not os.path.exists(stop) and time.time() < deadline:
         time.sleep(0.1)
 else:
-    # try <path>: flock, then (with the flock let go) a POSIX lock with lockf, while the holder still has its flock.
-    fd, result = flock(sys.argv[2])
+    # try <kind> <path>: the same kind of lock, while the holder still holds its lock.
+    fd, result = lock(sys.argv[3], sys.argv[2])
     if fd is not None:
         os.close(fd)
-    fd = os.open(sys.argv[2], os.O_RDWR | os.O_CREAT, 0o640)
-    try:
-        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        posix = "ok"
-    except OSError as error:
-        posix = name(error)
-    os.close(fd)
-    print(result + "|" + posix)
+    print(result)
 PY
 
-# probe_pair <label> <folder on mount A> <the same folder on mount B>: prints the lines and sets probe_second (the
-# second open in the holder) and probe_other (another process on mount B).
-probe_pair() {
-  local report=$work/probe-$1.report stop=$work/probe-$1.stop pid held second same other
-  python3 -I "$probe" hold "$2/probe.lock" "$report" "$stop" &
+# probe_kind <label> <kind> <folder on mount A> <the same folder on mount B>: prints the lines and sets probe_second
+# (the second open in the holder) and probe_other (another process on mount B).
+probe_kind() {
+  local report=$work/probe-$2-$1.report stop=$work/probe-$2-$1.stop pid held second same other
+  report=$(printf '%s' "$report" | tr ' ()' '___')
+  stop=$(printf '%s' "$stop" | tr ' ()' '___')
+  python3 -I "$probe" hold "$2" "$3/probe-$2.lock" "$report" "$stop" &
   pid=$!
   probe_pids="$probe_pids $pid"
   for _ in $(seq 1 100); do
@@ -310,24 +316,29 @@ probe_pair() {
     held='(no report in 10 s)'
     second='(no report in 10 s)'
   fi
-  same=$(python3 -I "$probe" try "$2/probe.lock" 2>&1) || same="(the probe failed: $same)"
-  other=$(python3 -I "$probe" try "$3/probe.lock" 2>&1) || other="(the probe failed: $other)"
+  same=$(python3 -I "$probe" try "$2" "$3/probe-$2.lock" 2>&1) || same="(the probe failed: $same)"
+  other=$(python3 -I "$probe" try "$2" "$4/probe-$2.lock" 2>&1) || other="(the probe failed: $other)"
   touch "$stop"
   wait "$pid" 2> /dev/null || true
-  echo "flock probe, $1 (fcntl.flock LOCK_EX|LOCK_NB):"
+  echo "$2 probe, $1:"
   echo "  holder on mount A:                     $held"
   echo "  second open in the holder:             $second"
-  echo "  another process on mount A:            flock ${same%%|*}, then lockf ${same#*|}"
-  echo "  another process on mount B:            flock ${other%%|*}, then lockf ${other#*|}"
+  echo "  another process on mount A:            $same"
+  echo "  another process on mount B:            $other"
   probe_second=$second
-  probe_other=${other%%|*}
+  probe_other=$other
 }
 
 echo
-probe_pair "default mount (brl)" "$brl_a/probe-brl" "$brl_b/probe-brl"
+echo "Lock probes. flock is fcntl.flock LOCK_EX|LOCK_NB, posix is lockf F_SETLK, ofd is F_OFD_SETLK, each on the whole file."
+for kind in posix ofd; do
+  probe_kind "default mount (brl)" "$kind" "$brl_a/probe-brl" "$brl_b/probe-brl"
+  probe_kind "nobrl mount" "$kind" "$nobrl_a/probe-nobrl" "$nobrl_b/probe-nobrl"
+done
+probe_kind "default mount (brl)" flock "$brl_a/probe-brl" "$brl_b/probe-brl"
 brl_probe_second=$probe_second
 brl_probe_other=$probe_other
-probe_pair "nobrl mount" "$nobrl_a/probe-nobrl" "$nobrl_b/probe-nobrl"
+probe_kind "nobrl mount" flock "$nobrl_a/probe-nobrl" "$nobrl_b/probe-nobrl"
 nobrl_probe_second=$probe_second
 nobrl_probe_other=$probe_other
 
