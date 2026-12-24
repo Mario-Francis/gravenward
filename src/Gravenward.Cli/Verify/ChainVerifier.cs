@@ -28,6 +28,25 @@ internal sealed class VerifyInputException : Exception
     }
 }
 
+/// <summary>A usage error found only once the input is looked at (exit code 2, VER-4).</summary>
+internal sealed class VerifyUsageException : Exception
+{
+    public VerifyUsageException()
+        : base("the input cannot be used this way")
+    {
+    }
+
+    public VerifyUsageException(string message)
+        : base(message)
+    {
+    }
+
+    public VerifyUsageException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
 /// <summary>
 /// VER-1 to VER-3 and AUD-14: checks log files as one chain, in the order given, line by line without loading a file
 /// whole, and stops at the first problem (VER-2). Files are only ever opened for reading, shared with a gateway that

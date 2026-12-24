@@ -21,6 +21,8 @@
     <Compile Include="..\Gravenward.Audit.Tests\Support\ControlledStream.cs" Link="Shared/ControlledStream.cs" />
     <!-- T13: the chain check, for the entries the pipeline writes. -->
     <Compile Include="..\Gravenward.Audit.Tests\Support\AuditChain.cs" Link="Shared/AuditChain.cs" />
+    <!-- T15: a clock whose timers move only when a test moves it, for the anchor interval. -->
+    <Compile Include="..\Gravenward.Audit.Tests\Support\FakeTime.cs" Link="Shared/FakeTime.cs" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

@@ -191,8 +191,13 @@ internal sealed class GatewayProcess : IAsyncDisposable
         };
         startInfo.ArgumentList.Add(gatewayDll);
 
-        // Only these gateway settings, whatever the test run has set.
-        foreach (var name in startInfo.Environment.Keys.Where(key => key.StartsWith("GRAVENWARD_", StringComparison.Ordinal)).ToList())
+        // Only these gateway settings, whatever the test run has set; and no OTLP export unless a test asks for one, so
+        // that a developer's collector is never sent the test's anchors.
+        var inherited = startInfo.Environment.Keys
+            .Where(key => key.StartsWith("GRAVENWARD_", StringComparison.Ordinal)
+                || key.StartsWith("OTEL_EXPORTER_OTLP_", StringComparison.Ordinal))
+            .ToList();
+        foreach (var name in inherited)
         {
             startInfo.Environment.Remove(name);
         }

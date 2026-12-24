@@ -27,7 +27,7 @@ internal static class VerifyCommand
                              instance, not checked.
           --all-instances    The folder holds one audit folder per instance: check each as its own chain, for the
                              instance its instance_id file names, and report an anchored instance with no folder as
-                             log_missing.
+                             log_missing. Two folders with the same instance_id are a usage error.
           --json             Print one JSON object instead of text lines.
           --help             Print this help.
 
@@ -172,6 +172,10 @@ internal static class VerifyCommand
             }
 
             report = InstanceFolders.Verify(path, anchors);
+        }
+        catch (VerifyUsageException ex)
+        {
+            return errors.Usage(ex.Message);
         }
         catch (VerifyInputException ex)
         {

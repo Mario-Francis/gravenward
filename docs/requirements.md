@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 20, December 2026 |
+| Status | Draft 22, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -409,7 +409,7 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 
 ### 7.8 Verify tool details
 
-- **Command.** `gravenward verify <file-or-folder> [--anchors <file>] [--json] [--all-instances]`. A folder is one instance's whole chain (section 7.5). With `--all-instances`, the path is a parent folder with one instance folder per subfolder. Exit codes follow VER-4.
+- **Command.** `gravenward verify <file-or-folder> [--anchors <file>] [--json] [--all-instances]`. A folder is one instance's whole chain (section 7.5). With `--all-instances`, the path is a parent folder with one instance folder per subfolder. A subfolder's instance is the one its `instance_id` file names, not the subfolder's name. Subfolders with neither an `instance_id` file nor log files are skipped; a subfolder with log files but no `instance_id` file is a break between files. A parent folder that holds log files itself, or two subfolders with the same `instance_id`, is a usage error (exit 2). `--all-instances` works with or without `--anchors`. Exit codes follow VER-4.
 - **Chain rules.** The folder's `instance_id` must match the entries. `audit-000001.jsonl` must start at `seq` 0 with `chain_start`, and every higher-numbered file must start with `file_rotated` linking to the file before it. Files below the first one present are allowed (retention), and the report gives the first `seq` checked. An `instance_id` with no log files is an empty chain.
 - **Problems (VER-2).** The first problem stops the check and is reported with file, line, `seq` and type:
   - bad JSON: the line is not allowed input under section 7.3.
@@ -417,10 +417,20 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
   - missing entry: `seq` jumps forward.
   - reordered entry: `seq` repeats or goes back, or a missing `seq` turns up further on.
   - break between files: a gap in file numbers, a file whose first `file_rotated` does not link to the file before it, or entries whose `instance_id` differs from the folder's.
-  - possible loss after a recorded fsync failure: a `seq` gap, or a line starting with NUL bytes, that comes after the `last_synced_seq` of a later `chain_recovered` entry with `reason: "fsync_failed"`. If other bytes follow the NULs on the same line, they are checked as the next entry. This is still a problem (exit 1), but it is named separately from tampering (section 7.6).
+  - possible loss after a recorded fsync failure: a `seq` gap, or a line starting with NUL bytes, that comes after the `last_synced_seq` of a later `chain_recovered` entry with `reason: "fsync_failed"`. If the bytes after the NULs on the same line are an entry of the chain, they are checked as the next entry; otherwise they are treated as part of the lost region. A NUL line longer than the 1 MiB line limit stays bad JSON. This is still a problem (exit 1), but it is named separately from tampering (section 7.6).
 - **Warnings.** These do not change the exit code: `ts` going backwards (AUD-14); a partly written last line in the highest-numbered file; a `.partial` file that no `chain_recovered` entry records. An allow with no `completion` is not reported.
 - **Anchor file (VER-3).** JSON Lines, one anchor per line, with the ANC-2 fields at the top level: `instance_id`, `seq`, `hash`, `ts`, `gateway_version`. These are also the OpenTelemetry attribute names (ANC-3), so the documented `az monitor log-analytics query` output only needs `jq -c '.[]'`. Identical duplicate lines count once. Each anchor is reported as matched; hash differs (problem, including two anchors for the same `seq` with different hashes); missing from chain (problem); outside the retained log; outside the checked file (when one file is checked on its own); or not checked (above an earlier chain problem). Anchors for another `instance_id` are listed as "other instance, not checked"; with `--all-instances`, an anchor `instance_id` with no instance folder is a "log missing" problem.
 - **`--json`.** One object with `result` (`ok`, `problem` or `error`), `problem` (type, file, line, `seq`, detail), `warnings`, `anchors` (counts per category) and `checked` (files, entries, first and last `seq`, `instance_id`).
+
+
+### 7.9 Anchoring details
+
+- **What is anchored (ANC-6).** The newest entry already forced to disk, whatever its type. The startup anchor comes after `gateway_start` is on disk.
+- **Schedule (ANC-1).** Every `GRAVENWARD_ANCHOR_INTERVAL_S` seconds, a whole number from 1 to 300 (default 300); any other value stops startup. An extra anchor is emitted once the last synced `seq` is 10,000 past the last anchor.
+- **`anchor_emitted` (ANC-4).** Holds `anchor_seq`, `anchor_hash` and `anchor_ts`, the anchored entry's `seq`, `hash` and `ts`. When an interval sends the same anchor again because no entry was written since (ANC-5), no second `anchor_emitted` is written, so an idle gateway's log does not grow. An `anchor_emitted` entry does not count as a new entry for ANC-5.
+- **Shutdown (OPS-3).** `gateway_stop` is written and forced to disk, then the final anchor names `gateway_stop`. No `anchor_emitted` follows it, because nothing follows `gateway_stop` (section 7.7). The export flush at shutdown is given at most 5 seconds.
+- **Log record (ANC-3).** Event name `gravenward.audit.anchor`, severity Information, empty body, resource `service.name` `gravenward`. Attributes: `instance_id`, `seq` (integer), `hash`, `ts` (string, as in the entry) and `gateway_version`, the names section 7.8 reads.
+- **Export off or failing.** With no `OTEL_EXPORTER_OTLP_ENDPOINT`, no anchors are emitted, no `anchor_emitted` is written, and startup logs a warning that anchoring is off. The protocol follows `OTEL_EXPORTER_OTLP_PROTOCOL`. Export uses a bounded queue; failures and dropped anchors are counted (TEL-2), never retried in the request path, and never block traffic (ANC-5).
 
 ---
 

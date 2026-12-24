@@ -90,6 +90,9 @@ public sealed class AuditWriter : IAsyncDisposable
 
     private volatile AuditWriterState _state = AuditWriterState.NotStarted;
     private volatile AuditSyncPoint? _lastSynced;
+
+    // This run's gateway_start, or -1 until it is written; read without the lock.
+    private long _gatewayStartSeq = -1;
     private Task? _run;
     private bool _disposing;
 
@@ -216,6 +219,12 @@ public sealed class AuditWriter : IAsyncDisposable
     /// Entries are synced together within a second of being written, at a rotation and when the writer stops.
     /// </summary>
     public AuditSyncPoint? LastSynced => _lastSynced;
+
+    /// <summary>
+    /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before. The startup anchor waits
+    /// until <see cref="LastSynced"/> has reached it (ANC-1, ANC-6).
+    /// </summary>
+    public long? GatewayStartSeq => Interlocked.Read(ref _gatewayStartSeq) is var seq and >= 0 ? seq : null;
 
     /// <summary>
     /// How many entries <see cref="AppendDroppableAsync"/> has dropped since the writer was made (section 7.7), for the
@@ -621,6 +630,7 @@ public sealed class AuditWriter : IAsyncDisposable
 
         List<(MovedPartial Moved, PendingEntry Entry)> recovered = [];
         PendingEntry? fsyncRecovered = null;
+        PendingEntry? gatewayStart = null;
         var fsyncFailuresCovered = _fsyncFailures;
         try
         {
@@ -712,7 +722,8 @@ public sealed class AuditWriter : IAsyncDisposable
 
             if (isStart)
             {
-                _own.Enqueue(new PendingEntry(GatewayStartEntry()));
+                gatewayStart = new PendingEntry(GatewayStartEntry());
+                _own.Enqueue(gatewayStart);
             }
 
             // Section 7.5: a first log file that is not there yet is created, and the folder forced to disk, before it is
@@ -735,6 +746,10 @@ public sealed class AuditWriter : IAsyncDisposable
 
         _phase = Phase.Ready;
         await WriteBatchAsync(_own);
+        if (gatewayStart is not null && IsWritten(gatewayStart))
+        {
+            Interlocked.Exchange(ref _gatewayStartSeq, gatewayStart.Completion.Task.Result.Seq);
+        }
         foreach (var (moved, entry) in recovered)
         {
             if (IsWritten(entry))
