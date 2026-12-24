@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 25, December 2026 |
+| Status | Draft 26, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -511,7 +511,7 @@ Incoming TLS is handled by the platform ingress in v1.
 | TST-2 | Integration | Docker Compose with gateway, sample SOAP and REST services, Keycloak and an OpenTelemetry collector; every automatable test in section 5. |
 | TST-3 | Entra | Run manually once per release with a free Entra ID tenant, following IDN-9 docs; results recorded. |
 | TST-4 | Load | NFR-1, NFR-3, and chain verification after the run (AUD-8). |
-| TST-5 | Tamper | Script that changes a field, deletes a line, swaps lines, cuts off the end, and replaces a file; each caught by VER-2 or VER-3. Part of the demo. |
+| TST-5 | Tamper | Script that changes a field, deletes a line, swaps lines, cuts off the end, and replaces a file; each caught by VER-2 or VER-3. It also rewrites the end of the chain with every later hash recomputed, which only anchors catch (VER-3, section 10.1). Part of the demo. |
 | TST-6 | Security | Token attack cases (alg `none`, HS256 with the public key, expired, wrong audience, no `exp`); header spoofing; every POL-6 and POL-7 bypass case, including the Windows/IIS alias cases. **Should:** fuzz the path and SOAP parsers. |
 | TST-7 | Template | Deploy the Bicep template to a test subscription, run the demo, tear down. |
 
