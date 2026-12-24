@@ -12,7 +12,7 @@ namespace Gravenward.Gateway.CollectorTests;
 /// </summary>
 public sealed class CollectorFixture : IAsyncLifetime
 {
-    /// <summary>The same image and tag as deploy/compose/compose.yaml.</summary>
+    /// <summary>The same image and tag as deploy/compose/compose.yaml, which also pins the digest.</summary>
     public const string Image = "otel/opentelemetry-collector-contrib:0.167.0";
 
     public const string OutputPath = "/out/telemetry.json";

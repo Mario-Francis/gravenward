@@ -3,6 +3,7 @@ using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -75,6 +76,20 @@ public sealed class TokenServicesTests
         Assert.Equal(
             "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0/.well-known/openid-configuration",
             provider.GetRequiredService<IssuerRegistry>().Get("entra").MetadataAddress);
+    }
+
+    // T18, NFR-5: the Data Protection that AddAuthentication brings in keeps its keys in memory, and no hosted service
+    // loads a file-backed key ring at startup, which is what warns on a read-only file system.
+    [Fact]
+    public async Task DataProtectionKeysStayInMemory()
+    {
+        await using var provider = BuildServices(clockSkewSeconds: 120);
+
+        Assert.IsType<EphemeralDataProtectionProvider>(provider.GetRequiredService<IDataProtectionProvider>());
+        var dataProtection = typeof(EphemeralDataProtectionProvider).Assembly;
+        var hostedServices = provider.GetServices<IHostedService>().ToList();
+        Assert.DoesNotContain(hostedServices, service => service.GetType().Assembly == dataProtection);
+        Assert.Contains(hostedServices, service => service is IssuerKeyLoader);
     }
 
     // T08: with a single scheme the framework would make it the default, and the authentication middleware that

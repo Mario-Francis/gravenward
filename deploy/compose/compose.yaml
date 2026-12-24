@@ -1,47 +1,143 @@
-# T16: the gateway in front of the LegacyRecords sample, exporting traces, metrics, operating logs and anchors to an
-# OpenTelemetry Collector that prints them (debug exporter). Minimal on purpose; T18 extends this stack.
+# The local demo stack (NFR-7, TST-2, DEMO-1): the gateway, built from the root Dockerfile, in front of both sample
+# services, with Keycloak as the identity provider (realm county, keycloak/county-realm.json) and an OpenTelemetry
+# Collector that prints every signal it gets (debug exporter), anchors among them. LegacyPermits answers over HTTPS
+# with a certificate from a throwaway CA that the one-shot certs service makes; the gateway trusts that CA alone,
+# through the route's upstream_ca_file (RTE-7). See README.md in this folder for the users, the ports and a reset.
 #
-# The repository has no gateway image yet, so the gateway runs from a published build on the .NET runtime image.
-# From the repository root:
+# Every password, secret and certificate here is for this local demo only. From the repository root:
 #
-#   dotnet publish src/Gravenward.Gateway/Gravenward.Gateway.csproj -c Release -o deploy/compose/publish/gateway
-#   docker compose -f deploy/compose/compose.yaml up --build
-#
-# Then, for example: curl http://localhost:8080/api/records/health, and the collector's log shows the spans, the
-# metrics (every 10 s), the gateway's log records and its anchors (event gravenward.audit.anchor):
-#
-#   docker compose -f deploy/compose/compose.yaml logs -f otel-collector
+#   docker compose -f deploy/compose/compose.yaml up -d --build
+#   curl -s http://127.0.0.1:8081/healthz/ready
+#   docker compose -f deploy/compose/compose.yaml down -v
 
 name: gravenward
 
 services:
-  otel-collector:
-    # Pinned to an exact version; the Testcontainers test in tests/integration/Gravenward.Gateway.CollectorTests uses
-    # the same image.
-    image: otel/opentelemetry-collector-contrib:0.167.0
-    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+  # Writes ca.pem into permits-ca, and server.pem and server-key.pem into permits-tls, unless they already hold a pair
+  # that verifies and has more than a day left; then exits. The CA's private key is never written anywhere.
+  certs:
+    build:
+      context: ../..
+      target: certs
+      # The gateway's build arguments, so that both targets share one build stage.
+      args:
+        GRAVENWARD_VERSION: ${GRAVENWARD_VERSION:-}
+        GRAVENWARD_COMMIT: ${GRAVENWARD_COMMIT:-}
+        GRAVENWARD_BUILD_DATE: ${GRAVENWARD_BUILD_DATE:-}
+    user: "1654:1654"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/certs/ca", "/certs/tls", "legacy-permits"]
     volumes:
-      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - permits-ca:/certs/ca
+      - permits-tls:/certs/tls
 
   legacy-records:
     build:
       context: ../..
       dockerfile: samples/LegacyRecords/Dockerfile
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # No diagnostics IPC socket, which would need a writable /tmp.
+      DOTNET_EnableDiagnostics: "0"
+
+  legacy-permits:
+    build:
+      context: ../..
+      dockerfile: samples/LegacyPermits/Dockerfile
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    environment:
+      DOTNET_EnableDiagnostics: "0"
+      # HTTPS on 8443 next to HTTP on 8080; the policy routes to https://legacy-permits:8443 only.
+      LEGACY_PERMITS_HTTPS_CERT: /certs/server.pem
+      LEGACY_PERMITS_HTTPS_KEY: /certs/server-key.pem
+    volumes:
+      - permits-tls:/certs:ro
+
+  keycloak:
+    # Pinned by tag and digest. The project publishes the same release on quay.io and Docker Hub; this is Docker Hub's.
+    image: docker.io/keycloak/keycloak:26.0.7@sha256:4388e2379b7e870a447adbe7b80bd61f5fbf04e925832b19669fda4957f05a81
+    command: ["start-dev", "--import-realm"]
+    environment:
+      # Demo-only admin login for http://127.0.0.1:8180/admin.
+      KC_BOOTSTRAP_ADMIN_USERNAME: demo-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: demo-only-admin-password
+      # Every token's iss is http://keycloak:8080/realms/county, the authority in policy.yaml, also for tokens fetched
+      # from the host on 127.0.0.1:8180 (IDN-11).
+      KC_HOSTNAME: http://keycloak:8080
+      # /health/ready on the management port, 9000, for the healthcheck below.
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./keycloak/county-realm.json:/opt/keycloak/data/import/county-realm.json:ro
+    ports:
+      - "127.0.0.1:8180:8080"
+    healthcheck:
+      # The image has bash but no HTTP client.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r status <&3 && [[ $$status == *" 200 "* ]]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  otel-collector:
+    # Pinned by tag and digest; the Testcontainers test in tests/integration/Gravenward.Gateway.CollectorTests uses the
+    # same tag.
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
 
   gateway:
-    # Pinned to an exact version: the runtime of the SDK that global.json names (10.0.100). Move the two together.
-    image: mcr.microsoft.com/dotnet/aspnet:10.0.16
-    # The image's non-root user, app (NFR-5).
-    user: "1654"
-    working_dir: /app
-    command: ["dotnet", "Gravenward.Gateway.dll"]
+    build:
+      context: ../..
+      target: gateway
+      # OPS-5: what --version and gateway_start report, as CI passes them; unset, the build is 0.1.0, commit unknown.
+      args:
+        GRAVENWARD_VERSION: ${GRAVENWARD_VERSION:-}
+        GRAVENWARD_COMMIT: ${GRAVENWARD_COMMIT:-}
+        GRAVENWARD_BUILD_DATE: ${GRAVENWARD_BUILD_DATE:-}
+    # NFR-5: the image's non-root user, a read-only root file system with the audit volume as the only place it
+    # writes, no capabilities and no privilege gain.
+    user: "1654:1654"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # OPS-3 needs up to 30 s for requests in flight and 5 s for the last anchor; DEP-2 gives the platform 60 s too.
+    stop_grace_period: 60s
     depends_on:
-      - otel-collector
-      - legacy-records
+      certs:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+      legacy-records:
+        condition: service_started
+      legacy-permits:
+        condition: service_started
+      otel-collector:
+        condition: service_started
     environment:
       GRAVENWARD_POLICY_PATH: /etc/gravenward/policy.yaml
-      # A folder the app user owns: the volume below takes the image's /home/app, owner included.
-      GRAVENWARD_AUDIT_DIR: /home/app/audit
+      GRAVENWARD_AUDIT_DIR: /var/lib/gravenward/audit
+      # Keycloak answers over http in this demo only (IDN-12): the gateway warns at startup and gateway_start records
+      # allow_http_issuers. Never set this outside a local demo or test.
+      GRAVENWARD_ALLOW_HTTP_ISSUERS: "true"
+      # Small, so that a short demo run rotates (AUD-7) and the tamper test has more than one file to replace.
+      GRAVENWARD_AUDIT_ROTATE_MB: "1"
       GRAVENWARD_ANCHOR_INTERVAL_S: "60"
       # Section 8: one endpoint and protocol for every signal.
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
@@ -49,12 +145,15 @@ services:
       # The SDK's own setting: metrics every 10 s here rather than its default 60 s.
       OTEL_METRIC_EXPORT_INTERVAL: "10000"
     volumes:
-      - ./publish/gateway:/app:ro
       - ./policy.yaml:/etc/gravenward/policy.yaml:ro
-      - gateway-home:/home/app
+      - permits-ca:/etc/gravenward/ca:ro
+      # The empty volume takes the owner of the image's audit folder, the app user.
+      - gateway-audit:/var/lib/gravenward/audit
     ports:
-      - "8080:8080"
-      - "8081:8081"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
 
 volumes:
-  gateway-home:
+  gateway-audit:
+  permits-ca:
+  permits-tls:

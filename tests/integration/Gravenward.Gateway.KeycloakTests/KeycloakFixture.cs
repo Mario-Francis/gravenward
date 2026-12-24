@@ -7,19 +7,19 @@ using DotNet.Testcontainers.Containers;
 namespace Gravenward.Gateway.KeycloakTests;
 
 /// <summary>
-/// One Keycloak container with the <c>county</c> realm from <c>county-realm.json</c>, shared by a test class. Every
-/// secret here is a test-only value.
+/// One Keycloak container with the <c>county</c> realm of the Compose demo (deploy/compose/keycloak/county-realm.json),
+/// shared by a test class. Every secret here is a demo-only value from that file.
 /// </summary>
 public sealed class KeycloakFixture : IAsyncLifetime
 {
     public const string GatewayAudience = "permits-gateway";
     public const string SyncClientId = "permits-sync-app";
-    public const string SyncClientSecret = "test-only-permits-sync-app-secret";
+    public const string SyncClientSecret = "demo-only-permits-sync-app-secret";
     public const string PortalClientId = "permits-portal";
     public const string ToolClientId = "records-tool";
-    public const string ToolClientSecret = "test-only-records-tool-secret";
-    public const string UserName = "test-contractor";
-    public const string UserPassword = "test-only-password";
+    public const string ToolClientSecret = "demo-only-records-tool-secret";
+    public const string UserName = "demo-contractor";
+    public const string UserPassword = "demo-only-contractor-password";
     public const string UserRole = "ContractorPortal";
 
     private const string _image = "quay.io/keycloak/keycloak:26.0.7";
@@ -38,8 +38,8 @@ public sealed class KeycloakFixture : IAsyncLifetime
     {
         _container = new ContainerBuilder(_image)
             .WithCommand("start-dev", "--import-realm")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "test-admin")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_PASSWORD", "test-only-admin-password")
+            .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "demo-admin")
+            .WithEnvironment("KC_BOOTSTRAP_ADMIN_PASSWORD", "demo-only-admin-password")
             .WithResourceMapping(
                 FilePath.Of(Path.Combine(AppContext.BaseDirectory, _realmFile)),
                 DirectoryPath.Of("/opt/keycloak/data/import/"))

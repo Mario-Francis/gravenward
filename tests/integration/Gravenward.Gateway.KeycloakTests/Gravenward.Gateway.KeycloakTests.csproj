@@ -17,7 +17,8 @@
     <ProjectReference Include="..\..\..\src\Gravenward.Gateway\Gravenward.Gateway.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <None Update="county-realm.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- T18: the realm of the Compose demo, so both suites run against the same clients and users. -->
+    <None Include="..\..\..\deploy\compose\keycloak\county-realm.json" Link="county-realm.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

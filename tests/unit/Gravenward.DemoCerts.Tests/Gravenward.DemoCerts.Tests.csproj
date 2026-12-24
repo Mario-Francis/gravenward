@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- T18: the Compose demo's certificate tool, compiled in from its sources (it is an executable of its own). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Gravenward.DemoCerts.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\..\tools\Gravenward.DemoCerts\DemoCertificates.cs" Link="Shared/DemoCertificates.cs" />
+    <Compile Include="..\..\shared\TestCertificates.cs" Link="Shared/TestCertificates.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>
