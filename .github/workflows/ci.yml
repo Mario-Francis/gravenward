@@ -4,12 +4,16 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Weekly, Monday 05:17 UTC, so that an expired .trivyignore entry or a new CVE against main fails without a push.
+    - cron: '17 5 * * 1'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # The event is in the group so that a push to main and the weekly run never cancel each other.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +25,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -35,7 +39,7 @@ jobs:
         # "${array[@]}" under set -u, for one, it cannot see either.
         run: python3 -I scripts/check-bash32.py scripts/*.sh deploy/azure/*.sh
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         # T22: a Python of its own for the control mapping's schema check, left off PATH so that the other steps keep
         # the runner's python3.
         id: controls-python
@@ -55,7 +59,7 @@ jobs:
             --require-hashes --only-binary :all: -r scripts/requirements-controls.txt
           "$venv/bin/python" -I scripts/check-controls-schema.py
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
           dotnet-version: '10.0.x'
 
@@ -434,7 +438,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -472,7 +476,7 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       COMPOSE_FILE_PATH: ${{ github.workspace }}/deploy/compose/compose.yaml
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -611,7 +615,7 @@ jobs:
         # Waits for the certs service to finish and Keycloak to be healthy before it starts the gateway.
         run: docker compose -f "$COMPOSE_FILE_PATH" up -d --build
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
           dotnet-version: '10.0.x'
 
@@ -740,7 +744,7 @@ jobs:
       BICEP_VERSION: 0.50.24
       BICEP_NUPKG_SHA256: 241465bd948977a5ce272127d330ced921c21a99018302440cf4d3118f8313da
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -818,11 +822,11 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
           dotnet-version: '10.0.x'
 
