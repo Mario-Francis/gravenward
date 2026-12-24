@@ -134,7 +134,7 @@ public sealed class AuditRotationTests : IDisposable
             $"{_folder.PathOf("audit-999999.jsonl")} has reached the rotation size and no log file can follow it (AUD-7)",
             writer.State.Reason);
         Assert.Equal(before, _folder.ReadBytes("audit-999999.jsonl"));
-        Assert.Equal("audit-999999.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+        Assert.Equal("audit-999999.jsonl,gravenward.lock,gravenward.owner,instance_id", Joined(_folder.FileNames()));
     }
 
     [Theory]

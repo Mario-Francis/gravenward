@@ -73,7 +73,7 @@ With the same token, `GetPermit` gives 403 `no_matching_rule` (the contractor ha
 
 ## The audit log
 
-The gateway's audit folder is the `gateway-audit` volume. To check it with the CLI that is in the gateway image, stop the gateway first, so that the copy is not taken in the middle of a write:
+The gateway's audit folder is the `gateway-audit` volume. Beside the log files it holds `instance_id`, `gravenward.lock` and, while the gateway runs, the owner record `gravenward.owner` (AUD-13, section 7.5), which a clean stop removes; never delete it while the gateway runs. A gateway that was killed (`docker compose kill`, or a stop past its 60 s grace period) leaves it, and the next start is then ready only about 40 s later, once the record has gone stale. To check the folder with the CLI that is in the gateway image, stop the gateway first, so that the copy is not taken in the middle of a write:
 
 ```sh
 docker compose -f deploy/compose/compose.yaml stop gateway

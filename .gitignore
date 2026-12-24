@@ -3,6 +3,8 @@ bin/
 obj/
 artifacts/
 publish/
+__pycache__/
+*.pyc
 
 # Test results and coverage
 TestResults/

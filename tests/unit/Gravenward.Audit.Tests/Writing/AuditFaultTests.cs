@@ -372,7 +372,7 @@ public sealed class AuditFaultTests : IDisposable
         await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
         Assert.Equal(2, (await AppendAsync(writer, "after")).Seq);
         Assert.Equal("chain_start,gateway_start,after", Types(ReadChain(_folder.FirstLogPath)));
-        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,gravenward.owner,instance_id", Joined(_folder.FileNames()));
     }
 
     private static bool CanCreateFile(string folder)

@@ -1,0 +1,48 @@
+# The example policy of deploy/azure (DEP-4): the section 6.1 permits route, in front of one older system whose URL
+# the template puts in place of {{upstream_url}} (the upstreamUrl parameter). The deployment fails if upstreamUrl is
+# empty or a {{upstream_url}} is left. The issuer's tenant and audience are fake IDs: put in your own, and adjust the
+# rules, before deploying. Check the file with `gravenward policy test` once the placeholder is filled in.
+#
+# The file goes into a Container Apps secret and is mounted as /etc/gravenward/policy.yaml, the default
+# GRAVENWARD_POLICY_PATH. Issuers must use https:// here: the template never allows http:// issuers (IDN-12).
+version: 1
+
+issuers:
+  - name: entra
+    # v2.0 tokens; see IDN-9 for v1.0 settings
+    authority: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+    audiences: [11111111-1111-1111-1111-111111111111]
+
+routes:
+  - id: permits-soap
+    match:
+      path_prefix: /PermitService.asmx
+    # Quoted: unquoted, YAML would read the braces as a mapping.
+    upstream: '{{upstream_url}}'
+    # For an older system whose certificate an internal CA issued, with the upstreamCaPem parameter set; the private
+    # example turns this line on.
+    # upstream_ca_file: /etc/gravenward/upstream-ca.pem
+    protocol: soap
+    timeout_seconds: 30
+    max_body_mb: 10
+    rules:
+      - id: portal-submit
+        effect: allow
+        soap_operation: [SubmitPermit, GetPermitStatus]
+        require: { roles: [ContractorPortal] }
+      - id: vendor-read
+        effect: allow
+        soap_operation: [GetPermit, ListPermits]
+        require: { roles: [VendorSupport] }
+      - id: staff-delete
+        effect: allow
+        soap_operation: [DeletePermit]
+        require: { roles: [PermitsSupervisor], issuer: entra }
+      - id: no-delete-for-apps
+        effect: deny
+        soap_operation: [DeletePermit]
+        require: { roles: [ContractorPortal, VendorSupport] }
+      - id: integration-read
+        effect: allow
+        soap_operation: [GetPermit]
+        require: { client: permits-sync-app }

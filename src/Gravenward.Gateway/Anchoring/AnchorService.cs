@@ -214,7 +214,24 @@ internal sealed partial class AnchorService : BackgroundService
     // Under _gate.
     private void Emit(AnchorExport export)
     {
+        // Read before readiness, which can then already be the readiness of a new chain that the writer started
+        // between the two reads. That is benign: synced still names an entry that was forced to disk, so an anchor of
+        // it is true, and its anchor_emitted is written only while LastSynced is still in the anchor's chain
+        // (RecordIfOwed); the next tick finds the new chain and starts over from it.
         var synced = _writer.LastSynced;
+
+        // Section 7.5: the writer started a new chain, as the log files of the last anchor's chain were gone; it may
+        // keep that chain's instance_id (an unfinished first start), so the writer's generation tells them apart. The
+        // new chain is anchored as at a start, at once once its gateway_start is on disk, and its seq are not compared
+        // with the other chain's; an anchor_emitted still owed to the chain that is gone goes with it.
+        if (_last is { } anchored && synced is not null && !anchored.IsSameChainAs(synced))
+        {
+            _last = null;
+            _lastTriedAt = null;
+            _lastEntrySeq = null;
+            _recordOwed = false;
+            _lastDroppedSeq = 0;
+        }
 
         // A new anchor waits for a writer that can record it, and for the last one's entry; meanwhile the interval
         // emits the last anchor again.
@@ -297,10 +314,15 @@ internal sealed partial class AnchorService : BackgroundService
     }
 
     // Under _gate. Starts the owed write unless one is under way; one at a time, and only while the writer can take it,
-    // which it never can after gateway_stop (section 7.7).
+    // which it never can after gateway_stop (section 7.7), and while it still writes the anchor's chain: once it has
+    // started a new one, Emit drops the owed entry at the next tick, as it would name an entry of another chain.
+    // Readiness is read before the synced point, which the writer moves to a new chain before it is ready there.
     private Task RecordIfOwed()
     {
-        if (_recordOwed && _recording.IsCompleted && _writer.State.IsReady)
+        if (_recordOwed
+            && _recording.IsCompleted
+            && _writer.State.IsReady
+            && (_writer.LastSynced is not { } synced || _last!.IsSameChainAs(synced)))
         {
             _recording = RecordAsync(_last!);
         }

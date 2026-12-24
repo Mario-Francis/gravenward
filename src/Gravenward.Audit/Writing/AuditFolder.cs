@@ -7,15 +7,17 @@ using Gravenward.Audit.Canonical;
 namespace Gravenward.Audit.Writing;
 
 /// <summary>
-/// The files in the audit folder: <c>instance_id</c> (AUD-6), <c>gravenward.lock</c> (AUD-13) and the log files
-/// <c>audit-000001.jsonl</c> and on, numbered with six digits. A partly written last line moved aside goes to the log
-/// file's name with <c>.partial</c> added (AUD-12), and <c>.gravenward-write-check</c> is created and deleted to check
-/// that the folder is writable (section 7.6); neither is a log file (<see cref="ListLogFiles"/>).
+/// The files in the audit folder: <c>instance_id</c> (AUD-6), <c>gravenward.lock</c> and <c>gravenward.owner</c>
+/// (AUD-13, section 7.5) and the log files <c>audit-000001.jsonl</c> and on, numbered with six digits. A partly
+/// written last line moved aside goes to the log file's name with <c>.partial</c> added (AUD-12), and
+/// <c>.gravenward-write-check</c> is created and deleted to check that the folder is writable (section 7.6); neither
+/// is a log file (<see cref="ListLogFiles"/>).
 /// </summary>
 public static class AuditFolder
 {
     public const string InstanceIdFileName = "instance_id";
     public const string LockFileName = "gravenward.lock";
+    public const string OwnerFileName = "gravenward.owner";
     public const string PartialSuffix = ".partial";
     public const string WriteCheckFileName = ".gravenward-write-check";
     public const int FirstLogNumber = 1;
@@ -112,10 +114,10 @@ public static class AuditFolder
 
     /// <summary>
     /// The full paths of the folder's log files, in number order, never by time (section 7.5). Only names that
-    /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, a <c>.partial</c> copy
-    /// and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other name are never read as
-    /// logs (section 7.6). The writer finds the highest-numbered file with it, and the verify tool lists a folder's files
-    /// with it (VER-1).
+    /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, the owner record, a
+    /// <c>.partial</c> copy and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other
+    /// name are never read as logs (section 7.6). The writer finds the highest-numbered file with it, and the verify tool
+    /// lists a folder's files with it (VER-1).
     /// </summary>
     public static IReadOnlyList<string> ListLogFiles(string folder)
     {
@@ -142,7 +144,7 @@ public static class AuditFolder
     internal static AuditFolderInspection Inspect(string folder)
     {
         var instancePath = Path.Combine(folder, InstanceIdFileName);
-        var hasInstanceId = File.Exists(instancePath);
+        var hasInstanceId = FileExists(instancePath);
         var logs = ListLogFiles(folder);
         if (!hasInstanceId)
         {
@@ -159,17 +161,17 @@ public static class AuditFolder
         // Section 7.5, unfinished first start: the first start writes instance_id, then opens the first log file, then
         // writes chain_start. No log file, or only an empty first one, means it stopped before chain_start, so no entry
         // and no anchor can exist for this instance_id yet.
-        var firstLog = new FileInfo(Path.Combine(folder, LogFileName(FirstLogNumber)));
-        var firstLogIsEmpty = firstLog.Exists && firstLog.Length == 0;
+        var firstLog = Path.Combine(folder, LogFileName(FirstLogNumber));
+        var firstLogIsEmpty = TryGetFileLength(firstLog, out var firstLogLength) && firstLogLength == 0;
         if (logs.Count == 0 || (logs.Count == 1 && firstLogIsEmpty))
         {
-            return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog.FullName);
+            return AuditFolderInspection.UnfinishedFirstStart(instanceId, firstLog);
         }
 
         // Section 7.5, missing pieces: an empty first log file beside other log files is not an unfinished first start.
         if (firstLogIsEmpty)
         {
-            return AuditFolderInspection.Failed($"{firstLog.FullName} is empty but the folder has other audit log files");
+            return AuditFolderInspection.Failed($"{firstLog} is empty but the folder has other audit log files");
         }
 
         var newest = logs[^1];
@@ -204,7 +206,7 @@ public static class AuditFolder
         // complete line the writer is not ready: an older file is never used in its place.
         var contents = tail.Length == 0 ? "is empty" : "holds no complete line";
         var previous = Path.Combine(folder, LogFileName(newestNumber - 1));
-        if (!File.Exists(previous))
+        if (!FileExists(previous))
         {
             return AuditFolderInspection.Failed(
                 $"{newest} {contents} and the file before it, {previous}, is missing, so the chain cannot continue (section 7.6)");
@@ -232,6 +234,34 @@ public static class AuditFolder
         return previousProblem is null
             ? AuditFolderInspection.ContinueInto(instanceId, newest, seq + 1, hash, previous, previousTail, tail)
             : AuditFolderInspection.Failed($"{newest} {contents} and the chain cannot continue from the file before it: {previousProblem}");
+    }
+
+    /// <summary>
+    /// Whether a file is at the path: false only when it, or a folder on its path, does not exist, or a folder is there
+    /// in its place. Any other error, such as a share that cannot be reached or a folder that cannot be searched, is
+    /// thrown rather than read as a missing file, as <see cref="File.Exists"/> would, so that a start that cannot read
+    /// the folder is tried again rather than taken for missing pieces (section 7.5).
+    /// </summary>
+    internal static bool FileExists(string path) => TryGetFileLength(path, out _);
+
+    /// <summary>
+    /// The length of the file at the path, or false when it is missing, as <see cref="FileExists"/> says. Other errors
+    /// are thrown.
+    /// </summary>
+    internal static bool TryGetFileLength(string path, out long length)
+    {
+        try
+        {
+            // Unlike FileInfo.Exists, Length throws the error that kept the file from being read; a missing file, or a
+            // folder in its place, throws FileNotFoundException.
+            length = new FileInfo(path).Length;
+            return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>

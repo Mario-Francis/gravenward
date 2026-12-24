@@ -25,14 +25,14 @@ jobs:
           persist-credentials: false
 
       - name: ShellCheck
-        # T17: every script in scripts/; shellcheck is preinstalled on the runner.
-        run: shellcheck scripts/*.sh
+        # T17: every script in scripts/, and T21's deploy/azure/update.sh; shellcheck is preinstalled on the runner.
+        run: shellcheck scripts/*.sh deploy/azure/*.sh
 
       - name: Scripts keep to bash 3.2 (macOS)
         # T19: bash 4 and 5 features outside comments and strings, including those that only fail when the line runs
         # (mapfile, ${x,,}, [[ -v ...), which the macos-bash job's bash -n cannot see. Not a full check: an empty
         # "${array[@]}" under set -u, for one, it cannot see either.
-        run: python3 -I scripts/check-bash32.py scripts/*.sh
+        run: python3 -I scripts/check-bash32.py scripts/*.sh deploy/azure/*.sh
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -284,6 +284,25 @@ jobs:
             'rule: no-delete-for-apps' 'operation: DeletePermit' 'caller: keycloak')
           test "$out" = "$expected" || { echo "unexpected output:"; echo "$out"; exit 1; }
 
+      - name: Policy test on the Azure example policy
+        run: |
+          # T21: deploy/azure/examples/policy.yaml filled in as main.bicep fills it (DEP-4), once per example: the public
+          # upstream, and the private one with its upstream_ca_file line turned on, as private-upstream.bicepparam does.
+          # policy test does not open the CA file; the gateway does at startup.
+          cli=src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll
+          example=deploy/azure/examples/policy.yaml
+          grep -qF "upstream: '{{upstream_url}}'" "$example"
+          sed 's|{{upstream_url}}|https://permits.example.com|' "$example" > "$RUNNER_TEMP/azure-public.yaml"
+          sed -e 's|{{upstream_url}}|https://legacy-permits.internal.example:8443|' \
+            -e 's|# upstream_ca_file:|upstream_ca_file:|' "$example" > "$RUNNER_TEMP/azure-private.yaml"
+          grep -qx '    upstream_ca_file: /etc/gravenward/upstream-ca.pem' "$RUNNER_TEMP/azure-private.yaml"
+          for policy in "$RUNNER_TEMP/azure-public.yaml" "$RUNNER_TEMP/azure-private.yaml"; do
+            dotnet "$cli" policy test --policy "$policy" --method POST --path /PermitService.asmx \
+              --soap-operation SubmitPermit --issuer entra --role ContractorPortal --expect allow
+            dotnet "$cli" policy test --policy "$policy" --method POST --path /PermitService.asmx \
+              --soap-operation DeletePermit --issuer entra --role VendorSupport --expect deny
+          done
+
 
   macos-bash:
     # T19: the scripts parse with macOS's own /bin/bash, 3.2, and their argument handling runs on it. No .NET or Docker.
@@ -299,17 +318,25 @@ jobs:
           /bin/bash --version | head -n 1
           /bin/bash -c 'test "${BASH_VERSINFO[0]}" -eq 3' || { echo '/bin/bash is not bash 3'; exit 1; }
           # bash -n reads one script per run; a second name would only be its $1.
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh deploy/azure/*.sh; do
             echo "bash -n $script"
             /bin/bash -n "$script"
           done
           /bin/bash scripts/demo.sh --help > /dev/null
           /bin/bash scripts/tamper-test.sh --help > /dev/null
-          set +e
-          /bin/bash scripts/demo.sh --no-such-option 2> /dev/null
-          code=$?
-          set -e
-          test "$code" -eq 2 || { echo "demo.sh --no-such-option exited $code, expected 2"; exit 1; }
+          /bin/bash deploy/azure/update.sh --help > /dev/null
+          /bin/bash scripts/update-test.sh --help > /dev/null
+          for script in scripts/demo.sh deploy/azure/update.sh scripts/update-test.sh; do
+            set +e
+            /bin/bash "$script" --no-such-option 2> /dev/null
+            code=$?
+            set -e
+            test "$code" -eq 2 || { echo "$script --no-such-option exited $code, expected 2"; exit 1; }
+          done
+
+      - name: update.sh against a fake az with /bin/bash 3.2 (DEP-2)
+        # The same cases as the bicep job, with update.sh run by /bin/bash.
+        run: /bin/bash scripts/update-test.sh
 
   docker:
     # T18: the gateway image (NFR-5) and the Compose stack (NFR-7), with the Compose suite against it (TST-2).
@@ -575,3 +602,124 @@ jobs:
           docker compose -f "$COMPOSE_FILE_PATH" down -v || true
           docker rm -f gravenward-smoke gravenward-no-audit || true
           docker volume rm gravenward-smoke-audit || true
+
+  bicep:
+    # T21: the Azure template (DEP-1 to DEP-4) with a pinned Bicep CLI: lint with every rule of deploy/azure/bicepconfig.json
+    # and no result at all, every file compiles, and the compiled template keeps DEP-2, the ingress, the probes and the
+    # secure defaults (scripts/check-azure-template.py); and update.sh against a fake az (scripts/update-test.sh).
+    # Nothing is deployed and there is no what-if.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Microsoft's own NuGet package of the Linux x64 Bicep CLI, pinned by version and by the package's SHA-256.
+      BICEP_VERSION: 0.50.24
+      BICEP_NUPKG_SHA256: 241465bd948977a5ce272127d330ced921c21a99018302440cf4d3118f8313da
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download the Bicep CLI (pinned by version and SHA-256)
+        run: |
+          package=azure.bicep.commandline.linux-x64
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bicep.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/$package/$BICEP_VERSION/$package.$BICEP_VERSION.nupkg"
+          echo "$BICEP_NUPKG_SHA256  $RUNNER_TEMP/bicep.nupkg" | sha256sum -c -
+          unzip -q -j -o "$RUNNER_TEMP/bicep.nupkg" tools/bicep -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/bicep"
+          "$RUNNER_TEMP/bicep" --version
+
+      - name: Lint (any result fails)
+        run: |
+          # The template and both examples; bicepconfig.json turns every rule on, as errors. A warning still fails here.
+          for file in deploy/azure/main.bicep deploy/azure/examples/*.bicepparam; do
+            sarif="$RUNNER_TEMP/lint-$(basename "$file").sarif"
+            set +e
+            "$RUNNER_TEMP/bicep" lint "$file" --diagnostics-format sarif > "$sarif"
+            code=$?
+            set -e
+            python3 -I - "$file" "$sarif" "$code" <<'PY'
+          import json, sys
+          name, path, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          with open(path, encoding="utf-8") as handle:
+              runs = json.load(handle)["runs"]
+          results = [result for run in runs for result in run.get("results", [])]
+          for result in results:
+              where = result.get("locations", [{}])[0].get("physicalLocation", {})
+              line = where.get("region", {}).get("startLine", "?")
+              uri = where.get("artifactLocation", {}).get("uri", name)
+              print(f"{uri}:{line}: {result.get('level', 'warning')} {result.get('ruleId')}: {result['message']['text']}")
+          print(f"{name}: {len(results)} lint results, exit code {code}")
+          sys.exit(1 if results or code else 0)
+          PY
+          done
+
+      - name: Build the template and the examples
+        run: |
+          "$RUNNER_TEMP/bicep" build deploy/azure/main.bicep --stdout > "$RUNNER_TEMP/main.json"
+          for file in deploy/azure/examples/*.bicepparam; do
+            "$RUNNER_TEMP/bicep" build-params "$file" --stdout > "$RUNNER_TEMP/$(basename "$file" .bicepparam).params.json"
+          done
+
+      - name: Template check (DEP-2, DEP-3, DEP-4)
+        run: |
+          args=()
+          for file in "$RUNNER_TEMP"/*.params.json; do
+            args+=(--params "$file")
+          done
+          python3 -I scripts/check-azure-template.py "$RUNNER_TEMP/main.json" "${args[@]}"
+
+      - name: update.sh deactivates the active revision before deploying (DEP-2)
+        # No Azure here: scripts/update-test.sh runs update.sh with a fake az first on the PATH and checks the order
+        # of its calls (deactivate, the stop polls, deploy, activate or the new revision, the ready polls), its exit
+        # codes and its recovery hints, with no new revision, a new revision, a failed or interrupted deployment and
+        # a rerun with nothing active; and that each usage error exits 2 with its message and calls no az at all.
+        # ShellCheck and the bash 3.2 checks are in build-and-test and macos-bash.
+        run: |
+          bash -n deploy/azure/update.sh
+          bash deploy/azure/update.sh --help > /dev/null
+          bash scripts/update-test.sh
+
+  smb-lock:
+    # T21 (AUD-13, section 7.5): two gateways on two cifs mounts of one Samba share on 127.0.0.1, as two hosts on one
+    # Azure Files share: the second is never ready while the first runs and becomes ready after the first is killed
+    # (not sooner than 33 s), a paused holder fences itself and takes over by itself once the other stops cleanly,
+    # two starters racing on a stale owner record leave one writer, a clean stop releases the record, a clean stop with
+    # two waiters on different mounts leaves one writer, and the chain verifies. The gateway checks fail the job
+    # (exit 1); the kernel lock probes only report.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the gateway and the CLI (Release)
+        run: |
+          dotnet build src/Gravenward.Gateway/Gravenward.Gateway.csproj --configuration Release
+          dotnet build src/Gravenward.Cli/Gravenward.Cli.csproj --configuration Release
+
+      - name: Install Samba and cifs-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba cifs-utils
+
+      - name: Audit lock and owner record on SMB mounts
+        run: |
+          set -o pipefail
+          code=0
+          bash scripts/smb-lock-test.sh | tee "$RUNNER_TEMP/smb-lock.txt" || code=$?
+          {
+            echo '### Audit lock and owner record on SMB mounts (T21)'
+            echo '```'
+            sed -n '/^SUMMARY$/,$p' "$RUNNER_TEMP/smb-lock.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"

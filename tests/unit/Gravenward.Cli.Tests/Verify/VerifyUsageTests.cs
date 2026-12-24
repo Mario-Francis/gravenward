@@ -288,6 +288,9 @@ public sealed class VerifyUsageTests : IDisposable
         File.AppendAllText(LogPath(_folder, 3), "{\"partly");
         File.WriteAllText(Path.Combine(_folder, "audit-000003.jsonl.partial"), "{");
         File.WriteAllText(Path.Combine(_folder, AuditFolder.LockFileName), string.Empty);
+        File.WriteAllText(
+            Path.Combine(_folder, AuditFolder.OwnerFileName),
+            "gravenward-owner v1 boot_id=8d3c1f2e-5b6a-4c7d-9e8f-0a1b2c3d4e5f counter=0000000000000000042\n");
         var anchors = WriteAnchors(_temp.Root, (TestChain.InstanceId, 2, chain.Entries[2].Hash));
         var before = Snapshot(_temp.Root);
 
@@ -299,12 +302,16 @@ public sealed class VerifyUsageTests : IDisposable
         Assert.Equal(before, Snapshot(_temp.Root));
     }
 
-    // VER-5: works beside a running gateway, which holds the lock and has the newest file open for appending.
+    // VER-5: works beside a running gateway, which holds the lock, keeps the owner record (section 7.5) and has the
+    // newest file open for appending.
     [Fact]
     public void WorksWhileAWriterHoldsTheLockAndTheLog()
     {
         ThreeFiles().WriteTo(_folder);
         using var held = new FileStream(Path.Combine(_folder, AuditFolder.LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        File.WriteAllText(
+            Path.Combine(_folder, AuditFolder.OwnerFileName),
+            "gravenward-owner v1 boot_id=8d3c1f2e-5b6a-4c7d-9e8f-0a1b2c3d4e5f counter=0000000000000000007\n");
         using var appending = new FileStream(LogPath(_folder, 3), FileMode.Append, FileAccess.Write, FileShare.Read);
 
         var json = VerifyAsJson(_folder);

@@ -25,6 +25,29 @@ public sealed class AuditWriterFolderTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    // An audit folder that is not there is created with the folders on its path, and outside Windows the audit
+    // folder itself is for its owner and group only (0750, less the umask).
+    [Fact]
+    public async Task MissingFolderIsCreatedForItsOwnerAndGroupOnly()
+    {
+        var audit = _folder.PathOf(Path.Combine("parent", "audit"));
+        await using (var writer = await TestWriters.StartAsync(TestWriters.Options(audit)))
+        {
+            Assert.True(writer.State.IsReady);
+        }
+
+        Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(audit)));
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode notAllowed = UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite
+                | UnixFileMode.OtherExecute;
+            const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            var mode = File.GetUnixFileMode(audit);
+            Assert.Equal(owner, mode & owner);
+            Assert.Equal(UnixFileMode.None, mode & notAllowed);
+        }
+    }
+
     [Fact]
     public async Task ChangedLastLineKeepsTheWriterNotReady()
     {
@@ -310,8 +333,11 @@ public sealed class AuditWriterFolderTests : IDisposable
         Assert.Equal($"not ready: {writer.State.Reason}", line);
     }
 
+    // Section 7.5: a process that cannot get the lock retries every second and stays not ready. A folder where the lock
+    // file cannot be created is not a reason to give up: the writer waits, writes nothing, and starts once the folder
+    // is writable again.
     [Fact]
-    public async Task ReadOnlyFolderKeepsTheWriterNotReady()
+    public async Task ReadOnlyFolderKeepsTheWriterWaitingForTheLockUntilItIsWritable()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -326,9 +352,81 @@ public sealed class AuditWriterFolderTests : IDisposable
             }
         }
 
-        var reason = await FailedStartAsync();
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var writer = new AuditWriter(TestWriters.Options(_folder.Root, log: _log));
+        writer.Start();
+        await TestWriters.WaitForAsync(
+            () => writer.State.Status == AuditWriterStatus.WaitingForLock, () => $"{writer.State}");
 
-        Assert.Contains("cannot open the lock file", reason, StringComparison.Ordinal);
+        Assert.StartsWith(
+            $"cannot open the lock file {_folder.LockPath}: ", writer.State.Reason, StringComparison.Ordinal);
+        Assert.False(writer.State.IsReady);
+        Assert.False(writer.Started.IsCompleted);
+        Assert.Empty(_folder.FileNames());
+
+        if (!OperatingSystem.IsWindows())
+        {
+            new DirectoryInfo(_folder.Root).UnixFileMode =
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        }
+
+        var state = await writer.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
+        Assert.Equal(AuditWriterStatus.Ready, state.Status);
+        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+    }
+
+    // Section 7.5: a file in the folder that cannot be looked up (here the folder cannot be searched, as a share that
+    // cannot be reached answers) is not a missing file: Inspect throws rather than taking the folder for one with log
+    // files and no instance_id, which it would report as a Problem, and a Problem fails the writer for good. This test
+    // checks the inspection only: the writer's own folder check and owner record read fail first in a folder that
+    // cannot be searched, and the writer treats an exception of the inspection, as of any step there, as a fault to
+    // try again (OpenChainAsync).
+    [Fact]
+    public async Task InspectThrowsWhenAFileCannotBeLookedUp()
+    {
+        await TestWriters.RunOnceAsync(_folder.Root);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes");
+        }
+        else
+        {
+            new DirectoryInfo(_folder.Root).UnixFileMode = UnixFileMode.UserRead;
+            try
+            {
+                if (CanLookUp(_folder.InstanceIdPath))
+                {
+                    Assert.Skip("This user can look up files in a folder it cannot search (root).");
+                }
+
+                Assert.Throws<UnauthorizedAccessException>(() => AuditFolder.Inspect(_folder.Root));
+                Assert.Throws<UnauthorizedAccessException>(() => AuditFolder.FileExists(_folder.FirstLogPath));
+            }
+            finally
+            {
+                new DirectoryInfo(_folder.Root).UnixFileMode =
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            }
+        }
+
+        Assert.True(AuditFolder.FileExists(_folder.InstanceIdPath));
+        Assert.False(AuditFolder.FileExists(_folder.PathOf("audit-000002.jsonl")));
+        Assert.False(AuditFolder.FileExists(_folder.PathOf(Path.Combine("missing", "instance_id"))));
+        Assert.Null(AuditFolder.Inspect(_folder.Root).Problem);
+    }
+
+    private static bool CanLookUp(string path)
+    {
+        try
+        {
+            _ = new FileInfo(path).Length;
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static bool CanCreateFile(string folder)
@@ -346,6 +444,7 @@ public sealed class AuditWriterFolderTests : IDisposable
     }
 
     // A failed start also leaves the files as they were: nothing is written over a folder the writer cannot continue.
+    // The lock and the owner record (section 7.5), which the writer holds until it is disposed, are left out.
     private async Task<string> FailedStartAsync()
     {
         var before = Snapshot();
@@ -361,7 +460,7 @@ public sealed class AuditWriterFolderTests : IDisposable
         var files = new StringBuilder();
         foreach (var name in _folder.FileNames())
         {
-            if (!string.Equals(name, "gravenward.lock", StringComparison.Ordinal))
+            if (name is not ("gravenward.lock" or "gravenward.owner"))
             {
                 files.Append(name).Append(':').Append(Convert.ToHexString(File.ReadAllBytes(_folder.PathOf(name)))).Append(';');
             }

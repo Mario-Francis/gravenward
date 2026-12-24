@@ -13,8 +13,10 @@ internal static class TestWriters
 
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
-    // The lock retry is short so tests that wait for a lock run fast. The retry after a fault, the write check and the
-    // stop timeout keep the writer's own values unless a test sets them.
+    // The lock retry and the owner record's poll are short so tests that wait for a lock or a record run fast. The
+    // retry after a fault, the write check, the stop timeout and the owner record's heartbeat (5 s, as the write check)
+    // and stale time keep the writer's own values unless a test sets them. A heartbeat that is slow by the clock
+    // faults the writer, so the heartbeat stays at 5 s also where a test checks the folder more often in real time.
     public static AuditWriterOptions Options(
         string folder,
         TimeProvider? time = null,
@@ -30,7 +32,13 @@ internal static class TestWriters
         TimeSpan? stopTimeout = null,
         Action<string>? checkWritable = null,
         Func<string, string?>? syncFolder = null,
-        IAuditWriterMetrics? metrics = null) => new()
+        IAuditWriterMetrics? metrics = null,
+        TimeSpan? ownerHeartbeatInterval = null,
+        TimeSpan? ownerStaleAfter = null,
+        TimeSpan? ownerPollInterval = null,
+        Guid? bootId = null,
+        Action<AuditOwnerOperation>? beforeOwnerRecord = null,
+        Func<Task>? afterAppendSawReady = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -48,6 +56,12 @@ internal static class TestWriters
             CheckWritable = checkWritable,
             SyncFolder = syncFolder,
             Metrics = metrics,
+            OwnerHeartbeatInterval = ownerHeartbeatInterval ?? AuditWriter.DefaultOwnerHeartbeatInterval,
+            OwnerStaleAfter = ownerStaleAfter ?? AuditWriter.DefaultOwnerStaleAfter,
+            OwnerPollInterval = ownerPollInterval ?? TimeSpan.FromMilliseconds(20),
+            BootId = bootId,
+            BeforeOwnerRecord = beforeOwnerRecord,
+            AfterAppendSawReady = afterAppendSawReady,
         };
 
     /// <summary>

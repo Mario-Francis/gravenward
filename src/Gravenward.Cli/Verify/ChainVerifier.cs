@@ -50,8 +50,8 @@ internal sealed class VerifyUsageException : Exception
 /// <summary>
 /// VER-1 to VER-3 and AUD-14: checks log files as one chain, in the order given, line by line without loading a file
 /// whole, and stops at the first problem (VER-2). Files are only ever opened for reading, shared with a gateway that
-/// may be writing them, and the lock file is never touched (VER-5). Anchors are compared with the entries as they are
-/// read.
+/// may be writing them, and the lock file and the owner record are never touched (VER-5, section 7.5). Anchors are
+/// compared with the entries as they are read.
 /// </summary>
 internal sealed class ChainVerifier
 {

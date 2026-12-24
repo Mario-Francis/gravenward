@@ -5,7 +5,8 @@ namespace Gravenward.Audit.Tests.Support;
 /// <summary>
 /// The log file with test controls: <see cref="Hold"/> keeps writes waiting until <see cref="Release"/> (or
 /// <see cref="ReleaseOne"/> lets one go on at a time), <see cref="Fault"/> makes the next write throw, as a full disk
-/// would, <see cref="FailPartWay"/> makes it throw after part of it reached the file, and <see cref="SyncFault"/> makes
+/// would, <see cref="FailPartWay"/> and <see cref="FailAfterLines"/> make it throw after part of it reached the file,
+/// and <see cref="SyncFault"/> makes
 /// forcing it to disk throw. <see cref="SyncCount"/> counts the times the writer forced it to disk (AUD-10), and
 /// <see cref="SyncCountWhenDisposed"/> holds that count as the writer closed it.
 /// </summary>
@@ -20,6 +21,7 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
     private volatile Exception? _syncFault;
     private Exception? _partWayFault;
     private int _partWayBytes;
+    private int _partWayLines = -1;
     private int _syncs;
     private int _syncsWhenDisposed = -1;
     private volatile bool _disposed;
@@ -84,7 +86,7 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
 
     public override bool CanWrite => true;
 
-    public override long Length => throw new NotSupportedException();
+    public override long Length => _inner.Length;
 
     public override long Position
     {
@@ -98,6 +100,20 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
         lock (_gate)
         {
             _partWayBytes = bytes;
+            _partWayLines = -1;
+            _partWayFault = fault;
+        }
+    }
+
+    /// <summary>
+    /// The next write puts only its first <paramref name="lines"/> whole lines in the file, LF included, then throws.
+    /// </summary>
+    public void FailAfterLines(int lines, Exception fault)
+    {
+        lock (_gate)
+        {
+            _partWayBytes = 0;
+            _partWayLines = lines;
             _partWayFault = fault;
         }
     }
@@ -162,15 +178,19 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
 
         Exception? partWay;
         int partWayBytes;
+        int partWayLines;
         lock (_gate)
         {
-            (partWay, partWayBytes) = (_partWayFault, _partWayBytes);
+            (partWay, partWayBytes, partWayLines) = (_partWayFault, _partWayBytes, _partWayLines);
             _partWayFault = null;
         }
 
         if (partWay is not null)
         {
-            await _inner.WriteAsync(buffer[..Math.Min(partWayBytes, buffer.Length)], cancellationToken);
+            var length = partWayLines >= 0
+                ? LengthOfLines(buffer.Span, partWayLines)
+                : Math.Min(partWayBytes, buffer.Length);
+            await _inner.WriteAsync(buffer[..length], cancellationToken);
             throw partWay;
         }
 
@@ -211,6 +231,24 @@ internal sealed class ControlledStream : Stream, IFlushToDisk
         }
 
         base.Dispose(disposing);
+    }
+
+    // The length of the first lines (whole, LF included), or of all the bytes when they hold fewer.
+    private static int LengthOfLines(ReadOnlySpan<byte> bytes, int lines)
+    {
+        var length = 0;
+        for (var line = 0; line < lines; line++)
+        {
+            var end = bytes[length..].IndexOf((byte)'\n');
+            if (end < 0)
+            {
+                return bytes.Length;
+            }
+
+            length += end + 1;
+        }
+
+        return length;
     }
 
     private static TaskCompletionSource Opened()
