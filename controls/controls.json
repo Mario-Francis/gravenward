@@ -140,7 +140,7 @@
         "tests/unit/Gravenward.Cli.Tests/Verify/VerifyChainTests.cs",
         "tests/unit/Gravenward.Cli.Tests/Verify/VerifyAnchorTests.cs",
         "tests/unit/Gravenward.Audit.Tests/Writing/AuditLockTests.cs",
-        "docs/requirements.md#102-what-it-does-not-protect-against-stated-plainly-in-the-docs"
+        "docs/threat-model.md#what-it-does-not-protect-against"
       ]
     },
     {
@@ -241,7 +241,7 @@
         "tests/unit/Gravenward.Gateway.Tests/Pipeline/UpgradeRequestsTests.cs",
         "tests/unit/Gravenward.Gateway.Tests/Health/HealthPortTests.cs",
         "docs/azure-secure-defaults.md",
-        "docs/requirements.md#102-what-it-does-not-protect-against-stated-plainly-in-the-docs"
+        "docs/threat-model.md#what-it-does-not-protect-against"
       ]
     },
     {

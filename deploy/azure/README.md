@@ -38,7 +38,8 @@ a role on the Key Vault.
 2. Copy an example parameter file and fill it in: the image, your policy (start from `examples/policy.yaml`: put in
    your issuers and rules, keep `{{upstream_url}}` where the older system's URL goes), `upstreamUrl`, and, for
    production, the storage delete lock (below). For a private older system also `infrastructureSubnetId` and
-   `upstreamCaPem`.
+   `upstreamCaPem`. [docs/entra.md](../../docs/entra.md) has the Entra ID app registration and the issuer
+   settings for v1.0 and v2.0 tokens (IDN-9).
 3. Deploy:
 
    ```sh

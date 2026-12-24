@@ -83,3 +83,5 @@ docker compose -f deploy/compose/compose.yaml cp gateway:/var/lib/gravenward/aud
 ```
 
 The anchors are in the collector's output (event `gravenward.audit.anchor`).
+
+[docs/deploy.md](../../docs/deploy.md) covers the image outside this stack, log retention, starting a new audit chain on purpose and checking a chain against exported anchors.
