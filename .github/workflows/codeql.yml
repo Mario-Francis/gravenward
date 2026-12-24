@@ -1,0 +1,68 @@
+name: CodeQL
+
+# T25, REL-1: CodeQL code scanning (advanced setup) of the C# code, built by hand with the same restore and build as
+# CI's build-and-test job, and of the workflows themselves (the actions language). Results go to the repository's code
+# scanning alerts; the job fails only when the analysis itself fails, not on an alert. Code scanning's default setup
+# must stay off, or the upload is refused.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly, Monday 04:23 UTC, so that new queries also run on code that has not changed.
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: csharp
+            build-mode: manual
+          - language: actions
+            build-mode: none
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.language == 'csharp'
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Restore
+        if: matrix.language == 'csharp'
+        run: dotnet restore Gravenward.slnx
+
+      - name: Build (warnings are errors)
+        # The build of CI's build-and-test job. CodeQL's tracer turns the compiler server off itself.
+        if: matrix.language == 'csharp'
+        run: dotnet build Gravenward.slnx --no-restore --configuration Release
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

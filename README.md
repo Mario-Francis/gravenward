@@ -1,5 +1,7 @@
 # Gravenward
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Mario-Francis/gravenward/badge)](https://scorecard.dev/viewer/?uri=github.com/Mario-Francis/gravenward)
+
 Gravenward is a gateway that sits in front of older HTTP and SOAP systems. For each request it checks the caller's sign-in token, applies per-operation access rules from a YAML policy file (deny by default), and writes the decision to a hash-linked audit log before it forwards anything.
 
 **Status:** early development toward v0.1.0. Nothing here is ready for production use yet. There is no release and no published image.
@@ -190,6 +192,17 @@ dotnet test --solution Gravenward.slnx
 ```
 
 The gateway image is built from the root `Dockerfile`; see [docs/deploy.md](docs/deploy.md).
+
+## Continuous integration
+
+Every pull request runs `.github/workflows/ci.yml` (the build with warnings as errors, the unit, integration, security and Compose test suites, the tamper test, the demo, and the image and Azure template checks; the Entra, load and template deployment tests, TST-3, TST-4 and TST-7, are run by hand) and `.github/workflows/codeql.yml`. Among them, the security checks (REL-1, NFR-6):
+
+- CodeQL code scanning of the C# code (built as CI builds it) and of the workflows, with results in the repository's code scanning alerts; also weekly.
+- `dotnet package list --vulnerable --include-transitive` (`dotnet list package --vulnerable` in .NET 10's form) for every project: any vulnerable package fails CI.
+- Trivy on the gateway image: any HIGH or CRITICAL vulnerability, fixed or not, fails CI unless [`.trivyignore`](.trivyignore) lists it with a reason and a review-by date no more than 90 days after the day it was added; from its review-by date the entry fails CI too.
+- Line coverage of `Gravenward.Core` and `Gravenward.Audit` from the unit tests (coverlet), in the job summary, with a warning below TST-1's 80% target (never a failure).
+
+The [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/Mario-Francis/gravenward) workflow runs on `main` and weekly (REL-5), and Dependabot (`.github/dependabot.yml`) opens monthly update pull requests for NuGet packages, the Dockerfiles' and Compose file's images, GitHub Actions and the pinned Python packages (REL-7).
 
 ## License
 

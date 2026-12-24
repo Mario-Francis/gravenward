@@ -9,6 +9,9 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
+    <!-- T25: line coverage of Gravenward.Core and Gravenward.Audit in CI (TST-1); off unless the run is given the
+         coverlet option. -->
+    <PackageReference Include="coverlet.MTP" />
     <PackageReference Include="xunit.v3" />
   </ItemGroup>
   <ItemGroup>

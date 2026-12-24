@@ -15,7 +15,8 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # T25: 20 minutes, from 15, for the coverage run of the unit tests.
+    timeout-minutes: 20
     env:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
@@ -65,11 +66,42 @@ jobs:
       - name: Restore
         run: dotnet restore Gravenward.slnx
 
+      - name: Vulnerable NuGet packages (NFR-6)
+        # T25: `dotnet list package --vulnerable` in .NET 10's form, for every project of the solution, top-level and
+        # transitive, against the vulnerability data of nuget.org. The command exits 0 with findings, so its JSON
+        # report is read: any vulnerable package, of any severity, any problem the report lists (such as a source that
+        # gave no vulnerability data) and any project of the solution missing from it fail the step.
+        run: |
+          report=$RUNNER_TEMP/vulnerable-packages.json
+          set +e
+          dotnet package list --project Gravenward.slnx --vulnerable --include-transitive --format json --no-restore \
+            > "$report"
+          code=$?
+          set -e
+          python3 -I scripts/check-vulnerable-packages.py "$report" "$code" Gravenward.slnx
+
       - name: Build (warnings are errors)
         run: dotnet build Gravenward.slnx --no-restore --configuration Release
 
       - name: Test
         run: dotnet test --solution Gravenward.slnx --no-build --configuration Release
+
+      - name: Line coverage of Gravenward.Core and Gravenward.Audit (TST-1)
+        # T25: the four unit test projects that reach the two libraries run again with coverlet.MTP, instrumenting only
+        # those two assemblies, one Cobertura report per project; scripts/coverage-summary.py merges them, prints each
+        # library's line coverage and writes it to the job summary. Below TST-1's 80% target is a warning, never a
+        # failure. A test that fails here, or a report that is missing, still fails the step. The step above stays as
+        # it was, so the coverage run cannot change what it tests.
+        run: |
+          coverage=$RUNNER_TEMP/coverage
+          for project in Core Audit Cli Gateway; do
+            dotnet test --project "tests/unit/Gravenward.$project.Tests/Gravenward.$project.Tests.csproj" --no-build \
+              --configuration Release --results-directory "$coverage/$project" \
+              --coverlet --coverlet-output-format cobertura \
+              --coverlet-include '[Gravenward.Core]*' --coverlet-include '[Gravenward.Audit]*' \
+              --coverlet-exclude-assemblies-without-sources None
+          done
+          python3 -I scripts/coverage-summary.py "$coverage" Gravenward.Core Gravenward.Audit
 
       - name: Tamper test (TST-5)
         # T17: each tamper case on a fresh chain must be caught by the problem type or anchor category it gives.
@@ -323,6 +355,79 @@ jobs:
               --soap-operation DeletePermit --issuer entra --role VendorSupport --expect deny
           done
 
+
+  image-scan:
+    # T25 (NFR-6): Trivy, from its official image pinned by digest, scans the gateway image built from the root
+    # Dockerfile (the default target, as the docker job builds it) for known vulnerabilities in its OS packages and
+    # .NET dependencies. Any HIGH or CRITICAL finding, fixed or not, fails the job unless .trivyignore lists it, and
+    # scripts/check-trivyignore.py fails it first on an entry that is malformed or has reached its review-by date. The
+    # vulnerability database comes from Trivy's default registries (mirror.gcr.io, then ghcr.io) and is cached for
+    # the day, so that most runs download it once at most. The actions of this job are pinned by commit.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # aquasec/trivy 0.77.0 on Docker Hub, by the digest of its multi-platform index.
+      TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy ignore entries are valid and within their review-by date
+        run: python3 -I scripts/check-trivyignore.py .trivyignore
+
+      - name: Build the gateway image
+        run: |
+          docker build -t gravenward:scan .
+          docker save -o "$RUNNER_TEMP/gateway-image.tar" gravenward:scan
+
+      - name: Pull Trivy
+        run: docker pull "$TRIVY_IMAGE"
+
+      - name: Cache key for today's vulnerability database
+        id: trivy-db
+        run: echo "key=trivy-db-$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: trivy-db-restore
+        with:
+          path: ${{ runner.temp }}/trivy-cache/db
+          key: ${{ steps.trivy-db.outputs.key }}
+          restore-keys: trivy-db-
+
+      - name: Download the vulnerability database if it is not current
+        # Trivy downloads it only when the copy restored above is older than its next update time.
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/trivy-cache:/cache" "$TRIVY_IMAGE" \
+            image --download-db-only --cache-dir /cache --no-progress --disable-telemetry --skip-version-check
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        # Saved before the scan, so that a run whose scan fails still keeps the day's database.
+        if: steps.trivy-db-restore.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/trivy-cache/db
+          key: ${{ steps.trivy-db.outputs.key }}
+
+      - name: Scan the gateway image (HIGH and CRITICAL fail, fixed or not)
+        run: |
+          set +e
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/trivy-cache:/cache" \
+            -v "$RUNNER_TEMP/gateway-image.tar:/input/gateway-image.tar:ro" \
+            -v "$GITHUB_WORKSPACE/.trivyignore:/input/.trivyignore:ro" \
+            "$TRIVY_IMAGE" image --input /input/gateway-image.tar --cache-dir /cache --cache-backend memory \
+            --skip-db-update --scanners vuln --severity HIGH,CRITICAL --ignorefile /input/.trivyignore --exit-code 1 \
+            --no-progress --disable-telemetry --skip-version-check > "$RUNNER_TEMP/trivy.txt"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/trivy.txt"
+          {
+            echo '### Image scan (Trivy, HIGH and CRITICAL; T25, NFR-6)'
+            echo '```'
+            cat "$RUNNER_TEMP/trivy.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
 
   macos-bash:
     # T19: the scripts parse with macOS's own /bin/bash, 3.2, and their argument handling runs on it. No .NET or Docker.
