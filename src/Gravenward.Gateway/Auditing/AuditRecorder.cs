@@ -1,4 +1,3 @@
-using System.Globalization;
 using Gravenward.Audit.Writing;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Pipeline;
@@ -12,24 +11,22 @@ namespace Gravenward.Gateway.Auditing;
 /// how many once one is written again. A deny's entry may be dropped while the queue is 90% full, so that denies cannot crowd out allowed requests; the
 /// writer counts the drops in a <c>denies_dropped</c> entry, and the first drop of a run is noted here.
 /// </summary>
-internal sealed class AuditRecorder : IDecisionRecorder
+internal sealed partial class AuditRecorder : IDecisionRecorder
 {
-    private const string _logPrefix = "gravenward: audit: ";
-
     private readonly AuditWriter _writer;
     private readonly string _policyHash;
-    private readonly TextWriter _log;
+    private readonly ILogger _logger;
     private long _notWritten;
     private int _dropNoted;
 
-    public AuditRecorder(AuditWriter writer, GatewayPolicy policy, TextWriter log)
+    public AuditRecorder(AuditWriter writer, GatewayPolicy policy, ILogger logger)
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(policy);
-        ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(logger);
         _writer = writer;
         _policyHash = policy.Sha256;
-        _log = log;
+        _logger = logger;
     }
 
     /// <summary>
@@ -131,7 +128,10 @@ internal sealed class AuditRecorder : IDecisionRecorder
     {
         if (Interlocked.Increment(ref _notWritten) == 1)
         {
-            Log($"a {type} entry was not written ({exception.GetType().Name}); more are counted until one is written (AUD-9)");
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                LogNotWritten(_logger, type, exception.GetType().Name);
+            }
         }
     }
 
@@ -141,7 +141,7 @@ internal sealed class AuditRecorder : IDecisionRecorder
         {
             if (Interlocked.Exchange(ref _dropNoted, 1) == 0)
             {
-                Log("deny entries are dropped while the audit queue is at least 90% full; the writer records how many in a denies_dropped entry (section 7.7)");
+                LogDeniesDropped(_logger);
             }
 
             return;
@@ -152,9 +152,7 @@ internal sealed class AuditRecorder : IDecisionRecorder
             var missed = Interlocked.Exchange(ref _notWritten, 0);
             if (missed > 0)
             {
-                Log(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"entries are written again; {missed} decision or completion entries handed over without waiting were not written (AUD-9)"));
+                LogWrittenAgain(_logger, missed);
             }
 
             return;
@@ -162,21 +160,24 @@ internal sealed class AuditRecorder : IDecisionRecorder
 
         if (Interlocked.Increment(ref _notWritten) == 1)
         {
-            Log(string.Create(
-                CultureInfo.InvariantCulture,
-                $"a {type} entry was not written ({result.Status}); more are counted until one is written (AUD-9)"));
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                LogNotWritten(_logger, type, result.Status.ToString());
+            }
         }
     }
 
-    private void Log(string message)
-    {
-        try
-        {
-            _log.WriteLine(_logPrefix + message);
-        }
-        catch (Exception)
-        {
-            // Logging never breaks a request.
-        }
-    }
+    [LoggerMessage(EventId = 1, EventName = "audit_entry_not_written", Level = LogLevel.Warning,
+        Message = "a {Type} entry was not written ({Problem}); more are counted until one is written (AUD-9)")]
+    private static partial void LogNotWritten(ILogger logger, string type, string problem);
+
+    [LoggerMessage(EventId = 2, EventName = "audit_denies_dropped", Level = LogLevel.Warning,
+        Message = "deny entries are dropped while the audit queue is at least 90% full; the writer records how many in "
+            + "a denies_dropped entry (section 7.7)")]
+    private static partial void LogDeniesDropped(ILogger logger);
+
+    [LoggerMessage(EventId = 3, EventName = "audit_entries_written_again", Level = LogLevel.Warning,
+        Message = "entries are written again; {Missed} decision or completion entries handed over without waiting were "
+            + "not written (AUD-9)")]
+    private static partial void LogWrittenAgain(ILogger logger, long missed);
 }

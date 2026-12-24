@@ -68,7 +68,7 @@ internal sealed class GatewayProcess : IAsyncDisposable
         using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
         for (var attempt = 1; ; attempt++)
         {
-            var (mainPort, healthPort) = GatewayServer.FreeLoopbackPorts();
+            var (mainPort, healthPort) = LoopbackPorts.Pair();
             var output = new StringBuilder();
             Process process;
             try
@@ -116,6 +116,49 @@ internal sealed class GatewayProcess : IAsyncDisposable
             }
 
             gateway.DisposeProcess();
+        }
+    }
+
+    /// <summary>
+    /// Runs the gateway with <paramref name="policyYaml"/> until it exits by itself, as when its startup fails, and
+    /// returns its exit code and what it wrote to stdout and stderr. A process that has not exited within the exit
+    /// timeout is killed, and the test fails.
+    /// </summary>
+    /// <param name="environment">More gateway settings; one of the listen addresses can be given here too.</param>
+    public static async Task<(int ExitCode, string Output)> RunUntilExitAsync(
+        string policyYaml,
+        string auditDirectory,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var policyFolder = Directory.CreateTempSubdirectory("gravenward-policy-").FullName;
+        try
+        {
+            var policyPath = Path.Combine(policyFolder, "policy.yaml");
+            await File.WriteAllTextAsync(policyPath, policyYaml, cancellationToken);
+            var (mainPort, healthPort) = LoopbackPorts.Pair();
+            var output = new StringBuilder();
+            using var process = Start(policyPath, auditDirectory, mainPort, healthPort, output, environment);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(_exitTimeout);
+            try
+            {
+                // Also waits for the end of its output.
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                process.Kill(entireProcessTree: true);
+                throw new TimeoutException(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the gateway process did not exit within {_exitTimeout.TotalSeconds} s:\n{Text(output)}"));
+            }
+
+            return (process.ExitCode, Text(output));
+        }
+        finally
+        {
+            DeleteFolder(policyFolder);
         }
     }
 
@@ -191,11 +234,11 @@ internal sealed class GatewayProcess : IAsyncDisposable
         };
         startInfo.ArgumentList.Add(gatewayDll);
 
-        // Only these gateway settings, whatever the test run has set; and no OTLP export unless a test asks for one, so
-        // that a developer's collector is never sent the test's anchors.
+        // Only these gateway settings, whatever the test run has set; and no telemetry setting unless a test gives one,
+        // so that a developer's collector is never sent the test's telemetry.
         var inherited = startInfo.Environment.Keys
             .Where(key => key.StartsWith("GRAVENWARD_", StringComparison.Ordinal)
-                || key.StartsWith("OTEL_EXPORTER_OTLP_", StringComparison.Ordinal))
+                || key.StartsWith("OTEL_", StringComparison.Ordinal))
             .ToList();
         foreach (var name in inherited)
         {
@@ -245,6 +288,14 @@ internal sealed class GatewayProcess : IAsyncDisposable
         catch (UnauthorizedAccessException)
         {
             // Best effort, as above.
+        }
+    }
+
+    private static string Text(StringBuilder output)
+    {
+        lock (output)
+        {
+            return output.ToString();
         }
     }
 

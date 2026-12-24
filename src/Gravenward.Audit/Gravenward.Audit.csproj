@@ -4,6 +4,10 @@
     <RootNamespace>Gravenward.Audit</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The operating log (TEL-3): the writer logs through ILogger; the gateway gives it the host's. -->
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="Gravenward.Audit.Tests" />
     <!-- The writer's test seams (queue capacity, log stream), for the gateway's readiness tests. -->
     <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />

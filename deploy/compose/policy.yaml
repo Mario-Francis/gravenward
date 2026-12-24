@@ -1,0 +1,21 @@
+# The policy of compose.yaml: the LegacyRecords sample, with its health and echo endpoints public and nothing else
+# allowed, so that the stack needs no identity provider.
+version: 1
+
+routes:
+  - id: records
+    match:
+      path_prefix: /api/records
+    upstream: http://legacy-records:8080
+    protocol: http
+    timeout_seconds: 10
+    rules:
+      - id: health
+        effect: allow
+        methods: [GET]
+        path: /api/records/health
+        public: true
+      - id: echo
+        effect: allow
+        path: /api/records/echo/**
+        public: true

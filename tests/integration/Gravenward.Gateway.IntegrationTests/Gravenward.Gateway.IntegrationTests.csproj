@@ -27,6 +27,7 @@
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TempAuditFolder.cs" Link="Shared/TempAuditFolder.cs" />
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\UnresponsiveCollector.cs" Link="Shared/UnresponsiveCollector.cs" />
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\CapturingLogExporter.cs" Link="Shared/CapturingLogExporter.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\FakeOtlpCollector.cs" Link="Shared/FakeOtlpCollector.cs" />
     <Compile Include="..\..\unit\Gravenward.Audit.Tests\Support\AuditChain.cs" Link="Shared/AuditChain.cs" />
   </ItemGroup>
   <ItemGroup>

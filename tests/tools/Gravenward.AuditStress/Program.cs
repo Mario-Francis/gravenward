@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Writing;
+using Gravenward.AuditStress;
 
 // Usage: Gravenward.AuditStress <audit-folder> [rotate-mb]
 // Starts a writer on the folder through the public API, prints "ready", then appends entries from several tasks until
@@ -41,7 +42,7 @@ await using var writer = new AuditWriter(new AuditWriterOptions
     Folder = args[0],
     GatewayStart = new AuditGatewayStart("stress", "stress", "stress", new string('0', 64), allowHttpIssuers: false),
     RotateMegabytes = rotateMegabytes,
-    Log = Console.Error,
+    Logger = new StandardErrorLogger(),
 });
 writer.Start();
 var started = await writer.Started;

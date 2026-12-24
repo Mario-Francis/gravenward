@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using Gravenward.Core.Decisions;
 
@@ -35,6 +36,17 @@ internal sealed class GatewayRequest
 
     /// <summary>Null until the decision engine has run.</summary>
     public Decision? Decision { get; set; }
+
+    /// <summary>
+    /// TEL-1: the request's span, the parent of the call to the older system; null when tracing is off.
+    /// </summary>
+    public Activity? ServerSpan { get; init; }
+
+    /// <summary>
+    /// TEL-1: the caller sent a valid <c>traceparent</c>, so its <c>tracestate</c> goes on to the older system with the
+    /// gateway's own <c>traceparent</c>.
+    /// </summary>
+    public bool TraceParentValid { get; init; }
 
     /// <summary>RTE-17: the request was sent but no response headers came back within the route's timeout.</summary>
     public bool UpstreamTimedOut => _upstreamTimedOut;

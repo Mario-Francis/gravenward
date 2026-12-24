@@ -57,7 +57,7 @@ public sealed class HttpIssuerTests
     public void WarningNamesTheSetting()
     {
         Assert.Equal(
-            "warning: GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests",
+            "GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests",
             IssuerSecurity.HttpIssuersWarning);
     }
 

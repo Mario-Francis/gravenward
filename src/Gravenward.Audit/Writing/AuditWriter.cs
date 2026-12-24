@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Gravenward.Audit.Canonical;
+using Microsoft.Extensions.Logging;
 
 namespace Gravenward.Audit.Writing;
 
@@ -17,7 +18,7 @@ namespace Gravenward.Audit.Writing;
 /// <see cref="AppendDroppableAsync"/> are dropped and counted once the queue is 90% full, and the count recorded in a
 /// <c>denies_dropped</c> entry (section 7.7).
 /// </summary>
-public sealed class AuditWriter : IAsyncDisposable
+public sealed partial class AuditWriter : IAsyncDisposable
 {
     /// <summary>Entries waiting to be written; one more is refused at once (AUD-9).</summary>
     public const int QueueCapacity = 10_000;
@@ -50,9 +51,9 @@ public sealed class AuditWriter : IAsyncDisposable
     internal static readonly TimeSpan DefaultStopTimeout = TimeSpan.FromSeconds(10);
 
     private const int _formatVersion = 1;
-    private const string _logPrefix = "gravenward: audit: ";
 
     private readonly AuditWriterOptions _options;
+    private readonly GuardedLogger _logger;
     private readonly string _folder;
     private readonly long _rotateBytes;
     private readonly Channel<PendingEntry> _queue;
@@ -154,7 +155,7 @@ public sealed class AuditWriter : IAsyncDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Folder);
         ArgumentNullException.ThrowIfNull(options.GatewayStart);
         ArgumentNullException.ThrowIfNull(options.TimeProvider);
-        ArgumentNullException.ThrowIfNull(options.Log);
+        ArgumentNullException.ThrowIfNull(options.Logger);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateMegabytes, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.RotateMegabytes, MaxRotateMegabytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.QueueCapacity, 1);
@@ -164,6 +165,7 @@ public sealed class AuditWriter : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.WriteCheckInterval, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.StopTimeout, TimeSpan.Zero);
         _options = options;
+        _logger = new GuardedLogger(options.Logger);
         _folder = Path.GetFullPath(options.Folder);
         _rotateBytes = options.RotateBytes ?? options.RotateMegabytes * BytesPerMegabyte;
         _queueFullState = new AuditWriterState(
@@ -231,6 +233,9 @@ public sealed class AuditWriter : IAsyncDisposable
     /// metric of dropped entries (TEL-2).
     /// </summary>
     public long DeniesDropped => Interlocked.Read(ref _deniesDropped);
+
+    /// <summary>Entries queued and not yet taken for writing, for the audit queue length metric (TEL-2).</summary>
+    public int QueueLength => _queue.Reader.Count;
 
     /// <summary>
     /// Completes when the start has ended: ready, faulted (and trying again), failed, or stopped by
@@ -417,9 +422,7 @@ public sealed class AuditWriter : IAsyncDisposable
             catch (TimeoutException)
             {
                 // OPS-3: a hung write must not hold up the shutdown for ever.
-                Log(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"stopped waiting for the audit writer after {_options.StopTimeout.TotalSeconds} s: a write to {_logPath} has not ended; the files are closed if it does"));
+                LogStopWaitEnded(_logger, _options.StopTimeout.TotalSeconds, _logPath);
                 _ = run.ContinueWith(_ => CloseFilesAsync(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default)
                     .Unwrap();
             }
@@ -538,7 +541,7 @@ public sealed class AuditWriter : IAsyncDisposable
                 {
                     waited = true;
                     SetState(new AuditWriterState(AuditWriterStatus.WaitingForLock, $"the audit lock on {lockPath} is held elsewhere"));
-                    Log($"the audit lock on {lockPath} is held elsewhere; not ready until it is released (AUD-13)");
+                    LogLockHeldElsewhere(_logger, lockPath);
                 }
             }
             catch (Exception ex)
@@ -559,7 +562,7 @@ public sealed class AuditWriter : IAsyncDisposable
 
         if (waited)
         {
-            Log($"took the lock on {lockPath}");
+            LogLockTaken(_logger, lockPath);
         }
 
         return await LockIsEnforcedAsync(lockPath);
@@ -637,6 +640,7 @@ public sealed class AuditWriter : IAsyncDisposable
             var found = AuditFolder.Inspect(_folder);
             if (found.Problem is { } problem)
             {
+                RecordFailure(AuditOperation.Recover);
                 Fail(problem);
                 return;
             }
@@ -659,6 +663,7 @@ public sealed class AuditWriter : IAsyncDisposable
             // After a start, log files that are gone are never replaced by a new chain (section 7.5).
             if (!isStart && (found.IsEmpty || found.IsUnfinishedFirstStart))
             {
+                RecordFailure(AuditOperation.Recover);
                 Fail($"the audit log files in {_folder} are gone; a new chain is not started over them (section 7.5)");
                 return;
             }
@@ -673,8 +678,7 @@ public sealed class AuditWriter : IAsyncDisposable
             else if (found.IsUnfinishedFirstStart)
             {
                 var instancePath = Path.Combine(_folder, AuditFolder.InstanceIdFileName);
-                Log($"warning: {instancePath} exists but no audit entry was written yet: "
-                    + "finishing a first start that was interrupted, with the same instance_id (section 7.5)");
+                LogUnfinishedFirstStart(_logger, instancePath);
                 StartChain(found.InstanceId!, found.LogPath!);
                 createLog = !File.Exists(found.LogPath);
             }
@@ -717,7 +721,7 @@ public sealed class AuditWriter : IAsyncDisposable
             _rotatedFrom = found.PreviousLogPath is { } previous ? Path.GetFileName(previous) : null;
             if (_rotatedFrom is not null)
             {
-                Log($"{_logPath} holds no complete line: continuing the chain from the last entry of {_rotatedFrom} (AUD-7, AUD-12)");
+                LogContinuedFromPrevious(_logger, _logPath, _rotatedFrom);
             }
 
             if (isStart)
@@ -740,6 +744,7 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            RecordFailure(AuditOperation.Recover);
             Fault($"cannot open the audit chain in {_folder}: {Describe(ex)}");
             return;
         }
@@ -781,7 +786,7 @@ public sealed class AuditWriter : IAsyncDisposable
         if (_faultLogged)
         {
             _faultLogged = false;
-            Log("ready again: the audit folder is writable and the chain is open (AUD-9)");
+            LogReadyAgain(_logger);
         }
 
         _started.TrySetResult(_state);
@@ -792,9 +797,7 @@ public sealed class AuditWriter : IAsyncDisposable
     private void MovePartial(string logPath, long completeLength, long partialBytes)
     {
         var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes, SyncFolder);
-        Log(string.Create(
-            CultureInfo.InvariantCulture,
-            $"moved a partly written last line of {logPath} ({partialBytes} bytes) to {partialFile} (AUD-12)"));
+        LogPartialLineMoved(_logger, logPath, partialBytes, partialFile);
         _recovered.Add(new MovedPartial(partialFile, partialBytes));
     }
 
@@ -1184,6 +1187,7 @@ public sealed class AuditWriter : IAsyncDisposable
             return true;
         }
 
+        var startedAt = _options.TimeProvider.GetTimestamp();
         try
         {
             await _log!.WriteAsync(_batch.WrittenMemory);
@@ -1191,6 +1195,8 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            RecordFailure(AuditOperation.Write);
+
             // Every entry of the batch is answered Failed, yet a write cut short may have put some of their lines in the
             // file whole. Those lines stay: the writer never removes a complete line (AUD-2), and the retry continues the
             // chain after them, so an entry answered Failed can still be in the log. Only the part of a line after them
@@ -1199,6 +1205,7 @@ public sealed class AuditWriter : IAsyncDisposable
             return false;
         }
 
+        RecordDuration(AuditOperation.Write, startedAt);
         _logSize += _batch.WrittenCount;
         _batch.ResetWrittenCount();
         _nextSeq = _bufferSeq;
@@ -1225,21 +1232,30 @@ public sealed class AuditWriter : IAsyncDisposable
         var oldName = Path.GetFileName(_logPath);
         if (_logNumber >= AuditFolder.LastLogNumber)
         {
+            RecordFailure(AuditOperation.Rotate);
             Fail($"{_logPath} has reached the rotation size and no log file can follow it (AUD-7)");
             return false;
         }
 
         var nextNumber = _logNumber + 1;
         var nextPath = Path.Combine(_folder, AuditFolder.LogFileName(nextNumber));
+        // A sync that fails is counted as a sync failure; anything after it as a failed rotation.
+        var synced = false;
         try
         {
             ForceToDisk();
+            synced = true;
             await CloseLogAsync();
             AuditFolder.CreateLogFile(nextPath, SyncFolder);
             _log = OpenLog(nextPath);
         }
         catch (Exception ex)
         {
+            if (synced)
+            {
+                RecordFailure(AuditOperation.Rotate);
+            }
+
             Fault($"cannot start {nextPath} after {oldName} (AUD-7): {Describe(ex)}");
             return false;
         }
@@ -1249,7 +1265,7 @@ public sealed class AuditWriter : IAsyncDisposable
         _logSize = 0;
         _logHasEntries = false;
         _rotatedFrom = oldName;
-        Log($"started {nextPath}: {oldName} reached the rotation size (AUD-7)");
+        LogRotated(_logger, nextPath, oldName);
         return true;
     }
 
@@ -1273,6 +1289,7 @@ public sealed class AuditWriter : IAsyncDisposable
     // failure is counted, so that the recovery after it records it (section 7.6).
     private void ForceToDisk()
     {
+        var startedAt = _options.TimeProvider.GetTimestamp();
         try
         {
             switch (_log)
@@ -1292,9 +1309,11 @@ public sealed class AuditWriter : IAsyncDisposable
             _lastWritten = null;
             _unsynced = false;
             _fsyncFailures++;
+            RecordFailure(AuditOperation.Sync);
             throw;
         }
 
+        RecordDuration(AuditOperation.Sync, startedAt);
         _lastSyncAt = _options.TimeProvider.GetTimestamp();
         _unsynced = false;
         if (_lastWritten is { } written)
@@ -1319,7 +1338,10 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log($"cannot force {_logPath} to disk before closing it (AUD-10): {Describe(ex)}");
+            if (_logger.IsEnabled(LogLevel.Error))
+            {
+                LogSyncBeforeCloseFailed(_logger, _logPath, Describe(ex));
+            }
         }
     }
 
@@ -1331,8 +1353,7 @@ public sealed class AuditWriter : IAsyncDisposable
         if (failure is not null && !_folderSyncFailureLogged)
         {
             _folderSyncFailureLogged = true;
-            Log($"warning: cannot force the folder {folder} to disk ({failure}): "
-                + "a file created or cut there may not survive a power loss; logged only once");
+            LogFolderSyncFailed(_logger, folder, failure);
         }
     }
 
@@ -1351,6 +1372,7 @@ public sealed class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            RecordFailure(AuditOperation.WriteCheck);
             Fault($"the audit folder {_folder} is not writable: {Describe(ex)}");
             return false;
         }
@@ -1407,9 +1429,7 @@ public sealed class AuditWriter : IAsyncDisposable
 
         if (started)
         {
-            Log(string.Create(
-                CultureInfo.InvariantCulture,
-                $"not ready: the audit queue is full ({_options.QueueCapacity} entries); appends are refused until there is room (AUD-9)"));
+            LogQueueFull(_logger, _options.QueueCapacity);
         }
     }
 
@@ -1433,7 +1453,7 @@ public sealed class AuditWriter : IAsyncDisposable
             _queueFull = false;
         }
 
-        Log("the audit queue is below half full again (AUD-9)");
+        LogQueueBelowHalf(_logger);
         return false;
     }
 
@@ -1468,13 +1488,11 @@ public sealed class AuditWriter : IAsyncDisposable
         if (!_faultLogged)
         {
             _faultLogged = true;
-            Log(string.Create(
-                CultureInfo.InvariantCulture,
-                $"not ready: {reason}; trying again every {_options.RetryInterval.TotalSeconds} s (AUD-9)"));
+            LogFaulted(_logger, reason, _options.RetryInterval.TotalSeconds);
         }
         else if (changed)
         {
-            Log($"still not ready: {reason}");
+            LogStillFaulted(_logger, reason);
         }
 
         _started.TrySetResult(_state);
@@ -1495,7 +1513,7 @@ public sealed class AuditWriter : IAsyncDisposable
 
         _phase = Phase.Done;
         _queue.Writer.TryComplete();
-        Log($"not ready: {reason}");
+        LogFailed(_logger, reason);
         _started.TrySetResult(_state);
     }
 
@@ -1511,7 +1529,10 @@ public sealed class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log($"cannot close {_logPath}: {Describe(ex)}");
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    LogCloseFailed(_logger, _logPath, Describe(ex));
+                }
             }
         }
     }
@@ -1532,17 +1553,104 @@ public sealed class AuditWriter : IAsyncDisposable
     // DisposeAsync sets Stopped before it cancels, so either one means a stop.
     private bool IsStopping => _stopping.IsCancellationRequested || _state.Status == AuditWriterStatus.Stopped;
 
-    private void Log(string message)
+    private void RecordDuration(AuditOperation operation, long startedAt)
     {
+        if (_options.Metrics is not { } metrics)
+        {
+            return;
+        }
+
         try
         {
-            _options.Log.WriteLine(_logPrefix + message);
+            metrics.RecordDuration(operation, _options.TimeProvider.GetElapsedTime(startedAt));
         }
         catch (Exception)
         {
-            // Logging never breaks the writer; the state still says why.
+            // A metric never breaks the writer.
         }
     }
+
+    private void RecordFailure(AuditOperation operation)
+    {
+        try
+        {
+            _options.Metrics?.RecordFailure(operation);
+        }
+        catch (Exception)
+        {
+            // A metric never breaks the writer.
+        }
+    }
+
+    // TEL-3: the operating log. Lines name files but never hold entry contents (AUD-11).
+    [LoggerMessage(EventId = 1, EventName = "audit_lock_held_elsewhere", Level = LogLevel.Warning,
+        Message = "the audit lock on {LockPath} is held elsewhere; not ready until it is released (AUD-13)")]
+    private static partial void LogLockHeldElsewhere(ILogger logger, string lockPath);
+
+    [LoggerMessage(EventId = 2, EventName = "audit_lock_taken", Level = LogLevel.Information,
+        Message = "took the lock on {LockPath}")]
+    private static partial void LogLockTaken(ILogger logger, string lockPath);
+
+    [LoggerMessage(EventId = 3, EventName = "audit_unfinished_first_start", Level = LogLevel.Warning,
+        Message = "{InstancePath} exists but no audit entry was written yet: finishing a first start that was "
+            + "interrupted, with the same instance_id (section 7.5)")]
+    private static partial void LogUnfinishedFirstStart(ILogger logger, string instancePath);
+
+    [LoggerMessage(EventId = 4, EventName = "audit_chain_continued", Level = LogLevel.Warning,
+        Message = "{LogPath} holds no complete line: continuing the chain from the last entry of {PreviousFile} "
+            + "(AUD-7, AUD-12)")]
+    private static partial void LogContinuedFromPrevious(ILogger logger, string logPath, string previousFile);
+
+    [LoggerMessage(EventId = 5, EventName = "audit_ready_again", Level = LogLevel.Information,
+        Message = "ready again: the audit folder is writable and the chain is open (AUD-9)")]
+    private static partial void LogReadyAgain(ILogger logger);
+
+    [LoggerMessage(EventId = 6, EventName = "audit_partial_line_moved", Level = LogLevel.Warning,
+        Message = "moved a partly written last line of {LogPath} ({PartialBytes} bytes) to {PartialFile} (AUD-12)")]
+    private static partial void LogPartialLineMoved(
+        ILogger logger, string logPath, long partialBytes, string partialFile);
+
+    [LoggerMessage(EventId = 7, EventName = "audit_rotated", Level = LogLevel.Information,
+        Message = "started {LogPath}: {PreviousFile} reached the rotation size (AUD-7)")]
+    private static partial void LogRotated(ILogger logger, string logPath, string previousFile);
+
+    [LoggerMessage(EventId = 8, EventName = "audit_sync_before_close_failed", Level = LogLevel.Error,
+        Message = "cannot force {LogPath} to disk before closing it (AUD-10): {Problem}")]
+    private static partial void LogSyncBeforeCloseFailed(ILogger logger, string logPath, string problem);
+
+    [LoggerMessage(EventId = 9, EventName = "audit_folder_sync_failed", Level = LogLevel.Warning,
+        Message = "cannot force the folder {Folder} to disk ({Problem}): a file created or cut there may not survive "
+            + "a power loss; logged only once")]
+    private static partial void LogFolderSyncFailed(ILogger logger, string folder, string problem);
+
+    [LoggerMessage(EventId = 10, EventName = "audit_queue_full", Level = LogLevel.Warning,
+        Message = "not ready: the audit queue is full ({Capacity} entries); appends are refused until there is room "
+            + "(AUD-9)")]
+    private static partial void LogQueueFull(ILogger logger, int capacity);
+
+    [LoggerMessage(EventId = 11, EventName = "audit_queue_below_half", Level = LogLevel.Information,
+        Message = "the audit queue is below half full again (AUD-9)")]
+    private static partial void LogQueueBelowHalf(ILogger logger);
+
+    [LoggerMessage(EventId = 12, EventName = "audit_faulted", Level = LogLevel.Error,
+        Message = "not ready: {Reason}; trying again every {Seconds} s (AUD-9)")]
+    private static partial void LogFaulted(ILogger logger, string reason, double seconds);
+
+    [LoggerMessage(EventId = 13, EventName = "audit_still_faulted", Level = LogLevel.Error,
+        Message = "still not ready: {Reason}")]
+    private static partial void LogStillFaulted(ILogger logger, string reason);
+
+    [LoggerMessage(EventId = 14, EventName = "audit_failed", Level = LogLevel.Error, Message = "not ready: {Reason}")]
+    private static partial void LogFailed(ILogger logger, string reason);
+
+    [LoggerMessage(EventId = 15, EventName = "audit_close_failed", Level = LogLevel.Warning,
+        Message = "cannot close {LogPath}: {Problem}")]
+    private static partial void LogCloseFailed(ILogger logger, string logPath, string problem);
+
+    [LoggerMessage(EventId = 16, EventName = "audit_stop_wait_ended", Level = LogLevel.Warning,
+        Message = "stopped waiting for the audit writer after {Seconds} s: a write to {LogPath} has not ended; the "
+            + "files are closed if it does")]
+    private static partial void LogStopWaitEnded(ILogger logger, double seconds, string logPath);
 
     private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
 

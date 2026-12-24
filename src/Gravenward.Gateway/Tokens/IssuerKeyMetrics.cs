@@ -1,13 +1,14 @@
 using System.Diagnostics.Metrics;
+using Gravenward.Gateway.Telemetry;
 
 namespace Gravenward.Gateway.Tokens;
 
-/// <summary>TEL-2 issuer key refresh failures. Export is T16.</summary>
+/// <summary>TEL-2 issuer key refresh failures, by the issuer's policy name, on the gateway's meter.</summary>
 internal sealed class IssuerKeyMetrics
 {
-    public const string MeterName = "Gravenward.Gateway";
+    public const string MeterName = GatewayTelemetry.Name;
     public const string RefreshFailuresName = "gravenward.issuer.key_refresh.failures";
-    public const string IssuerTag = "issuer";
+    public const string IssuerTag = GatewayTelemetry.IssuerAttribute;
 
     private readonly Counter<long> _refreshFailures;
 

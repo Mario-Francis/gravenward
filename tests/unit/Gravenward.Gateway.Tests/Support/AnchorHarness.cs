@@ -1,9 +1,9 @@
 using System.Diagnostics.Metrics;
-using System.Globalization;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Writing;
 using Gravenward.Gateway.Anchoring;
 using ControlledStream = Gravenward.Audit.Tests.Support.ControlledStream;
+using TestLog = Gravenward.Audit.Tests.Support.TestLog;
 using TimerTime = Gravenward.Audit.Tests.Support.FakeTime;
 
 namespace Gravenward.Gateway.Tests.Support;
@@ -34,7 +34,7 @@ internal sealed class AnchorHarness : IAsyncDisposable
             GatewayStart = new AuditGatewayStart(
                 "1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", PolicyHash, allowHttpIssuers: false),
             TimeProvider = writerTime,
-            Log = Log,
+            Logger = Log,
             OpenLog = controlledLog ? (path => LogFile = new ControlledStream(path)) : null,
 
             // A failed write is tried again soon, for the tests that fail one.
@@ -48,7 +48,7 @@ internal sealed class AnchorHarness : IAsyncDisposable
     public TempAuditFolder Audit { get; } = new();
 
     /// <summary>The operating log of the writer and the anchor service.</summary>
-    public StringWriter Log { get; } = new(CultureInfo.InvariantCulture);
+    public TestLog Log { get; } = new();
 
     public TimerTime AnchorTime { get; } = new();
 

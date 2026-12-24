@@ -1,4 +1,6 @@
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Gravenward.Audit.Tests.Support;
 
@@ -16,7 +18,7 @@ internal static class TestWriters
     public static AuditWriterOptions Options(
         string folder,
         TimeProvider? time = null,
-        TextWriter? log = null,
+        ILogger? log = null,
         bool allowHttpIssuers = false,
         int queueCapacity = AuditWriter.QueueCapacity,
         Func<string, Stream>? openLog = null,
@@ -27,12 +29,13 @@ internal static class TestWriters
         TimeSpan? writeCheckInterval = null,
         TimeSpan? stopTimeout = null,
         Action<string>? checkWritable = null,
-        Func<string, string?>? syncFolder = null) => new()
+        Func<string, string?>? syncFolder = null,
+        IAuditWriterMetrics? metrics = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
             TimeProvider = time ?? new ManualTime(),
-            Log = log ?? TextWriter.Null,
+            Logger = log ?? NullLogger.Instance,
             QueueCapacity = queueCapacity,
             LockRetryInterval = TimeSpan.FromMilliseconds(20),
             OpenLog = openLog,
@@ -44,6 +47,7 @@ internal static class TestWriters
             StopTimeout = stopTimeout ?? AuditWriter.DefaultStopTimeout,
             CheckWritable = checkWritable,
             SyncFolder = syncFolder,
+            Metrics = metrics,
         };
 
     /// <summary>

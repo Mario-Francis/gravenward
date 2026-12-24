@@ -307,7 +307,7 @@ public sealed class AuditWriterFolderTests : IDisposable
 
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), result);
         var line = Assert.Single(_log.Lines);
-        Assert.Equal($"gravenward: audit: not ready: {writer.State.Reason}", line);
+        Assert.Equal($"not ready: {writer.State.Reason}", line);
     }
 
     [Fact]

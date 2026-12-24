@@ -33,18 +33,30 @@ internal sealed class RequestOutcome
     /// <summary>The older system's status code, once its response headers arrived.</summary>
     public required int? UpstreamStatus { get; init; }
 
+    /// <summary>
+    /// <c>allow</c> or <c>deny</c>, as the request's decision entry has it: <c>allow</c> only when the allow was
+    /// handed to the writer. An allow the writer refused, answered 503 <c>audit_unavailable</c>, has no decision entry,
+    /// and is a <c>deny</c> here, as the gateway refused it (AUD-9).
+    /// </summary>
+    public required string AuditDecision { get; init; }
+
+    /// <summary>The issuer's name in the policy file, once a token selected one (IDN-11).</summary>
+    public string? Issuer { get; init; }
+
+    /// <summary>
+    /// The status code sent to the caller; null when no response was sent, as the connection was closed, or when the
+    /// gateway aborted a response that had started, as the older system's status was then not the answer.
+    /// </summary>
+    public int? ResponseStatus { get; init; }
+
     public required TimeSpan Duration { get; init; }
 }
 
-/// <summary>Receives every <see cref="RequestOutcome"/>. The default drops them.</summary>
+/// <summary>
+/// Receives every <see cref="RequestOutcome"/>, after the response has ended. Every one registered is called, the
+/// metrics' own (<see cref="Telemetry.TelemetryOutcomeSink"/>) among them; one that throws is skipped.
+/// </summary>
 internal interface IRequestOutcomeSink
 {
     void Record(RequestOutcome outcome);
-}
-
-internal sealed class NoRequestOutcomes : IRequestOutcomeSink
-{
-    public void Record(RequestOutcome outcome)
-    {
-    }
 }

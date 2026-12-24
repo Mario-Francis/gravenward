@@ -1,9 +1,9 @@
 using Gravenward.Audit.Writing;
 using Gravenward.Core;
+using Gravenward.Gateway.Telemetry;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
-using OpenTelemetry.Resources;
 
 namespace Gravenward.Gateway.Anchoring;
 
@@ -52,8 +52,6 @@ internal sealed class AnchorExport : IDisposable
 
     public static readonly EventId EventId = new(1, EventName);
 
-    private const string _logsPath = "v1/logs";
-
     private readonly ILoggerFactory _factory;
     private readonly ILogger _logger;
     private readonly BatchLogRecordExportProcessor _processor;
@@ -84,8 +82,7 @@ internal sealed class AnchorExport : IDisposable
             logging.SetMinimumLevel(LogLevel.Information);
             logging.AddOpenTelemetry(options =>
             {
-                options.SetResourceBuilder(
-                    ResourceBuilder.CreateDefault().AddService(ServiceName, serviceVersion: BuildInfo.Version));
+                options.SetResourceBuilder(TelemetryExport.Resource());
                 options.AddProcessor(processor);
                 options.AddProcessor(holder);
             });
@@ -94,39 +91,15 @@ internal sealed class AnchorExport : IDisposable
     }
 
     /// <summary>
-    /// The OTLP exporter for <paramref name="endpoint"/>, <c>OTEL_EXPORTER_OTLP_ENDPOINT</c>. The exporter's other
-    /// standard variables (headers, timeout, compression) are read by the SDK from the environment as usual.
+    /// The OTLP exporter for <paramref name="endpoint"/>, <c>OTEL_EXPORTER_OTLP_ENDPOINT</c>, at the logs path as the
+    /// operating logs are (<see cref="OtlpEndpoints"/>). The exporter's other standard variables (headers, timeout,
+    /// compression) are read by the SDK from the environment as usual.
     /// </summary>
     public static AnchorExport CreateOtlp(Uri endpoint, OtlpExportProtocol? protocol, AnchorMetrics metrics)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
-        var options = new OtlpExporterOptions();
-        if (protocol is { } chosen)
-        {
-            options.Protocol = chosen;
-        }
-
-        options.Endpoint = LogsEndpoint(endpoint, options.Protocol);
+        var options = OtlpEndpoints.Options(endpoint, protocol, OtlpSignal.Logs);
         return new AnchorExport(new OtlpLogExporter(options), metrics);
-    }
-
-    /// <summary>
-    /// The OpenTelemetry specification makes <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> a base URL, to which OTLP/HTTP adds the
-    /// signal's path. The SDK adds it only to an endpoint it read itself, not to one set in its options, so it is added
-    /// here; gRPC takes the base URL as it is.
-    /// </summary>
-    internal static Uri LogsEndpoint(Uri endpoint, OtlpExportProtocol protocol)
-    {
-        ArgumentNullException.ThrowIfNull(endpoint);
-        if (protocol != OtlpExportProtocol.HttpProtobuf)
-        {
-            return endpoint;
-        }
-
-        var builder = new UriBuilder(endpoint);
-        var path = builder.Path.TrimEnd('/');
-        builder.Path = path.EndsWith("/" + _logsPath, StringComparison.Ordinal) ? path : path + "/" + _logsPath;
-        return builder.Uri;
     }
 
     /// <summary>Records handed to the processor whose export has not ended.</summary>

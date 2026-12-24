@@ -1,4 +1,3 @@
-using System.Globalization;
 using Gravenward.Audit.Writing;
 using Gravenward.Gateway.Auditing;
 
@@ -13,15 +12,16 @@ namespace Gravenward.Gateway.Anchoring;
 /// the newest entry again.
 /// When nothing but the last anchor's own entry has been written since, an interval emits the last anchor again,
 /// without a new entry (ANC-5). The final anchor, at a stop, is <see cref="FinishAsync"/>, which the audit stop calls
-/// once <c>gateway_stop</c> is on disk (OPS-3). Without an export (<c>OTEL_EXPORTER_OTLP_ENDPOINT</c> not set) it only
-/// logs that anchoring is off.
+/// once <c>gateway_stop</c> is on disk (OPS-3). Without an export (<c>OTEL_EXPORTER_OTLP_ENDPOINT</c> not set, or
+/// <c>OTEL_SDK_DISABLED=true</c>) it only logs that anchoring is off.
 /// </summary>
-internal sealed class AnchorService : BackgroundService
+internal sealed partial class AnchorService : BackgroundService
 {
     /// <summary>ANC-1, Should: an anchor once this many entries have been synced since the last one.</summary>
     public const long EntriesPerAnchor = 10_000;
 
-    public const string AnchoringOffWarning = "anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)";
+    /// <summary>Why there is no export, when none is given: the endpoint is not set.</summary>
+    public const string DefaultOffCause = $"{GatewaySettings.OtlpEndpointVariable} is not set";
 
     /// <summary>
     /// How often the service looks at the writer: as often as the writer syncs (AUD-10), so the 10,000-entry anchor is
@@ -29,13 +29,11 @@ internal sealed class AnchorService : BackgroundService
     /// </summary>
     internal static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
 
-    private const string _logPrefix = "gravenward: anchor: ";
-    private const string _offPrefix = "gravenward: warning: ";
-
     private readonly AuditWriter _writer;
     private readonly AnchorExport? _export;
     private readonly TimeProvider _time;
-    private readonly TextWriter _log;
+    private readonly ILogger _logger;
+    private readonly string _offCause;
     private readonly Lock _gate = new();
 
     // Under _gate: the last new anchor emitted; when an anchor was last emitted or dropped (null before the first
@@ -56,17 +54,28 @@ internal sealed class AnchorService : BackgroundService
     private int _disposed;
 
     /// <param name="export">Null when anchoring is off.</param>
-    public AnchorService(AuditWriter writer, AnchorExport? export, TimeSpan interval, TimeProvider time, TextWriter log)
+    /// <param name="offCause">
+    /// Why anchoring is off, for its warning (<see cref="GatewaySettings.ExportOffCause"/>); never the endpoint.
+    /// </param>
+    public AnchorService(
+        AuditWriter writer,
+        AnchorExport? export,
+        TimeSpan interval,
+        TimeProvider time,
+        ILogger logger,
+        string offCause = DefaultOffCause)
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
         ArgumentNullException.ThrowIfNull(time);
-        ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentException.ThrowIfNullOrEmpty(offCause);
         _writer = writer;
         _export = export;
         Interval = interval;
         _time = time;
-        _log = log;
+        _logger = logger;
+        _offCause = offCause;
     }
 
     /// <summary>ANC-1: <c>GRAVENWARD_ANCHOR_INTERVAL_S</c>.</summary>
@@ -76,7 +85,7 @@ internal sealed class AnchorService : BackgroundService
     {
         if (_export is null)
         {
-            Log(AnchoringOffWarning, prefix: _offPrefix);
+            LogAnchoringOff(_logger, _offCause);
         }
 
         return base.StartAsync(cancellationToken);
@@ -111,10 +120,7 @@ internal sealed class AnchorService : BackgroundService
         // Shutdown blocks its thread until the export ends or the time is up, so it runs off the caller's.
         if (!await Task.Run(() => export.Shutdown(AnchorExport.FlushTimeout)))
         {
-            Log(string.Create(
-                CultureInfo.InvariantCulture,
-                $"the last anchors may not have been exported within {AnchorExport.FlushTimeout.TotalSeconds} s "
-                + $"of the stop (ANC-5)"));
+            LogFinalExportUnfinished(_logger, AnchorExport.FlushTimeout.TotalSeconds);
         }
     }
 
@@ -155,7 +161,10 @@ internal sealed class AnchorService : BackgroundService
                     if (!_tickFailureLogged)
                     {
                         _tickFailureLogged = true;
-                        Log($"an anchor could not be made: {ex.GetType().Name}");
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            LogTickFailed(_logger, ex.GetType().Name);
+                        }
                     }
                 }
             }
@@ -283,7 +292,7 @@ internal sealed class AnchorService : BackgroundService
         else if (!_dropLogged)
         {
             _dropLogged = true;
-            Log("an anchor was dropped: the export queue is full or the export has stopped (ANC-5)");
+            LogAnchorDropped(_logger);
         }
     }
 
@@ -330,23 +339,29 @@ internal sealed class AnchorService : BackgroundService
             else if (!_appendFailureLogged && result.Status != AuditAppendStatus.Stopped)
             {
                 _appendFailureLogged = true;
-                Log(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"anchor_emitted for seq {anchor.Seq} was not written ({result.Status}); the anchor was emitted, "
-                    + $"and the entry is tried again (ANC-4)"));
+                LogRecordNotWritten(_logger, anchor.Seq, result.Status);
             }
         }
     }
 
-    private void Log(string message, string prefix = _logPrefix)
-    {
-        try
-        {
-            _log.WriteLine(prefix + message);
-        }
-        catch (Exception)
-        {
-            // Logging never stops anchoring.
-        }
-    }
+    [LoggerMessage(EventId = 1, EventName = "anchoring_off", Level = LogLevel.Warning,
+        Message = "anchoring is off: {Cause} (ANC-3)")]
+    private static partial void LogAnchoringOff(ILogger logger, string cause);
+
+    [LoggerMessage(EventId = 2, EventName = "anchor_final_export_unfinished", Level = LogLevel.Warning,
+        Message = "the last anchors may not have been exported within {Seconds} s of the stop (ANC-5)")]
+    private static partial void LogFinalExportUnfinished(ILogger logger, double seconds);
+
+    [LoggerMessage(EventId = 3, EventName = "anchor_failed", Level = LogLevel.Warning,
+        Message = "an anchor could not be made: {Problem}")]
+    private static partial void LogTickFailed(ILogger logger, string problem);
+
+    [LoggerMessage(EventId = 4, EventName = "anchor_dropped", Level = LogLevel.Warning,
+        Message = "an anchor was dropped: the export queue is full or the export has stopped (ANC-5)")]
+    private static partial void LogAnchorDropped(ILogger logger);
+
+    [LoggerMessage(EventId = 5, EventName = "anchor_emitted_not_written", Level = LogLevel.Warning,
+        Message = "anchor_emitted for seq {Seq} was not written ({Status}); the anchor was emitted, and the entry is "
+            + "tried again (ANC-4)")]
+    private static partial void LogRecordNotWritten(ILogger logger, long seq, AuditAppendStatus status);
 }

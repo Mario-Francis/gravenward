@@ -18,6 +18,7 @@ internal static class TokenServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(settings);
 
+        services.AddLogging();
         services.AddMetrics();
         services.TryAddSingleton(settings);
         services.TryAddSingleton(TimeProvider.System);
@@ -36,7 +37,8 @@ internal static class TokenServiceCollectionExtensions
         services.AddHostedService(provider => new IssuerKeyLoader(
             provider.GetRequiredService<IssuerRegistry>(),
             provider.GetRequiredService<IHostApplicationLifetime>(),
-            provider.GetRequiredService<TimeProvider>()));
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<IssuerKeyLoader>>()));
 
         var authentication = services.AddAuthentication();
         services.Replace(ServiceDescriptor.Singleton<IAuthenticationSchemeProvider, NoDefaultSchemeProvider>());

@@ -1,5 +1,6 @@
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Gateway.Tokens;
+using Microsoft.Extensions.Logging;
 
 namespace Gravenward.Gateway.Tests.Tokens;
 
@@ -150,6 +151,8 @@ public sealed class IssuerSelectionTests : IDisposable
 
         Assert.True(gateway.Lifetime.StopRequested);
         Assert.Equal(1, gateway.ExitCode);
-        Assert.Equal("gravenward: issuers 'a' and 'b' have the same discovery issuer value" + Environment.NewLine, gateway.Error.ToString());
+        var conflict = Assert.Single(gateway.Error.Records);
+        Assert.Equal(LogLevel.Critical, conflict.Level);
+        Assert.Equal("issuers 'a' and 'b' have the same discovery issuer value", conflict.Message);
     }
 }
