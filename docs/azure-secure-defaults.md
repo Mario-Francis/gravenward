@@ -20,22 +20,22 @@ Paths are under `properties` of the resource named, in `deploy/azure/modules/`.
 | The health port 8081 is not exposed (OPS-2) | No `configuration.ingress.additionalPortMappings` and no `exposedPort`; the probes reach 8081 inside the environment | CI |
 | Optional IP allow list | `configuration.ingress.ipSecurityRestrictions`, from the `ipAllowList` parameter (all `Allow`; empty means any address) | Doc |
 | `GRAVENWARD_ALLOW_HTTP_ISSUERS` is never set (IDN-12) | Not in `template.containers[].env`, nor anywhere in the template or the examples | CI |
-| Trusted proxies set to the environment's ingress range (RTE-6) | `GRAVENWARD_TRUSTED_PROXIES` in `template.containers[].env`: the infrastructure subnet's range, read from the subnet when you bring one | CI (set), TST-7 (`source_ip` correct) |
+| Trusted proxies set to the environment's ingress range (RTE-6) | `GRAVENWARD_TRUSTED_PROXIES` in `template.containers[].env`: the infrastructure subnet's range, read from the subnet when you bring one | CI (the value is the gateway module's `trustedProxies`, which is the network module's `subnetCidrs` output, the subnet's range), TST-7 (`source_ip` correct) |
 | Non-root user 1654 | The image (`USER 1654:1654`); the audit mount gives the share to that user: `template.volumes[].mountOptions` `uid=1654,gid=1654,dir_mode=0750,file_mode=0640`, never `nobrl` or `nostrictsync` | CI (mount options); the image is checked by the CI `docker` job |
 | Read-only root file system | **Gap**: Container Apps offers no read-only root file system. The image runs with one (NFR-5), which the CI `docker` job proves with `docker run --read-only`; on Azure the root file system is writable but the gateway writes only to the audit folder | Doc, CI (`docker` job) |
-| Image by digest | The `image` parameter must contain `@sha256:`, or `fail()` stops the deployment (main.bicep, `checkedImage`) | CI (the check is in the template; both examples pin a digest) |
+| Image by digest, from a public registry | The `image` parameter must hold exactly one `@sha256:` followed by 64 lowercase hex digits, not all zeros, or `fail()` stops the deployment (main.bicep, `checkedImage`). No `configuration.registries`: v1 pulls from a public registry only, with no registry sign-in | CI (the `fail()` conditions are in the compiled template; both examples carry the all-zero placeholder, which they refuse) |
 | One writer on the audit chain (DEP-2) | `configuration.activeRevisionsMode: Single`, `template.scale.minReplicas` and `maxReplicas` 1, no scale rules, `template.terminationGracePeriodSeconds: 60` | CI |
 | Policy and CA file as secrets, not in the image or a share | `configuration.secrets` `policy-yaml` and `upstream-ca-pem`, mounted by a `Secret` volume at `/etc/gravenward` | CI (mount), TST-7 (file mode) |
-| The older system's URL is set and fully substituted (DEP-4) | `upstreamUrl` replaces `{{upstream_url}}` in `policyYaml`; `fail()` stops the deployment when it is empty or a placeholder is left (main.bicep, `checkedPolicy`) | CI |
+| The older system's URL is set and fully substituted (DEP-4) | `upstreamUrl` replaces `{{upstream_url}}` in `policyYaml`; `fail()` stops the deployment when it is empty, does not start with `https://` or `http://`, holds a character a URL does not allow (a quote, a space, a line break), or a placeholder is left (main.bicep, `checkedPolicy`) | CI |
 
 ## Environment (`environment.bicep`, `Microsoft.App/managedEnvironments`)
 
 | Default | Template property | Checked |
 |---|---|---|
-| In a virtual network, the infrastructure subnet delegated to `Microsoft.App/environments` with the `Microsoft.Storage` and `Microsoft.KeyVault` service endpoints | `vnetConfiguration.infrastructureSubnetId`; `network.bicep` | Doc (a subnet you bring must meet this; the vault's network rule, with `ignoreMissingVnetServiceEndpoint: false`, fails the deployment without its endpoint) |
+| In a virtual network, the infrastructure subnet (at least a /27) delegated to `Microsoft.App/environments` with the `Microsoft.Storage` and `Microsoft.KeyVault` service endpoints | `vnetConfiguration.infrastructureSubnetId`; `network.bicep` | CI (a new subnet of /28 or smaller and a malformed subnet ID meet `fail()`), Doc (a subnet you bring must meet this, and a network security group on it must allow outbound TCP 445 to Azure Files; the vault's network rule, with `ignoreMissingVnetServiceEndpoint: false`, fails the deployment without its endpoint) |
 | Traffic between replicas encrypted | `peerTrafficConfiguration.encryption.enabled: true` | CI |
 | Diagnostic logs on (console and system logs) | `appLogsConfiguration.destination: azure-monitor` and a diagnostic setting with `categoryGroup: allLogs` to the workspace | CI (destination), Doc |
-| Audit share mounted with the account key, which is never a parameter or an output | `Microsoft.App/managedEnvironments/storages` `azureFile.accountKey: listKeys()`; `accessMode: ReadWrite` | CI |
+| Audit share mounted with the account key, which is never a parameter or an output | `Microsoft.App/managedEnvironments/storages` `azureFile.accountKey: listKeys().keys[storageKeyIndex]`; `accessMode: ReadWrite` | CI (the key expression, and no output of any template, nested ones too, holds `listKeys()`) |
 
 ## Storage (`storage.bicep`)
 
@@ -46,7 +46,7 @@ Paths are under `properties` of the resource named, in `deploy/azure/modules/`.
 | No public blob access | `allowBlobPublicAccess: false` | CI |
 | No cross-tenant replication | `allowCrossTenantReplication: false` | CI |
 | No local users (SFTP) | `isLocalUserEnabled: false`, `isSftpEnabled: false` | CI (`isLocalUserEnabled`) |
-| Only the infrastructure subnet reaches the account | `networkAcls.defaultAction: Deny`, `bypass: None`, one `virtualNetworkRules` entry | CI |
+| Only the infrastructure subnet reaches the account | `networkAcls.defaultAction: Deny`, `bypass: None`, no `ipRules`, exactly one `virtualNetworkRules` entry, for the network module's subnet | CI |
 | SMB 3 only | `fileServices` `protocolSettings.smb.versions: SMB3.0;SMB3.1.1` | CI, TST-7 (3.1.1 negotiated) |
 | SMB channel encryption with AES-GCM only | `protocolSettings.smb.channelEncryption: AES-128-GCM;AES-256-GCM` | CI, TST-7 (GCM negotiated) |
 | SMB share, not NFS | `shares` `enabledProtocols: SMB`; the app volume is `storageType: AzureFile` | CI |
@@ -64,7 +64,7 @@ v1 keeps no secrets in it (OPS-4); it is there for future use (DEP-1).
 | The gateway's identity may read secrets, nothing more | One user-assigned identity with the built-in role Key Vault Secrets User on the vault | Doc |
 | Soft delete, 90 days | `enableSoftDelete: true`, `softDeleteRetentionInDays: 90` | CI |
 | Purge protection | `enablePurgeProtection`, from the required `enableKeyVaultPurgeProtection` parameter (its default is a decision pending; false leaves the property out, as the service accepts only true) | CI (the parameter has no default) |
-| Only the infrastructure subnet reaches the vault | `networkAcls.defaultAction: Deny`, `bypass: None`, one `virtualNetworkRules` entry | CI |
+| Only the infrastructure subnet reaches the vault | `networkAcls.defaultAction: Deny`, `bypass: None`, no `ipRules`, exactly one `virtualNetworkRules` entry, for the network module's subnet | CI |
 | Every operation logged | Diagnostic setting `AuditEvent` | Doc |
 
 ## Monitoring (`monitoring.bicep`)
@@ -77,9 +77,10 @@ v1 keeps no secrets in it (OPS-4); it is there for future use (DEP-1).
 
 ## Exceptions
 
-- **Storage shared key.** `allowSharedKeyAccess` stays on: Container Apps mounts the share with the account key
-  (`managedEnvironments/storages`), read with `listKeys()` during the deployment. Rotation is in
-  `deploy/azure/README.md`.
+- **Storage shared key.** `allowSharedKeyAccess` stays on: mounting the share with the account key is the exception
+  DEP-3 chose for v1. The environment's storage (`managedEnvironments/storages`) gets the key from `listKeys()`
+  during the deployment (`storageKeyIndex` picks key1 or key2). Container Apps also offers identity-based SMB mounts,
+  which v1 does not use. Rotation is in `deploy/azure/README.md`.
 - **Application Insights local authentication.** `DisableLocalAuth: false`: the managed OpenTelemetry agent sends with
   the connection string, which only local authentication accepts.
 - **Preview API version for diagnostic settings.** Every resource uses its newest stable API version except

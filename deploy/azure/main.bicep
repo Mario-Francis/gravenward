@@ -12,14 +12,14 @@ import { ipAllowRule } from 'modules/gateway.bicep'
 // ---------------------------------------------------------------------------------------------------------------------
 // Gateway
 
-@description('Gateway image by digest, for example myregistry.azurecr.io/gravenward:1.0.0@sha256:<64 hex digits>. A tag alone is refused.')
+@description('Gateway image by digest, from a public registry (the template configures no registry sign-in), for example ghcr.io/mario-francis/gravenward:1.0.0@sha256:<64 lowercase hex digits>. A tag alone, a malformed digest and the all-zero placeholder digest of the examples are refused.')
 param image string
 
 @description('The policy file (section 6). Every {{upstream_url}} in it is replaced by upstreamUrl. Mounted as /etc/gravenward/policy.yaml.')
 @secure()
 param policyYaml string
 
-@description('URL of the older system (DEP-4), public or on a private network the environment can reach. Replaces {{upstream_url}} in policyYaml.')
+@description('URL of the older system (DEP-4), public or on a private network the environment can reach: https:// or http://, then only the characters a URL allows (no quote, space or line break). Replaces {{upstream_url}} in policyYaml.')
 @minLength(1)
 param upstreamUrl string
 
@@ -39,13 +39,13 @@ param memory string = '4Gi'
 // ---------------------------------------------------------------------------------------------------------------------
 // Network
 
-@description('Resource ID of an existing infrastructure subnet: at least a /27, delegated to Microsoft.App/environments, with the Microsoft.Storage and Microsoft.KeyVault service endpoints. Empty: a new virtual network is made.')
+@description('Resource ID of an existing infrastructure subnet: at least a /27 (/27 or a larger range such as /26), delegated to Microsoft.App/environments, with the Microsoft.Storage and Microsoft.KeyVault service endpoints; a network security group on it must allow outbound TCP 445 (SMB) to Azure Files. The template does not check the range or the rules of a subnet you bring. Empty: a new virtual network is made.')
 param infrastructureSubnetId string = ''
 
 @description('Address space of the new virtual network. Not used with infrastructureSubnetId.')
 param vnetAddressPrefix string = '10.0.0.0/24'
 
-@description('Address range of the new infrastructure subnet, at least a /27. Not used with infrastructureSubnetId.')
+@description('Address range of the new infrastructure subnet, at least a /27 (a /28 or smaller is refused). Not used with infrastructureSubnetId.')
 param subnetAddressPrefix string = '10.0.0.0/27'
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -59,10 +59,10 @@ param existingWorkspaceId string = ''
 @maxValue(730)
 param logRetentionDays int = 90
 
-@description('OTLP endpoint (gRPC, TLS) for the gateway\'s metrics, which Application Insights does not take from the managed agent. Empty: metrics are not exported.')
+@description('OTLP endpoint (gRPC, TLS) for the gateway\'s metrics, which Application Insights does not take from the managed agent. Empty: metrics are not exported. Set: otlpMetricsHeaders must not be empty.')
 param otlpMetricsEndpoint string = ''
 
-@description('Headers for otlpMetricsEndpoint, as an object of names and values.')
+@description('Headers for otlpMetricsEndpoint, as an object of names and values, for example the endpoint\'s API key. Required (not empty) when otlpMetricsEndpoint is set.')
 @secure()
 param otlpMetricsHeaders { *: string } = {}
 
@@ -86,6 +86,13 @@ param storageSkuName string = 'Standard_LRS'
 
 @description('Size limit of the audit share in GiB. Not set: the platform default.')
 param auditShareQuotaGiB int?
+
+@description('Which of the storage account\'s two keys the environment mounts the share with: 0 (key1) or 1 (key2). Switch it to rotate keys (README.md, Operations).')
+@allowed([
+  0
+  1
+])
+param storageKeyIndex int = 0
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Names
@@ -126,17 +133,43 @@ var names = {
 // and fail() ends the deployment with the message. (Whether ARM evaluates them before it creates the first resource
 // is a TST-7 check.)
 
-@description('The image, pinned by digest (DEP-3); CI checks the same on the example parameter files.')
-var checkedImage = contains(image, '@sha256:') ? image : fail('image must name a digest (...@sha256:<digest>), not only a tag')
+@description('The parts of image around @sha256:; a pinned image has exactly two, the digest last.')
+var imageParts = split(image, '@sha256:')
+@description('The digest of image, the text after @sha256: (the whole image when it has none, which the checks then refuse).')
+var imageDigest = last(imageParts)
+@description('What is left of the digest once every lowercase hex digit is taken out: empty for a well-formed digest.')
+var imageDigestRest = reduce(
+  ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'],
+  imageDigest,
+  (rest, digit) => replace(rest, digit, '')
+)
+@description('The image, pinned by digest (DEP-3): one @sha256: followed by exactly 64 lowercase hex digits, not all zeros (the placeholder of the examples).')
+var checkedImage = length(imageParts) != 2
+  ? fail('image must name one digest (...@sha256:<64 lowercase hex digits>), not only a tag')
+  : length(imageDigest) != 64 || !empty(imageDigestRest)
+      ? fail('image digest must be exactly 64 lowercase hex digits after @sha256:')
+      : empty(replace(imageDigest, '0', ''))
+          ? fail('image digest is the all-zero placeholder of the examples; put in the digest of the image you deploy')
+          : image
 
 @description('DEP-4: the policy with the older system\'s URL in place of every {{upstream_url}}.')
 var resolvedPolicy = replace(policyYaml, '{{upstream_url}}', upstreamUrl)
-@description('The policy, once upstreamUrl is known not to be empty and no placeholder is left.')
+@description('The characters upstreamUrl may hold (RFC 3986): no quote, which would end the policy\'s single-quoted scalar, and no space, line break or other character that a URL does not allow.')
+var urlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!\$&()*+,;=%'
+@description('The characters of urlAlphabet, one by one.')
+var urlCharacters = map(range(0, length(urlAlphabet)), index => substring(urlAlphabet, index, 1))
+@description('What is left of upstreamUrl once every allowed character is taken out: empty for a URL the policy can hold.')
+var upstreamUrlRest = reduce(urlCharacters, upstreamUrl, (rest, character) => replace(rest, character, ''))
+@description('The policy, once upstreamUrl is known to be an http or https URL with only allowed characters and no placeholder is left.')
 var checkedPolicy = empty(trim(upstreamUrl))
   ? fail('upstreamUrl must not be empty')
-  : contains(resolvedPolicy, '{{upstream_url}}')
-      ? fail('policyYaml still holds {{upstream_url}} after the substitution')
-      : resolvedPolicy
+  : !startsWith(upstreamUrl, 'https://') && !startsWith(upstreamUrl, 'http://')
+      ? fail('upstreamUrl must start with https:// or http://')
+      : !empty(upstreamUrlRest)
+          ? fail('upstreamUrl holds a character a URL does not allow (such as a quote, a space or a line break)')
+          : contains(resolvedPolicy, '{{upstream_url}}')
+              ? fail('policyYaml still holds {{upstream_url}} after the substitution')
+              : resolvedPolicy
 
 @description('The CA file, if any, once it holds a certificate: anything else, such as the example placeholder, would leave the gateway unable to start.')
 var checkedCaPem = empty(upstreamCaPem) || contains(upstreamCaPem, '-----BEGIN CERTIFICATE-----')
@@ -147,12 +180,28 @@ var checkedCaPem = empty(upstreamCaPem) || contains(upstreamCaPem, '-----BEGIN C
 var subnetIdParts = split(infrastructureSubnetId, '/')
 @description('Whether infrastructureSubnetId has the shape of a subnet ID.')
 var subnetIdShaped = length(subnetIdParts) == 11
-  ? toLower('${subnetIdParts[5]}/${subnetIdParts[6]}/${subnetIdParts[7]}/${subnetIdParts[9]}') == 'providers/microsoft.network/virtualnetworks/subnets'
+  ? toLower('${subnetIdParts[0]}/${subnetIdParts[1]}/${subnetIdParts[3]}/${subnetIdParts[5]}/${subnetIdParts[6]}/${subnetIdParts[7]}/${subnetIdParts[9]}') == '/subscriptions/resourcegroups/providers/microsoft.network/virtualnetworks/subnets'
   : false
 @description('infrastructureSubnetId, once it is empty or shaped like a subnet ID.')
 var checkedSubnetId = empty(infrastructureSubnetId) || subnetIdShaped
   ? infrastructureSubnetId
-  : fail('infrastructureSubnetId must be a subnet resource ID (/subscriptions/.../virtualNetworks/<vnet>/subnets/<subnet>)')
+  : fail('infrastructureSubnetId must be a subnet resource ID (/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet>)')
+
+@description('The parts of subnetAddressPrefix around the slash: the address and the prefix length.')
+var subnetPrefixParts = split(subnetAddressPrefix, '/')
+@description('subnetAddressPrefix for a new subnet, once it is a CIDR range of at least a /27 (a workload profiles environment needs one). Not checked when you bring the subnet.')
+var checkedSubnetPrefix = !empty(infrastructureSubnetId)
+  ? subnetAddressPrefix
+  : length(subnetPrefixParts) != 2
+      ? fail('subnetAddressPrefix must be a CIDR range such as 10.0.0.0/27')
+      : int(subnetPrefixParts[1]) > 27
+          ? fail('subnetAddressPrefix must be at least a /27; a /28 or smaller is too small for the environment')
+          : subnetAddressPrefix
+
+@description('otlpMetricsEndpoint, once its headers are known not to be empty when it is set.')
+var checkedOtlpMetricsEndpoint = empty(otlpMetricsEndpoint) || !empty(otlpMetricsHeaders)
+  ? otlpMetricsEndpoint
+  : fail('otlpMetricsHeaders must not be empty when otlpMetricsEndpoint is set')
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Resources
@@ -162,7 +211,7 @@ module network 'modules/network.bicep' = {
     location: location
     vnetName: names.vnet
     vnetAddressPrefix: vnetAddressPrefix
-    subnetAddressPrefix: subnetAddressPrefix
+    subnetAddressPrefix: checkedSubnetPrefix
     infrastructureSubnetId: checkedSubnetId
     tags: tags
   }
@@ -221,11 +270,12 @@ module environment 'modules/environment.bicep' = {
     workspaceId: monitoring.outputs.workspaceId
     // Names, not module outputs, so that what-if can predict the resources; dependsOn keeps the order.
     appInsightsName: names.appInsights
-    otlpMetricsEndpoint: otlpMetricsEndpoint
+    otlpMetricsEndpoint: checkedOtlpMetricsEndpoint
     otlpMetricsHeaders: otlpMetricsHeaders
     storageAccountName: names.storageAccount
     shareName: names.share
     environmentStorageName: names.environmentStorage
+    storageKeyIndex: storageKeyIndex
     tags: tags
   }
   // monitoring is already a dependency, through workspaceId.
@@ -260,6 +310,9 @@ output gatewayFqdn string = gateway.outputs.fqdn
 
 @description('Resource ID of the Log Analytics workspace that holds the anchors.')
 output workspaceId string = monitoring.outputs.workspaceId
+
+@description('Name of the gateway app, for az containerapp commands (README.md, Operations).')
+output gatewayAppName string = gateway.outputs.name
 
 @description('Name of the storage account that holds the audit share.')
 output auditStorageAccountName string = storage.outputs.accountName

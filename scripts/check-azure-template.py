@@ -12,8 +12,13 @@ DEP-2 (Single revision mode, exactly one replica, no scale rules, termination gr
 mounted read-write for the image's user, never nobrl or nostrictsync), GRAVENWARD_TRUSTED_PROXIES set and
 GRAVENWARD_ALLOW_HTTP_ISSUERS set nowhere (DEP-3), the image refused without a digest and the policy refused with an
 empty upstreamUrl or a {{upstream_url}} left (DEP-4), the storage account, file service, Key Vault and workspace
-settings of docs/azure-secure-defaults.md, and stable API versions only, diagnosticSettings excepted. For each example:
-an image by digest, both pending decisions stated, and an upstream URL.
+settings of docs/azure-secure-defaults.md (the storage account and the Key Vault with bypass None and exactly one
+network rule, for the infrastructure subnet), GRAVENWARD_TRUSTED_PROXIES traced to the network module's subnet range,
+the share key from listKeys() and in no output of any template, the fail() checks on the image digest (64 lowercase
+hex digits, not all zeros), upstreamUrl (http or https, URL characters only), the subnet ID's shape, a new subnet of
+at least a /27 and OTLP metrics headers, and stable API versions only, diagnosticSettings excepted. For each example:
+the all-zero placeholder digest (which the template refuses, so an example deployed unchanged fails), both pending
+decisions stated, and an upstream URL the template accepts.
 
 Prints one line per failed check, then a count; exit 0 all passed, 1 some failed, 2 usage or input error.
 """
@@ -38,7 +43,13 @@ PROBES = {
     "Readiness": {"path": "/healthz/ready", "periodSeconds": 5, "failureThreshold": 3},
     "Liveness": {"path": "/healthz/live", "periodSeconds": 10, "failureThreshold": 3},
 }
-DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+# The examples carry this digest; the template refuses it, so an example deployed unchanged fails.
+PLACEHOLDER_DIGEST = "@sha256:" + "0" * 64
+HEX_DIGITS = "createArray(" + ", ".join(f"'{c}'" for c in "0123456789abcdef") + ")"
+# The characters RFC 3986 allows in a URL. upstreamUrl goes into a single-quoted YAML scalar, so a quote must never be
+# among the characters the template accepts.
+URL_CHARACTERS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&()*+,;=%")
+VARIABLE_NAME = re.compile(r"variables\('([A-Za-z0-9_]+)'\)")
 VARIABLE_REF = re.compile(r"^\[variables\('([A-Za-z0-9_]+)'\)\]$")
 
 
@@ -61,6 +72,17 @@ def resources_of(template):
     """The resources of one template, a list or, with languageVersion 2.0, an object keyed by symbolic name."""
     resources = template.get("resources", [])
     return list(resources.values()) if isinstance(resources, dict) else list(resources)
+
+
+def templates_of(template, path="main"):
+    """Every (template, path): the template and the templates of its nested deployments."""
+    yield template, path
+    resources = template.get("resources", [])
+    pairs = resources.items() if isinstance(resources, dict) else ((r.get("name", "?"), r) for r in resources)
+    for symbol, resource in pairs:
+        inner = resource.get("properties", {}).get("template") if resource.get("type") == DEPLOYMENT else None
+        if isinstance(inner, dict):
+            yield from templates_of(inner, f"{path}/{symbol}")
 
 
 def walk(template, path="main"):
@@ -92,27 +114,47 @@ def one(checks, template, resource_type):
 
 
 def module_with(template, resource_type):
-    """The module deployment in main whose own template declares the resource type."""
-    for resource in resources_of(template):
+    """The module deployment in main whose own template declares the resource type, and its symbolic name."""
+    resources = template.get("resources", [])
+    pairs = resources.items() if isinstance(resources, dict) else ((None, r) for r in resources)
+    for symbol, resource in pairs:
         if resource.get("type") != DEPLOYMENT:
             continue
         inner = resource.get("properties", {}).get("template", {})
         if any(r.get("type") == resource_type for r in resources_of(inner)):
-            return resource
-    return None
+            return symbol, resource
+    return None, None
+
+
+def module_parameter(module, parameter):
+    """The expression a module passes for a parameter: {"value": x} as x, or the whole expression ARM builds."""
+    value = module.get("properties", {}).get("parameters", {}).get(parameter)
+    return value.get("value") if isinstance(value, dict) else value
+
+
+def expand(template, expression):
+    """The expression with the expressions of every variable it reads, and the variables they read, after it."""
+    variables = template.get("variables", {})
+    seen, text, queue = set(), str(expression), VARIABLE_NAME.findall(str(expression))
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        value = json.dumps(variables.get(name, ""))
+        text += " " + value
+        queue.extend(VARIABLE_NAME.findall(value))
+    return text
 
 
 def guarded_by(checks, template, module, parameter, needles, what):
-    """The module parameter is a variable of main whose expression holds every needle and a fail()."""
-    value = module.get("properties", {}).get("parameters", {}).get(parameter, {}).get("value")
+    """The module parameter is a variable of main whose expression, with the variables it reads, holds every needle
+    and a fail()."""
+    value = module_parameter(module, parameter)
     match = VARIABLE_REF.match(value) if isinstance(value, str) else None
-    if not checks.check(match is not None, f"{what}: the gateway's {parameter} is not a checked variable ({value!r})"):
+    if not checks.check(match is not None, f"{what}: the module's {parameter} is not a checked variable ({value!r})"):
         return
-    variables = template.get("variables", {})
-    # The checked variable and the variables it reads, one level down (resolvedPolicy for checkedPolicy).
-    expression = str(variables.get(match.group(1), ""))
-    for name in re.findall(r"variables\('([A-Za-z0-9_]+)'\)", expression):
-        expression += " " + str(variables.get(name, ""))
+    expression = expand(template, value)
     checks.check("fail(" in expression, f"{what}: {match.group(1)} has no fail()")
     for needle in needles:
         checks.check(needle in expression, f"{what}: {match.group(1)} does not test {needle}")
@@ -162,7 +204,8 @@ def check_app(checks, template):
 
     env = {e.get("name"): e for e in container.get("env", [])} if isinstance(container.get("env"), list) else {}
     proxies = env.get("GRAVENWARD_TRUSTED_PROXIES", {}).get("value")
-    checks.check(isinstance(proxies, str) and proxies != "", "DEP-3: GRAVENWARD_TRUSTED_PROXIES is not set")
+    checks.equal(proxies, "[parameters('trustedProxies')]",
+                 "DEP-3: GRAVENWARD_TRUSTED_PROXIES must be the gateway module's trustedProxies")
 
     # The audit share and the config secrets
     volumes = {v.get("name"): v for v in spec.get("volumes", [])} if isinstance(spec.get("volumes"), list) else {}
@@ -203,8 +246,10 @@ def check_environment(checks, template):
         if checks.check(isinstance(azure_file, dict), "the environment storage is not azureFile (SMB)"):
             checks.equal(azure_file.get("accessMode"), "ReadWrite", "environment storage accessMode")
             key = str(azure_file.get("accountKey", ""))
-            checks.check("listKeys(" in key and "parameters(" not in key,
-                         "the environment storage key must come from listKeys(), never a parameter")
+            # The only parameter in it is the key's index (0 or 1, for rotation), never the key itself.
+            checks.check(re.fullmatch(r"\[listKeys\([^\[\]]*\)\.keys\[parameters\('storageKeyIndex'\)\]\.value\]", key)
+                         is not None,
+                         f"the environment storage key must be listKeys().keys[storageKeyIndex], never a parameter: {key!r}")
 
 
 def check_storage(checks, template):
@@ -217,7 +262,10 @@ def check_storage(checks, template):
             checks.equal(props.get(name), expected, f"storage {name}")
         acls = props.get("networkAcls", {})
         checks.equal(acls.get("defaultAction"), "Deny", "storage networkAcls.defaultAction")
-        checks.check(bool(acls.get("virtualNetworkRules")), "storage networkAcls has no subnet rule")
+        checks.equal(acls.get("bypass"), "None", "storage networkAcls.bypass")
+        checks.equal(acls.get("virtualNetworkRules"), [{"id": "[parameters('subnetId')]", "action": "Allow"}],
+                     "storage networkAcls.virtualNetworkRules")
+        checks.equal(acls.get("ipRules", []), [], "storage networkAcls.ipRules")
     found = one(checks, template, FILE_SERVICE)
     if found is not None:
         props = found[1].get("properties", {})
@@ -241,7 +289,11 @@ def check_vault_and_workspace(checks, template):
         checks.equal(props.get("softDeleteRetentionInDays"), 90, "Key Vault softDeleteRetentionInDays")
         acls = props.get("networkAcls", {})
         checks.equal(acls.get("defaultAction"), "Deny", "Key Vault networkAcls.defaultAction")
-        checks.check(bool(acls.get("virtualNetworkRules")), "Key Vault networkAcls has no subnet rule")
+        checks.equal(acls.get("bypass"), "None", "Key Vault networkAcls.bypass")
+        checks.equal(acls.get("virtualNetworkRules"),
+                     [{"id": "[parameters('subnetId')]", "ignoreMissingVnetServiceEndpoint": False}],
+                     "Key Vault networkAcls.virtualNetworkRules")
+        checks.equal(acls.get("ipRules", []), [], "Key Vault networkAcls.ipRules")
     found = one(checks, template, WORKSPACE)
     if found is not None:
         checks.equal(found[1].get("properties", {}).get("features", {}).get("disableLocalAuth"), True,
@@ -258,11 +310,7 @@ def check_main(checks, template, text):
     for option in ("nobrl", "nostrictsync"):
         checks.check(option not in text, f"the template holds {option}")
 
-    gateway = module_with(template, APP)
-    if checks.check(gateway is not None, "main has no module deploying the container app"):
-        guarded_by(checks, template, gateway, "image", ["contains(parameters('image'), '@sha256:')"], "DEP-3 image digest")
-        guarded_by(checks, template, gateway, "policyYaml",
-                   ["empty(trim(parameters('upstreamUrl')))", "'{{upstream_url}}'"], "DEP-4 upstreamUrl")
+    check_wiring(checks, template)
     for name in ("enableStorageDeleteLock", "enableKeyVaultPurgeProtection"):
         parameter = template.get("parameters", {}).get(name)
         checks.check(isinstance(parameter, dict) and "defaultValue" not in parameter,
@@ -275,8 +323,68 @@ def check_main(checks, template, text):
             continue
         checks.check("preview" not in version or resource_type in PREVIEW_ALLOWED,
                      f"{path}: {resource_type} uses the preview API version {version}")
-    for name, output in template.get("outputs", {}).items():
-        checks.check("listKeys(" not in json.dumps(output), f"output {name} holds a key")
+    for inner, path in templates_of(template):
+        for name, output in inner.get("outputs", {}).items():
+            checks.check("listKeys(" not in json.dumps(output), f"{path}: output {name} holds a key")
+    index = template.get("parameters", {}).get("storageKeyIndex", {})
+    checks.equal(index.get("allowedValues"), [0, 1], "storageKeyIndex allowedValues")
+    checks.equal(index.get("defaultValue"), 0, "storageKeyIndex defaultValue")
+
+
+def check_wiring(checks, template):
+    """The fail() checks of main.bicep and the paths from the network module to the gateway, storage and vault."""
+    variables = template.get("variables", {})
+    network_symbol, network = module_with(template, "Microsoft.Network/virtualNetworks")
+    if not checks.check(network is not None, "main has no module making the virtual network"):
+        return
+    network_ref = f"reference('{network_symbol}').outputs"
+
+    gateway = module_with(template, APP)[1]
+    if checks.check(gateway is not None, "main has no module deploying the container app"):
+        guarded_by(checks, template, gateway, "image",
+                   ["split(parameters('image'), '@sha256:')", "equals(length(variables('imageParts')), 2)",
+                    "equals(length(variables('imageDigest')), 64)", "empty(variables('imageDigestRest'))",
+                    f"reduce({HEX_DIGITS}, variables('imageDigest')",
+                    "empty(replace(variables('imageDigest'), '0', ''))"], "DEP-3 image digest")
+        guarded_by(checks, template, gateway, "policyYaml",
+                   ["empty(trim(parameters('upstreamUrl')))", "startsWith(parameters('upstreamUrl'), 'https://')",
+                    "startsWith(parameters('upstreamUrl'), 'http://')", "empty(variables('upstreamUrlRest'))",
+                    "reduce(variables('urlCharacters'), parameters('upstreamUrl')", "'{{upstream_url}}'"],
+                   "DEP-4 upstreamUrl")
+        alphabet = variables.get("urlAlphabet")
+        checks.check(isinstance(alphabet, str) and alphabet != "" and set(alphabet) <= URL_CHARACTERS,
+                     f"DEP-4: urlAlphabet allows a character a URL does not, such as a quote or a space: {alphabet!r}")
+        # DEP-3: the gateway's trusted proxies are the network module's subnet range, and nothing else.
+        # Either the output itself, or the output behind a fail() for an empty range.
+        output = f"{network_ref}.subnetCidrs.value"
+        proxies = module_parameter(gateway, "trustedProxies")
+        checks.check(proxies in (f"[{output}]", f"[if(empty({output}), createObject('value', fail('the infrastructure "
+                                 f"subnet has no address range')), createObject('value', {output}))]"),
+                     f"DEP-3: the gateway's trustedProxies is not the network module's subnetCidrs: {proxies!r}")
+
+    cidrs = str(network.get("properties", {}).get("template", {}).get("outputs", {}).get("subnetCidrs", {}).get("value"))
+    checks.check("'addressPrefix'" in cidrs and "'addressPrefixes'" in cidrs and "parameters('subnetAddressPrefix')" in cidrs,
+                 f"DEP-3: the network module's subnetCidrs is not the subnet's range: {cidrs!r}")
+    guarded_by(checks, template, network, "subnetAddressPrefix",
+               ["greater(int(variables('subnetPrefixParts')[1]), 27)", "split(parameters('subnetAddressPrefix'), '/')"],
+               "new subnet at least a /27")
+    guarded_by(checks, template, network, "infrastructureSubnetId",
+               ["'/subscriptions/resourcegroups/providers/microsoft.network/virtualnetworks/subnets'"],
+               "infrastructureSubnetId shape")
+
+    for resource_type, what in ((STORAGE, "storage"), (VAULT, "Key Vault")):
+        module = module_with(template, resource_type)[1]
+        if checks.check(module is not None, f"main has no module deploying the {what}"):
+            checks.equal(module_parameter(module, "subnetId"), f"[{network_ref}.subnetId.value]",
+                         f"the {what} module's subnetId (its only network rule)")
+
+    environment = module_with(template, ENVIRONMENT)[1]
+    if checks.check(environment is not None, "main has no module deploying the environment"):
+        guarded_by(checks, template, environment, "otlpMetricsEndpoint",
+                   ["empty(parameters('otlpMetricsEndpoint'))", "empty(parameters('otlpMetricsHeaders'))"],
+                   "OTLP metrics headers")
+        checks.equal(module_parameter(environment, "storageKeyIndex"), "[parameters('storageKeyIndex')]",
+                     "the environment module's storageKeyIndex")
 
 
 def check_params(checks, name, document):
@@ -287,9 +395,14 @@ def check_params(checks, name, document):
         checks.check(False, f"{name}: not the output of bicep build-params --stdout")
         return
     value = lambda key: params.get(key, {}).get("value")
-    checks.check(isinstance(value("image"), str) and DIGEST.search(value("image")) is not None,
-                 f"{name}: image is not pinned by a sha256 digest: {value('image')!r}")
-    checks.check(isinstance(value("upstreamUrl"), str) and value("upstreamUrl").strip() != "", f"{name}: no upstreamUrl")
+    # The examples carry the all-zero placeholder digest, which main.bicep refuses (check_wiring), so that deploying
+    # an example unchanged fails with a clear message.
+    checks.check(isinstance(value("image"), str) and value("image").endswith(PLACEHOLDER_DIGEST)
+                 and value("image").count("@sha256:") == 1,
+                 f"{name}: image does not carry the placeholder digest {PLACEHOLDER_DIGEST}: {value('image')!r}")
+    url = value("upstreamUrl")
+    checks.check(isinstance(url, str) and url.lower().startswith(("https://", "http://")) and set(url) <= URL_CHARACTERS,
+                 f"{name}: upstreamUrl is not one the template accepts: {url!r}")
     checks.check("{{upstream_url}}" in str(value("policyYaml")), f"{name}: policyYaml has no {{{{upstream_url}}}}")
     for key in ("enableStorageDeleteLock", "enableKeyVaultPurgeProtection"):
         checks.check(isinstance(value(key), bool), f"{name}: {key} is not set")

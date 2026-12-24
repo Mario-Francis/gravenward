@@ -220,5 +220,8 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
   }
 }
 
+@description('Name of the app.')
+output name string = app.name
+
 @description('Host name of the gateway\'s ingress.')
 output fqdn string = app.properties.configuration.ingress.fqdn

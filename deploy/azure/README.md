@@ -29,9 +29,11 @@ You need the Azure CLI, signed in, with its Bicep (`az bicep install`), and the 
 the resource group (Owner, or User Access Administrator beside Contributor), since the template gives the identity
 a role on the Key Vault.
 
-1. Push the gateway image to a registry the environment can pull from and note its digest. The template refuses an
-   image without `@sha256:`. (Pulling from a private registry with the managed identity is not part of this
-   template.)
+1. Note the digest of the gateway image you deploy. The template pulls from a **public registry only**: it sets no
+   `configuration.registries`, so there is no registry sign-in, with the managed identity or otherwise, in v1. The
+   examples name `ghcr.io/mario-francis/gravenward` with an all-zero placeholder digest. The template refuses an
+   image without exactly one `@sha256:` followed by 64 lowercase hex digits, and refuses the all-zero placeholder, so
+   an example deployed unchanged fails with that message.
 2. Copy an example parameter file and fill it in: the image, your policy (start from `examples/policy.yaml`: put in
    your issuers and rules, keep `{{upstream_url}}` where the older system's URL goes), `upstreamUrl`, and the two
    decisions below. For a private older system also `infrastructureSubnetId` and `upstreamCaPem`.
@@ -42,9 +44,14 @@ a role on the Key Vault.
    az deployment group create --resource-group <group> --parameters <your>.bicepparam
    ```
 
-   The output `gatewayFqdn` is the gateway's HTTPS host name. The deployment fails if
-   `image` has no digest, `upstreamUrl` is empty, a `{{upstream_url}}` is left in the policy after the substitution,
-   `upstreamCaPem` is set but holds no certificate, or `infrastructureSubnetId` is not a subnet ID.
+   The output `gatewayFqdn` is the gateway's HTTPS host name, and `gatewayAppName` the app's name for the
+   `az containerapp` commands under Operations. The deployment fails if `image` has no well-formed digest or the
+   all-zero placeholder; `upstreamUrl` is empty, does not start with `https://` or `http://`, or holds a character a
+   URL does not allow (a quote, a space, a line break or any other that could end the policy's single-quoted
+   `upstream` scalar); a `{{upstream_url}}` is left in the policy after the substitution; `upstreamCaPem` is set but
+   holds no certificate; `infrastructureSubnetId` is not shaped like a subnet ID
+   (`/subscriptions/…/resourceGroups/…/providers/Microsoft.Network/virtualNetworks/…/subnets/…`); a new subnet's
+   `subnetAddressPrefix` is a /28 or smaller; or `otlpMetricsEndpoint` is set with empty `otlpMetricsHeaders`.
 
 The two decisions pending have no default, so every parameter file states them (the examples set both to `false`
 with the comment "decision pending"):
@@ -55,16 +62,19 @@ with the comment "decision pending"):
 Other parameters (all with defaults): `upstreamCaPem`, `ipAllowList` (address ranges allowed to reach the ingress;
 empty allows any), `cpu` and `memory` (`2.0` and `4Gi`, the NFR-1 shape; any Consumption profile size works),
 `infrastructureSubnetId`, `vnetAddressPrefix` and `subnetAddressPrefix` (`10.0.0.0/24` and `10.0.0.0/27` for a new
-network), `existingWorkspaceId`, `logRetentionDays` (90), `otlpMetricsEndpoint` and `otlpMetricsHeaders`,
-`storageSkuName` (`Standard_LRS`), `auditShareQuotaGiB` (the platform default when not set), `location`, `baseName`
-and `tags`.
+network), `existingWorkspaceId`, `logRetentionDays` (90), `otlpMetricsEndpoint` and `otlpMetricsHeaders` (required
+when the endpoint is set), `storageSkuName` (`Standard_LRS`), `auditShareQuotaGiB` (the platform default when not
+set), `storageKeyIndex` (0: which of the account's two keys mounts the share; see key rotation), `location`,
+`baseName` and `tags`.
 
 ### An older system on a private network (DEP-4)
 
 `examples/private-upstream.bicepparam` puts the environment in an existing subnet of a virtual network peered with
-the older system's network. That subnet needs at least a /27, a delegation to `Microsoft.App/environments` and the
-`Microsoft.Storage` and `Microsoft.KeyVault` service endpoints, and the older system's host name must resolve from it
-(for example a private DNS zone linked to the network). The gateway trusts the older system's internal CA through the
+the older system's network. That subnet needs at least a /27 (a /27 or a larger range such as a /26), a delegation to
+`Microsoft.App/environments` and the `Microsoft.Storage` and `Microsoft.KeyVault` service endpoints; if a network
+security group is on it, it must allow outbound TCP 445 (SMB) to Azure Files, for example to the `Storage` service
+tag, or the audit share cannot be mounted. The template checks the subnet ID's shape only, not its range or its
+rules. The older system's host name must resolve from it (for example a private DNS zone linked to the network). The gateway trusts the older system's internal CA through the
 policy's `upstream_ca_file: /etc/gravenward/upstream-ca.pem` (RTE-7), which the example turns on in the policy, and
 the `upstreamCaPem` parameter, which it loads with `loadTextContent('upstream-ca.placeholder.pem')`. That file is a
 placeholder with no certificate in it, and the template refuses it: replace its content with the CA's PEM, or point
@@ -108,7 +118,8 @@ What reaches Log Analytics:
 | Metrics (TEL-2) | none | Application Insights does not take metrics from the agent |
 
 Metrics reach no table unless `otlpMetricsEndpoint` is set: it adds an OTLP destination (gRPC with TLS, headers from
-`otlpMetricsHeaders`) that gets the metrics only.
+`otlpMetricsHeaders`) that gets the metrics only. The deployment fails if the endpoint is set and the headers are
+empty, so that metrics are not sent to an endpoint with no credentials by mistake.
 
 The workspace keeps data for `logRetentionDays` (default 90). **Keep anchors as long as the audit files they
 check:** an audit file older than the oldest anchor kept can no longer be checked against anchors (VER-3). With
@@ -127,11 +138,14 @@ AppTraces
 | where isnotempty(Properties.instance_id) and isnotempty(Properties.seq) and isnotempty(Properties.hash)
 | project instance_id = tostring(Properties.instance_id), seq = tostring(Properties.seq),
     hash = tostring(Properties.hash), ts = tostring(Properties.ts), gateway_version = tostring(Properties.gateway_version)
+| distinct instance_id, seq, hash, ts, gateway_version
+| order by instance_id asc, tolong(seq) asc
 ' | jq -c '.[]' > anchors.jsonl
 gravenward verify <copy of the audit folder> --anchors anchors.jsonl
 ```
 
-The query writes `seq` as a string; the verify tool reads it as a number or as a string of digits.
+The query writes `seq` as a string; the verify tool reads it as a number or as a string of digits. `distinct` drops
+a record that reached the workspace twice; the result is then ordered by instance and `seq`.
 
 ## Costs
 
@@ -141,7 +155,8 @@ No figures here: prices depend on region, agreement and usage. Use the
 - Container Apps: the one replica, always on (`minReplicas` 1), billed for its vCPU and memory for the whole time it
   runs, and requests.
 - Log Analytics and Application Insights: data ingestion (anchors, operating logs, traces, console and system logs,
-  diagnostic logs) and retention beyond the included period.
+  diagnostic logs) and retention beyond the included period. The file service's `StorageWrite` diagnostic setting is
+  likely the largest ingestion meter: every audit append and fsync is a write on the share, and each one is logged.
 - Azure Files: the share's stored data and its transactions (every audit write and fsync is one or more).
 - Key Vault: operations (few, since v1 keeps no secrets in it).
 - The managed OpenTelemetry agent and its own resources are part of the environment; check the current pricing of the
@@ -149,18 +164,42 @@ No figures here: prices depend on region, agreement and usage. Use the
 
 ## Operations
 
-### Rotating the storage account key
+### After changing the policy or the CA
 
-The environment mounts the share with the account's first key, read with `listKeys()` at deployment and never shown
-as a parameter or output. To rotate it, renew that key and deploy again with the same parameters, which gives the
-environment the new key:
+The policy and the CA file are Container Apps secrets. A changed secret does not reach a revision that is already
+running ([Manage secrets in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)),
+and a deployment that changes only `policyYaml` or `upstreamCaPem` makes no new revision. So after such a deployment,
+restart the active revision, which mounts the new files:
 
 ```sh
-az storage account keys renew --resource-group <group> --account-name <auditStorageAccountName output> --key primary
-az deployment group create --resource-group <group> --parameters <your>.bicepparam
+revision=$(az containerapp revision list --resource-group <group> --name <gatewayAppName output> \
+  --query "[?properties.active].name" --output tsv)
+az containerapp revision restart --resource-group <group> --name <gatewayAppName output> --revision "$revision"
 ```
 
-Whether a running replica keeps its mount until it restarts is a TST-7 check.
+The restart replaces the revision's one replica; the gateway is unavailable meanwhile. How the audit lock passes from
+the old replica to the new one is part of the audit lock check (pending, TST-7). How a new revision takes over is part
+of the update procedure, which is also pending.
+
+### Rotating the storage account key
+
+The environment mounts the share with one of the account's two keys, chosen by `storageKeyIndex` (0 for `key1`, the
+default, 1 for `key2`), read with `listKeys()` at deployment and never shown as a parameter or output. Renew a key
+only once nothing uses it. In this order:
+
+1. Set the other index in your parameter file (for example `param storageKeyIndex = 1` when it was 0) and deploy
+   again, which gives the environment the other key.
+2. Restart the active revision, as above, so that the gateway mounts the share with that key.
+3. Renew the key no longer used (`key1` for index 0, `key2` for index 1):
+
+```sh
+az deployment group create --resource-group <group> --parameters <your>.bicepparam   # with storageKeyIndex = 1
+# restart the revision (above)
+az storage account keys renew --resource-group <group> --account-name <auditStorageAccountName output> --key primary
+```
+
+Next time, go back to index 0 the same way and renew `secondary`. Whether a running replica keeps its mount, with
+the old key, until it restarts is a TST-7 check.
 
 ### Handles left open after a crash
 
@@ -173,8 +212,16 @@ az storage share close-handle --account-name <account> --name audit --path grave
 ```
 
 Close handles only when no gateway is running on the share: closing a live gateway's lock handle lets a second
-writer in. The storage account accepts only the infrastructure subnet, so run these from a machine in that network,
-or add your address to the account's firewall for the time it takes and remove it after.
+writer in. The storage account accepts only the infrastructure subnet, so these need a temporary IP rule for your
+address on the account's firewall, removed after:
+
+```sh
+az storage account network-rule add --resource-group <group> --account-name <account> --ip-address <your address>
+az storage account network-rule remove --resource-group <group> --account-name <account> --ip-address <your address>
+```
+
+`--auth-mode login` with the backup intent needs a data role on the account or share for your sign-in, such as
+Storage File Data Privileged Contributor; Owner or Contributor alone gives no data access.
 
 ### Teardown
 
@@ -194,6 +241,9 @@ or recovered, or another `baseName`.
 Deploy an example to a test subscription, run the demo requests against `gatewayFqdn`, then tear down. Everything
 marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 
+- [ ] An anchor (a log record with an empty body, ANC-3, section 7.9) lands in `AppTraces`, and the VER-3 query above
+      returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs to an OTLP
+      destination of `openTelemetryConfiguration` instead of `appInsights`.
 - [ ] The ingress refuses TLS 1.1 and accepts TLS 1.2 (`openssl s_client -connect <fqdn>:443 -tls1_1`, then
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
 - [ ] `source_ip` in the audit log's decision entries is the caller's address, with `GRAVENWARD_TRUSTED_PROXIES` set
@@ -201,13 +251,17 @@ marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.
-- [ ] The VER-3 query above returns the anchors, and `gravenward verify --anchors` matches them; narrow the query.
+- [ ] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
+- [ ] After a deployment that changes only the policy, the running revision still has the old
+      `/etc/gravenward/policy.yaml`; after `az containerapp revision restart` it has the new one (the same for the CA).
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
 - [ ] The audit lock: a second app on the same share, or a second process, never becomes ready while the gateway runs
       (see "Audit lock on Azure Files").
 - [ ] A new revision (an update) takes over without two writers on the chain.
-- [ ] Key rotation and handle cleanup as described above.
-- [ ] Each `fail()` check (image without digest, empty `upstreamUrl`, `{{upstream_url}}` left, placeholder CA, bad
-      subnet ID) fails the deployment, and whether it does so before any resource is created.
+- [ ] Key rotation in the order above (other index, restart, renew the old key) keeps the share mounted, and handle
+      cleanup works as described, with the temporary IP rule and the data role.
+- [ ] Each `fail()` check (image without a well-formed digest or with the all-zero placeholder, empty or malformed
+      `upstreamUrl`, `{{upstream_url}}` left, placeholder CA, bad subnet ID, new subnet /28 or smaller, metrics
+      endpoint without headers) fails the deployment, and whether it does so before any resource is created.
 - [ ] The environment registers the audit share and mounts it with the storage firewall at `Deny` and
       `bypass: None`.

@@ -34,6 +34,9 @@ param shareName string
 @description('Name the audit share is registered under in the environment.')
 param environmentStorageName string
 
+@description('Which of the storage account\'s two keys mounts the share: 0 (key1) or 1 (key2).')
+param storageKeyIndex int
+
 @description('Tags on every resource of this module.')
 param tags { *: string }
 
@@ -141,14 +144,15 @@ resource environmentDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-0
 }
 
 // SMB, read and write. The key goes straight from listKeys() into the environment and is never a parameter or an
-// output. After a key rotation, deploy again (README.md).
+// output. To rotate keys, deploy with the other storageKeyIndex, restart the revision, then renew the old key
+// (README.md).
 resource auditStorage 'Microsoft.App/managedEnvironments/storages@2026-07-01' = {
   parent: environment
   name: environmentStorageName
   properties: {
     azureFile: {
       accountName: storageAccount.name
-      accountKey: storageAccount.listKeys().keys[0].value
+      accountKey: storageAccount.listKeys().keys[storageKeyIndex].value
       shareName: shareName
       accessMode: 'ReadWrite'
     }
