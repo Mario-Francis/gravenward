@@ -2,14 +2,18 @@
 """Reads the answers of the Compose stack for scripts/demo.sh (T19, DEMO-1) and checks them. Standard library only.
 
 Run with python3 -I. The script calls it as:
-    demo-check.py token <status> <response> <header-out>  read Keycloak's token response; write the Authorization
-                                                          header to <header-out> (a new file, mode 0600); print one
-                                                          line about the token, never the token
+    demo-check.py token <status> <response> <header-out> <username> <client> <role>
+                                                          read Keycloak's token response for <username>; check that
+                                                          the token is from <client> (azp) and holds <role> (roles);
+                                                          only then write the Authorization header to <header-out> (a
+                                                          new file, mode 0600); print one line about the token, never
+                                                          the token
     demo-check.py request-id <headers>                    print the answer's X-Request-Id
     demo-check.py step <expect> <status> <headers> <body> <audit-folder>
                                                           print the gateway's answer and the request's decision entry,
                                                           and check both against <expect>
-    demo-check.py stopped <audit-folder>                  print the last entry; exit 1 unless it is gateway_stop
+    demo-check.py stopped <audit-folder>                  print the last entry, then ok, or FAILED unless every
+                                                          file ends in a whole line and the last entry is gateway_stop
     demo-check.py verify <exit> <json> <expect>           print what gravenward verify --json reported, and check it
 
 Exit codes: 0 as expected, 1 not, 2 usage error; step exits 3 when the folder holds no decision entry for the request
@@ -62,7 +66,7 @@ def token_claims(token):
     return claims if isinstance(claims, dict) else {}
 
 
-def token(status, response_path, header_path):
+def token(status, response_path, header_path, username, client, role):
     response = read_json(response_path)
     if not isinstance(response, dict):
         response = {}
@@ -76,16 +80,22 @@ def token(status, response_path, header_path):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", access, re.ASCII):
         print("the token response holds an access_token that is not a JWT")
         return 1
+    # The realm's access tokens carry no preferred_username (only the basic scope), so the user is the one asked for,
+    # and the claims the gateway's rules use, the client (azp) and the roles, are checked against what is expected.
+    claims = token_claims(access)
+    roles = claims.get("roles") if isinstance(claims.get("roles"), list) else []
+    azp = claims.get("azp")
+    if azp != client or role not in roles:
+        print("the token for %s is from client %s with %s; expected client %s with role %s" % (
+            plain(username), plain(azp if azp is not None else "none"),
+            "roles " + ", ".join(plain(item) for item in roles) if roles else "no roles", plain(client), plain(role)))
+        return 1
     descriptor = os.open(header_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="ascii") as header:
         header.write("Authorization: Bearer %s\n" % access)
-    claims = token_claims(access)
-    roles = claims.get("roles")
-    roles = ", ".join(plain(role) for role in roles) if isinstance(roles, list) and roles else "no roles"
     expires = response.get("expires_in")
     print("got a token for %s (%s) from client %s, expires in %s s" % (
-        plain(claims.get("preferred_username", "?")), roles, plain(claims.get("azp", "?")),
-        expires if isinstance(expires, int) else "?"))
+        plain(username), plain(role), plain(client), expires if isinstance(expires, int) else "?"))
     return 0
 
 
@@ -149,14 +159,15 @@ def caller_text(caller):
 
 
 def step(expect, status, headers_path, body_path, folder):
-    """expect: status, reason (the gateway's error code, or null for a forwarded answer), decision, audit_reason, rule
-    and operation (null: left out of the entry), caller (null: left out; else issuer, client and one role it must
-    hold)."""
+    """expect: status, reason (the gateway's error code, or null for a forwarded answer), decision, audit_reason, route,
+    rule and operation (null: left out of the entry), caller (null: left out; else issuer, client and one role it must
+    hold, with a subject). A forwarded 200 must hold a PermitId."""
     expect = json.loads(expect)
     problems = []
     rid = request_id(headers_path)
     body = Path(body_path).read_bytes() if Path(body_path).is_file() else b""
     error = None
+    permit = None
     if status != "200":
         answer = read_json(body_path)
         if isinstance(answer, dict) and isinstance(answer.get("error"), str):
@@ -174,6 +185,8 @@ def step(expect, status, headers_path, body_path, folder):
     else:
         text = "%s, with no gateway error body" % plain(status)
     print("   answer: %s, request %s" % (text, rid or "(no X-Request-Id)"))
+    if expect["status"] == 200 and status == "200" and not permit:
+        problems.append("the answer holds no PermitId")
     if status != str(expect["status"]):
         problems.append("expected status %d, got %s" % (expect["status"], plain(status)))
     if error != expect["reason"]:
@@ -187,11 +200,14 @@ def step(expect, status, headers_path, body_path, folder):
         print("   audit:  no decision entry for request %s in the audit log" % rid)
         outcome(problems + ["no decision entry"])
         return NOT_YET
-    print("   audit:  seq %s, decision %s, reason %s, rule %s, operation %s, caller %s" % (
+    print("   audit:  seq %s, decision %s, reason %s, route %s, rule %s, operation %s, caller %s" % (
         entry.get("seq"), plain(entry.get("decision", "?")), plain(entry.get("reason", "?")),
-        plain(entry.get("rule_id", "none")), plain(entry.get("operation", "none")), caller_text(entry.get("caller"))))
+        plain(entry.get("route_id", "none")), plain(entry.get("rule_id", "none")),
+        plain(entry.get("operation", "none")),
+        caller_text(entry.get("caller"))))
     for member, wanted in (("decision", expect["decision"]), ("reason", expect["audit_reason"]),
-                           ("rule_id", expect["rule"]), ("operation", expect["operation"])):
+                           ("route_id", expect["route"]), ("rule_id", expect["rule"]),
+                           ("operation", expect["operation"])):
         if entry.get(member) != wanted:
             problems.append("expected %s in the entry, got %s" % (
                 "%s %s" % (member, wanted) if wanted else "no " + member, plain(entry.get(member, "none"))))
@@ -205,6 +221,8 @@ def step(expect, status, headers_path, body_path, folder):
               and wanted["role"] in (caller.get("roles") if isinstance(caller.get("roles"), list) else [])):
         problems.append("expected the caller %s, client %s, with role %s; got %s" % (
             wanted["issuer"], wanted["client"], wanted["role"], caller_text(caller)))
+    elif not (isinstance(caller.get("sub"), str) and caller["sub"]):
+        problems.append("the entry's caller has no sub")
     return outcome(problems)
 
 
@@ -221,19 +239,20 @@ def stopped(folder):
     for path in logs:
         data = path.read_bytes()
         if data and not data.endswith(b"\n"):
-            print("   %s ends in a partly written line" % path.name)
-            return 1
+            return outcome(["%s ends in a partly written line" % path.name])
         lines = data.split(b"\n")[:-1]
         entries += len(lines)
         if lines:
-            last = json.loads(lines[-1])
-    if last is None:
-        print("   the audit copy holds no entries")
-        return 1
+            try:
+                last = json.loads(lines[-1])
+            except ValueError:
+                return outcome(["the last line of %s is not JSON" % path.name])
+    if not isinstance(last, dict):
+        return outcome(["the audit copy holds no entries"])
     print("   copy:   %s in %s, the last one seq %s, %s" % (
         counted(entries, "entry", "entries"), counted(len(logs), "file", "files"), last.get("seq"),
         plain(last.get("type", "?"))))
-    return 0 if last.get("type") == "gateway_stop" else outcome(["the last entry is not gateway_stop"])
+    return outcome([] if last.get("type") == "gateway_stop" else ["the last entry is not gateway_stop"])
 
 
 def where(problem):
@@ -277,7 +296,7 @@ def verify(code, report_path, expect):
 
 def main(args):
     commands = {
-        "token": (3, token),
+        "token": (6, token),
         "request-id": (1, print_request_id),
         "step": (5, step),
         "stopped": (1, stopped),

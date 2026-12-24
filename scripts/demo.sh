@@ -2,12 +2,13 @@
 # T19 (DEMO-1): the demo on the Docker Compose stack of deploy/compose, which checks each outcome as it goes.
 # Linux and macOS: bash 3.2 or later, Docker with Compose v2, curl 7.55 or later and python3. The usage text below is
 # the documentation. For macOS's bash 3.2: no associative arrays, mapfile or readarray, ${var,,} or ${var^^},
-# declare -n, &>>, |&, negative array indexes, and no "${array[@]}" of an array that can be empty (set -u).
+# declare -n/-g/-l/-u, &>>, |&, negative array indexes, [[ -v, ${x@Q}, exec {fd}>, and no "${array[@]}" of an array
+# that can be empty (set -u). CI checks this (scripts/check-bash32.py, and a macOS job).
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/demo.sh [--keep] [--no-build] [--tamper]
+Usage: scripts/demo.sh [--reset] [--keep] [--no-build] [--tamper]
 
 Runs DEMO-1 on the Docker Compose stack of deploy/compose, as the realm's user demo-contractor (role
 ContractorPortal), and checks each outcome:
@@ -18,7 +19,10 @@ ContractorPortal), and checks each outcome:
   4. SOAP mismatch    a DeletePermit body sent with SOAPAction GetPermitStatus: 403 soap_action_mismatch (POL-6)
   5. verify           the gateway is stopped (its last entry is gateway_stop), its audit folder is copied out with
                       docker compose cp, and gravenward verify, the CLI in the gateway image, checks the untouched
-                      copy, mounted read-only (VER-5): exit 0
+                      copy, mounted read-only (VER-5): exit 0. The copy goes into a throwaway Docker volume (with
+                      docker cp, so no host folder is shared with a container), which verify gets mounted :ro in a
+                      container of the gateway image with a read-only root file system and no network; the volume is
+                      removed afterwards
   6. edited line      in a second copy, step 1's decision entry is changed from allow to deny, keeping the line in
                       canonical form: verify exits 1 with a changed entry at that line
 
@@ -27,23 +31,29 @@ in the audit log (rule, reason, caller), read from a copy of the gateway's audit
 only ever read. The token is never printed, in any part; the password is the realm's demo-only one
 (deploy/compose/README.md).
 
-Every run starts from nothing: it removes the Compose project gravenward, the one compose.yaml names, with its volumes
-(docker compose down -v), which also removes the audit log of a stack started by hand; then it runs docker compose
-up -d --build and waits up to 180 s for the gateway to be ready. At the end it removes the stack and its volumes again.
+Every run starts from nothing, on the Compose project gravenward, the one compose.yaml names. If that project already
+has containers or volumes (a stack started as deploy/compose/README.md says, or left by --keep), the demo stops with
+exit 2 and changes nothing, since removing them would delete that stack's audit log; with --reset it removes them
+first (docker compose down -v). Then it runs docker compose up -d --build, which waits for Keycloak's healthcheck
+(about 5 minutes at most) before it starts the gateway, and then waits up to 180 s for the gateway to be ready. At the
+end it removes the stack and its volumes again.
 
+  --reset     Remove an existing stack of the Compose project gravenward first, with its volumes and so its audit
+              log, instead of stopping.
   --keep      Leave the stack running at the end, with the gateway started again (its chain continues). Remove it
-              with: docker compose -f deploy/compose/compose.yaml down -v
+              with: docker compose -p gravenward -f deploy/compose/compose.yaml down -v
   --no-build  Use the images already built (docker compose up --no-build), as by an earlier run or by
-              docker compose -f deploy/compose/compose.yaml up --build. With --tamper, also use the Release outputs
-              already built (tamper-test.sh --no-build).
+              docker compose -f deploy/compose/compose.yaml up --build (whose stack, if still there, needs --reset).
+              With --tamper, also use the Release outputs already built (tamper-test.sh --no-build).
   --tamper    Also run scripts/tamper-test.sh --audit-dir on the untouched copy (needs the .NET SDK). Its cases need
               at least two log files, so before the gateway stops the demo sends GET /api/records/health until the
               audit log has rotated (at 1 MiB in compose.yaml), which takes some thousands of requests.
   --help      Print this help.
 
 Prints one line per step, then the answer, the audit entry and ok or FAILED; progress goes to stderr.
-Exit codes: 0 every outcome as expected; 1 an outcome differed; 2 usage or setup error (no Docker, a failed build,
-the gateway not ready within 180 s, no token).
+Exit codes: 0 every outcome as expected; 1 an outcome differed; 2 usage or setup error (no Docker, curl older than
+7.55, python3 that does not run, a stack already there without --reset, a failed build, the gateway not ready within
+180 s, no token).
 EOF
 }
 
@@ -62,6 +72,7 @@ progress() {
 }
 
 keep=false
+reset=false
 build=true
 tamper=false
 while [ $# -gt 0 ]; do
@@ -72,6 +83,9 @@ while [ $# -gt 0 ]; do
       ;;
     --keep)
       keep=true
+      ;;
+    --reset)
+      reset=true
       ;;
     --no-build)
       build=false
@@ -90,7 +104,18 @@ command -v docker > /dev/null || setup_error "docker is not on the PATH"
 docker compose version > /dev/null 2>&1 || setup_error "docker compose (Compose v2) does not run"
 docker info > /dev/null 2>&1 || setup_error "cannot reach the Docker daemon (docker info fails)"
 command -v curl > /dev/null || setup_error "curl is not on the PATH"
+# -H @file, which keeps the token off the command line, needs curl 7.55. -q, first in every curl call, ignores
+# ~/.curlrc, so that it cannot turn on --verbose or --trace and print the Authorization header.
+curl_version=$(curl -q --version 2> /dev/null | sed -n '1s/^curl \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p') || true
+[ -n "$curl_version" ] || setup_error "cannot read the version of curl (curl --version)"
+curl_major=${curl_version%.*}
+curl_minor=${curl_version#*.}
+if [ "$curl_major" -lt 7 ] || { [ "$curl_major" -eq 7 ] && [ "$curl_minor" -lt 55 ]; }; then
+  setup_error "curl $curl_version is too old: the demo needs curl 7.55 or later (for -H @file)"
+fi
 command -v python3 > /dev/null || setup_error "python3 is not on the PATH"
+# macOS's /usr/bin/python3 is a stub until the Command Line Tools are installed.
+python3 -I -c '' > /dev/null 2>&1 || setup_error "python3 does not run (python3 -c '' fails); install Python 3"
 if $tamper; then
   command -v dotnet > /dev/null || setup_error "--tamper needs dotnet on the PATH"
 fi
@@ -110,9 +135,14 @@ ns=urn:gravenward:samples:legacy-permits
 # The token's header file and the audit copies are in here; nothing in it is for anyone else.
 umask 077
 work=$(mktemp -d "${TMPDIR:-/tmp}/gravenward-demo.XXXXXX") || setup_error "cannot make a temporary folder"
-# Without links, for the bind mounts: on macOS, TMPDIR is under /var, a link to /private/var.
+# Without links, so that docker cp gets real paths: on macOS, TMPDIR is under /var, a link to /private/var.
 work=$(cd "$work" && pwd -P)
 auth=$work/authorization
+# Throwaway names for the verify volumes and the container that fills them, from the folder's random part.
+scratch=gravenward-demo-$(printf '%s' "${work##*.}" | tr -cd 'A-Za-z0-9')
+verify_runs=0
+volume=
+helper=
 stack=false
 gateway_stopped=false
 passed=0
@@ -121,6 +151,12 @@ failed=0
 cleanup() {
   local code=$?
   set +e
+  if [ -n "$helper" ]; then
+    docker rm -f "$helper" > /dev/null 2>&1
+  fi
+  if [ -n "$volume" ]; then
+    docker volume rm -f "$volume" > /dev/null 2>&1
+  fi
   if $stack; then
     if [ "$code" -ne 0 ]; then
       echo "--- docker compose ps -a" >&2
@@ -163,7 +199,7 @@ compose_step() {
 wait_ready() {
   local deadline=$((SECONDS + 180)) answer
   while :; do
-    answer=$(curl -s --noproxy '*' --max-time 2 -w ' %{http_code}' "$health/healthz/ready") || answer="no answer"
+    answer=$(curl -q -s --noproxy '*' --max-time 2 -w ' %{http_code}' "$health/healthz/ready") || answer="no answer"
     if [ "$answer" = '{"status":"ready"} 200' ]; then
       return
     fi
@@ -197,15 +233,17 @@ envelope() {
 }
 
 # expect <status> <reason> <rule> <operation> <caller>: what demo-check.py step checks, each a JSON value, null for
-# none. A 200 is a forwarded allow, which the entry records as allowed; a deny's entry has the answer's reason.
+# none. A 200 is a forwarded allow, which the entry records as allowed; a deny's entry has the answer's reason. Every
+# step is on the route permits-soap.
 expect() {
   local decision=deny audit_reason=$2
   if [ "$1" = 200 ]; then
     decision=allow
     audit_reason='"allowed"'
   fi
-  printf '{"status":%s,"reason":%s,"decision":"%s","audit_reason":%s,"rule":%s,"operation":%s,"caller":%s}' \
-    "$1" "$2" "$decision" "$audit_reason" "$3" "$4" "$5"
+  printf '{"status":%s,"reason":%s,"decision":"%s","audit_reason":%s,"route":"permits-soap","rule":%s,' \
+    "$1" "$2" "$decision" "$audit_reason" "$3"
+  printf '"operation":%s,"caller":%s}' "$4" "$5"
 }
 
 # soap_step <number> <description> <SOAPAction operation> <envelope> <expect>: sends the request with the token's
@@ -215,7 +253,7 @@ soap_step() {
   local number=$1 action=$3 body=$4 wanted=$5 deadline=$((SECONDS + 20)) status rc out
   echo
   echo "$number. $2"
-  status=$(curl -s --noproxy '*' --max-time 30 -o "$work/answer-$number" -D "$work/headers-$number" \
+  status=$(curl -q -s --noproxy '*' --max-time 30 -o "$work/answer-$number" -D "$work/headers-$number" \
     -w '%{http_code}' -H @"$auth" -H 'Content-Type: text/xml; charset=utf-8' -H "SOAPAction: \"$ns/$action\"" \
     --data-binary @"$body" "$gateway/PermitService.asmx") || status=000
   while :; do
@@ -231,17 +269,45 @@ soap_step() {
   count "$rc"
 }
 
-# run_verify <folder> <expect>: gravenward verify --json from the gateway image on the folder, mounted read-only.
+# docker_step <what> <argument>...: runs docker with the arguments, its output kept unless it fails.
+docker_step() {
+  local what=$1
+  shift
+  if ! docker "$@" > "$work/docker.log" 2>&1; then
+    tail -n 20 "$work/docker.log" >&2
+    setup_error "$what failed"
+  fi
+}
+
+# run_verify <folder> <expect>: gravenward verify --json, the CLI in the gateway's own image, on a copy of the folder in
+# a throwaway volume, mounted read-only. The copy goes in with docker cp through a container that is never started, so
+# no host folder is bind-mounted: that fails where the Docker host shares only $HOME (Colima, Lima, Rancher Desktop) or
+# labels bind mounts (SELinux). The verify container has only that volume, a read-only root and no network.
 run_verify() {
   local code=0 rc=0
-  # The CLI runs as the image's user, UID 1654, so the copy must be readable by others; $work itself is not.
+  verify_runs=$((verify_runs + 1))
+  volume=$scratch-$verify_runs
+  helper=$scratch-copy
+  # The CLI runs as the image's user, UID 1654, and docker cp makes the files root's: they must be readable by all.
   chmod -R a+rX "$1"
-  "${compose[@]}" run --rm --no-deps -T --entrypoint dotnet -v "$1:/demo/audit:ro" gateway \
+  docker_step "docker volume create" volume create "$volume"
+  docker_step "docker create (to fill the verify volume)" create --name "$helper" --network none \
+    -v "$volume:/demo/audit" "$gateway_image"
+  docker_step "docker cp (the audit copy into the verify volume)" cp "$1/." "$helper:/demo/audit"
+  docker_step "docker rm" rm "$helper"
+  # Named, so that an interrupted run's container is removed too.
+  helper=$scratch-verify
+  docker run --rm --name "$helper" --read-only --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    -v "$volume:/demo/audit:ro" --entrypoint dotnet "$gateway_image" \
     /app/cli/gravenward.dll verify /demo/audit --json < /dev/null > "$work/verify.json" 2> "$work/verify.err" || code=$?
-  if [ "$code" -ge 2 ]; then
+  helper=
+  docker_step "docker volume rm" volume rm "$volume"
+  volume=
+  "${check[@]}" verify "$code" "$work/verify.json" "$2" || rc=$?
+  if [ "$rc" -ne 0 ] && [ -s "$work/verify.err" ]; then
+    echo "--- gravenward verify's standard error" >&2
     cat "$work/verify.err" >&2
   fi
-  "${check[@]}" verify "$code" "$work/verify.json" "$2" || rc=$?
   count "$rc"
 }
 
@@ -254,7 +320,7 @@ fill_audit() {
     urls[${#urls[@]}]=$gateway/api/records/health
   done
   for batch in $(seq 1 60); do
-    curl -s --noproxy '*' --max-time 10 "${urls[@]}" > /dev/null || true
+    curl -q -s --noproxy '*' --max-time 10 "${urls[@]}" > /dev/null || true
     copy_audit "$work/live"
     files=0
     lines=0
@@ -275,9 +341,26 @@ fill_audit() {
   setup_error "the audit log did not reach two files"
 }
 
-progress "removing any earlier stack of the Compose project gravenward, with its volumes"
+project_label=label=com.docker.compose.project=gravenward
+containers=$(docker ps -a -q --filter "$project_label") || setup_error "docker ps failed"
+existing=$(docker volume ls -q --filter "$project_label") || setup_error "docker volume ls failed"
+containers=$(printf '%s\n' "$containers" | grep -c .) || true
+existing=$(printf '%s\n' "$existing" | grep -c .) || true
+if [ "$containers" -gt 0 ] || [ "$existing" -gt 0 ]; then
+  found="$containers container(s) and $existing volume(s)"
+  if ! $reset; then
+    progress "the Compose project gravenward already has $found, such as a stack started as"
+    progress "deploy/compose/README.md says or left by --keep. The demo starts from nothing, which would"
+    progress "delete them and that stack's audit log, so it stops here and changes nothing. Remove that stack with"
+    progress "  docker compose -p gravenward -f deploy/compose/compose.yaml down -v"
+    progress "or run the demo with --reset to have it removed."
+    exit 2
+  fi
+  progress "--reset: removing the stack of the Compose project gravenward ($found) with its volumes"
+  stack=true
+  compose_step "down -v" down -v --remove-orphans
+fi
 stack=true
-compose_step "down -v" down -v --remove-orphans
 if $build; then
   progress "building the images and starting the stack (the first build takes some minutes)"
   compose_step "up -d --build" up -d --build
@@ -287,6 +370,9 @@ else
 fi
 progress "waiting up to 180 s for $health/healthz/ready"
 wait_ready
+gateway_container=$("${compose[@]}" ps -a -q gateway) || setup_error "docker compose ps failed"
+# The image the stack's gateway runs, by ID, whatever name Compose gave it.
+gateway_image=$(docker inspect -f '{{.Image}}' "$gateway_container") || setup_error "cannot find the gateway's image"
 
 echo "Gravenward demo (DEMO-1) on the Compose stack: the gateway at $gateway, Keycloak at $keycloak"
 echo
@@ -294,10 +380,10 @@ echo
 form='grant_type=password&client_id=permits-portal&scope=openid'
 form="$form&username=demo-contractor&password=demo-only-contractor-password"
 status=$(printf '%s' "$form" \
-  | curl -s --noproxy '*' --max-time 30 -o "$work/token.json" -w '%{http_code}' --data @- \
+  | curl -q -s --noproxy '*' --max-time 30 -o "$work/token.json" -w '%{http_code}' --data @- \
     "$keycloak/realms/county/protocol/openid-connect/token") || status=000
 rc=0
-"${check[@]}" token "$status" "$work/token.json" "$auth" || rc=$?
+"${check[@]}" token "$status" "$work/token.json" "$auth" demo-contractor permits-portal ContractorPortal || rc=$?
 rm -f "$work/token.json"
 [ "$rc" -eq 0 ] || setup_error "no token for demo-contractor"
 
@@ -317,6 +403,7 @@ soap_step 3 "wrong operation: demo-contractor deletes permit P-1001 (DeletePermi
 # The SOAPAction check (POL-6) comes before the token and the rules, so the entry has no operation and no caller.
 soap_step 4 "SOAP mismatch: a DeletePermit body sent with SOAPAction GetPermitStatus" \
   GetPermitStatus "$work/delete.xml" "$(expect 403 '"soap_action_mismatch"' null null null)"
+rm -f "$auth"
 
 if $tamper; then
   progress "sending GET /api/records/health until the audit log has rotated, for the tamper test"
@@ -331,10 +418,12 @@ copy_audit "$work/audit"
 rc=0
 "${check[@]}" stopped "$work/audit" || rc=$?
 count "$rc"
+echo "   run:    gravenward verify /demo/audit --json in a container of the gateway image with a read-only root and no"
+echo "           network; /demo/audit is a throwaway volume holding the copy, mounted read-only (:ro, VER-5)"
 run_verify "$work/audit" '{"result":"ok"}'
 
 echo
-echo "6. edited line: in a second copy, step 1's decision entry says deny instead of allow"
+echo "6. edited line: in a second copy, step 1's decision entry says deny instead of allow; verify runs as in step 5"
 submit_id=$("${check[@]}" request-id "$work/headers-1") || submit_id=
 if [ -z "$submit_id" ]; then
   echo "   FAILED: step 1 gave no request ID to find its entry by"

@@ -29,14 +29,10 @@ jobs:
         run: shellcheck scripts/*.sh
 
       - name: Scripts keep to bash 3.2 (macOS)
-        # T19: a grep for the bash 4 features most likely to slip in (see the top of scripts/demo.sh), outside
-        # comments. Not a full check: an empty "${array[@]}" under set -u, for one, it cannot see.
-        run: |
-          if grep -HnE '(declare|local|typeset) +-[a-zA-Z]*[An]|\b(mapfile|readarray|coproc)\b|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)[^}]*\}|&>>|\|&|\[-[0-9]+\]|;;&|\bwait -n\b' \
-            scripts/*.sh | grep -vE '^[^:]+:[0-9]+: *#'; then
-            echo 'scripts/*.sh use a feature that bash 3.2, the bash of macOS, does not have'
-            exit 1
-          fi
+        # T19: bash 4 and 5 features outside comments and strings, including those that only fail when the line runs
+        # (mapfile, ${x,,}, [[ -v ...), which the macos-bash job's bash -n cannot see. Not a full check: an empty
+        # "${array[@]}" under set -u, for one, it cannot see either.
+        run: python3 -I scripts/check-bash32.py scripts/*.sh
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -289,6 +285,32 @@ jobs:
           test "$out" = "$expected" || { echo "unexpected output:"; echo "$out"; exit 1; }
 
 
+  macos-bash:
+    # T19: the scripts parse with macOS's own /bin/bash, 3.2, and their argument handling runs on it. No .NET or Docker.
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Scripts parse and print their help with /bin/bash 3.2
+        run: |
+          /bin/bash --version | head -n 1
+          /bin/bash -c 'test "${BASH_VERSINFO[0]}" -eq 3' || { echo '/bin/bash is not bash 3'; exit 1; }
+          # bash -n reads one script per run; a second name would only be its $1.
+          for script in scripts/*.sh; do
+            echo "bash -n $script"
+            /bin/bash -n "$script"
+          done
+          /bin/bash scripts/demo.sh --help > /dev/null
+          /bin/bash scripts/tamper-test.sh --help > /dev/null
+          set +e
+          /bin/bash scripts/demo.sh --no-such-option 2> /dev/null
+          code=$?
+          set -e
+          test "$code" -eq 2 || { echo "demo.sh --no-such-option exited $code, expected 2"; exit 1; }
+
   docker:
     # T18: the gateway image (NFR-5) and the Compose stack (NFR-7), with the Compose suite against it (TST-2).
     runs-on: ubuntu-latest
@@ -531,11 +553,9 @@ jobs:
         run: bash scripts/tamper-test.sh --audit-dir "$RUNNER_TEMP/compose-audit" --no-build
 
       - name: Demo (DEMO-1)
-        # T19: on a clean stack of its own, with the images built above. The stack the steps above used is removed
-        # with its volumes first; the demo removes its own at the end, and fails on any outcome it does not expect.
-        run: |
-          docker compose -f "$COMPOSE_FILE_PATH" down -v
-          bash scripts/demo.sh --no-build
+        # T19: on a clean stack of its own, with the images built above. --reset removes the stack the steps above used,
+        # with its volumes, first; the demo removes its own at the end, and fails on any outcome it does not expect.
+        run: bash scripts/demo.sh --reset --no-build
 
       - name: Image sizes
         if: always()
