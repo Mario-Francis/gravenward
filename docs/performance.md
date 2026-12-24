@@ -2,7 +2,7 @@
 
 This page reports the load test of T24: added latency (NFR-1), memory (NFR-3) and startup time (NFR-4) of the gateway, and the audit chain after the load (TST-4, AUD-8). Requirement IDs point to [requirements.md](requirements.md).
 
-> **No results yet.** Every result below is to be filled from a recorded run of the `Load test` workflow, with that run's link. Nothing on this page is an estimate or a number from anywhere else (AGENTS.md, rule 4).
+Every result below is from one recorded run of the `Load test` workflow, [run 51642547529, attempt 1](https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1), copied from that run's job log (the `summary.md` and `results.json` that the job prints, and the output of the load test step). Nothing on this page is an estimate or a number from anywhere else (AGENTS.md, rule 4), except the added latency, which is an estimate as [Added latency](#added-latency-nfr-1) explains, and the two unit conversions marked as such.
 
 **These are shared-runner numbers.** The recorded run is on a GitHub-hosted runner, a virtual machine that other workloads share. Its numbers say how the gateway did on that runner on that day, not what it does on a dedicated host. [Rerunning on chosen hardware](#rerunning-on-chosen-hardware) says how to measure on a machine of your own choice.
 
@@ -10,11 +10,11 @@ This page reports the load test of T24: added latency (NFR-1), memory (NFR-3) an
 
 | | |
 |---|---|
-| Run | _to be filled from run \<link\>_ |
-| Commit | _to be filled from run \<link\>_ |
-| Gateway version (`--version`) | _to be filled from run \<link\>_ |
-| k6 | `grafana/k6:2.4.0`, pinned by digest (see [k6](#k6)) |
-| Artifact | `load-test-results-<run id>-<attempt>` of that run: `results.json`, `summary.md`, the k6 summaries, the `docker stats` samples, the start times and `gravenward verify`'s output |
+| Run | <https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1> (started `2026-12-24T18:20:56Z`, 3 runs); the load test reported `every check passed` |
+| Commit | `9ef6c8e34097c33a5e4cbb79f3b9b0dd496442a5` |
+| Gateway version (`--version`) | `gravenward 0.1.0-load.3 (commit 9ef6c8e34097, built 2026-12-24T18:19:46Z)` |
+| k6 | `grafana/k6:2.4.0`, pinned by digest (see [k6](#k6)); `k6 v2.4.0 (commit/dd9395906d, go1.27.3, linux/amd64)` |
+| Artifact | `load-test-results-51642547529-1` of that run (kept 90 days): `results.json`, `summary.md`, the k6 summaries, the `docker stats` samples, the start times and `gravenward verify`'s output |
 
 ### Earlier runs
 
@@ -25,50 +25,60 @@ These two runs of the same job came before the recorded one. Their numbers are n
 
 ## Hardware
 
-Filled from the recorded run's `hardware.json` and `limits.json`, which `scripts/load-test.sh` writes from `/proc/cpuinfo`, `nproc`, `free -m`, `docker info` and `docker inspect` on the runner itself.
+Filled from the recorded run's `hardware.json` and `limits.json`, which `scripts/load-test.sh` writes from `/proc/cpuinfo`, `nproc`, `free -m`, `docker info` and `docker inspect` on the runner itself, as `results.json` (`hardware`, `method.gateway_limits`) and the load test step print them in the job log.
 
 | | |
 |---|---|
-| Runner | _to be filled from run \<link\>_ (GitHub-hosted, `ImageOS` and `ImageVersion`) |
-| CPU model (`/proc/cpuinfo`) | _to be filled from run \<link\>_ |
-| Processors (`/proc/cpuinfo`, `nproc`) | _to be filled from run \<link\>_ |
-| Memory (`free -m`) | _to be filled from run \<link\>_ |
-| Docker (`docker info`: version, CPUs, memory, cgroup version and driver) | _to be filled from run \<link\>_ |
-| Kernel (`uname -srm`) | _to be filled from run \<link\>_ |
-| Gateway container limits (`docker inspect`: `NanoCpus`, `Memory`) | _to be filled from run \<link\>_; the script fails the run unless they are 2 CPUs and 4 GiB |
+| Runner | GitHub-hosted (`RUNNER_ENVIRONMENT` `github-hosted`, `RUNNER_OS` `Linux`, `RUNNER_ARCH` `X64`), `ImageOS` `ubuntu26`, `ImageVersion` `20261214.36.1` (the job's runner image: `ubuntu-26.04`, version `20261214.36.1`) |
+| CPU model (`/proc/cpuinfo`) | AMD EPYC 7763 64-Core Processor |
+| Processors (`/proc/cpuinfo`, `nproc`) | 4 processors in `/proc/cpuinfo`, `nproc` 4 |
+| Memory (`free -m`, in mebibytes) | Mem: total 15983, used 2223, free 9438, shared 72, buff/cache 4738, available 13759; Swap: total 3071, used 0, free 3071 |
+| Docker (`docker info`: version, CPUs, memory, cgroup version and driver) | 29.4.2, 4 CPUs, `MemTotal` 16759398400 bytes (15983.0 MiB in `summary.md`), cgroup v2, driver `systemd`; storage driver `overlayfs`, Ubuntu 26.04.1 LTS; Docker Compose 5.1.3 |
+| Kernel (`uname -srm`) | Linux 7.0.0-1024-azure x86_64 |
+| Gateway container limits (`docker inspect`: `NanoCpus`, `Memory`) | `NanoCpus` 2000000000, `Memory` 4294967296, that is 2 CPUs and 4 GiB; the script fails the run unless they are 2 CPUs and 4 GiB. NFR-1 says 4 GB: 4 GiB is 4.294967296 GB (converted, 1 GiB = 1.073741824 GB), so the limit is a little above it |
+
+The gateway's 2 CPUs are 2 of the runner's 4 processors, which it shares with the rest of the stack and with k6 ([The stack](#the-stack)).
 
 ## Results
+
+The run did 3 runs, each a `direct` and a `gateway` k6 run. Every run counted: no errors, no dropped iterations, at least 25 memory readings in the last 30 s, and the decision entries matched (the `problems` lists in `results.json` are empty).
 
 ### Added latency (NFR-1)
 
 Target: 95th percentile under 10 ms. Every run is listed, not the best one. A run with errors or dropped iterations does not count, and the job fails.
 
+Measured minute at 200 requests per second, after 30 s of warm-up, as `summary.md` gives them (`results.json` has the unrounded values):
+
 | Run | Target | Sent (warm-up + measured) | Rate reached | Errors | Dropped iterations | p50 | p95 | p99 |
 |---|---|---|---|---|---|---|---|---|
-| 1 | direct | _to be filled from run \<link\>_ | | | | | | |
-| 1 | gateway | _to be filled from run \<link\>_ | | | | | | |
-| 2 | direct | _to be filled from run \<link\>_ | | | | | | |
-| 2 | gateway | _to be filled from run \<link\>_ | | | | | | |
-| 3 | direct | _to be filled from run \<link\>_ | | | | | | |
-| 3 | gateway | _to be filled from run \<link\>_ | | | | | | |
+| 1 | direct | 6001 + 12001 | 200.02/s | 0 | 0 | 0.22 ms | 0.27 ms | 0.31 ms |
+| 1 | gateway | 6001 + 12001 | 200.02/s | 0 | 0 | 0.62 ms | 0.76 ms | 1.30 ms |
+| 2 | direct | 6001 + 12001 | 200.02/s | 0 | 0 | 0.23 ms | 0.27 ms | 0.31 ms |
+| 2 | gateway | 6000 + 12001 | 200.02/s | 0 | 0 | 0.65 ms | 0.79 ms | 1.07 ms |
+| 3 | direct | 6001 + 12001 | 200.02/s | 0 | 0 | 0.23 ms | 0.27 ms | 0.31 ms |
+| 3 | gateway | 6001 + 12001 | 200.02/s | 0 | 0 | 0.63 ms | 0.76 ms | 0.96 ms |
 
 Estimate of added latency, the gateway run's percentile minus the direct run's. The two are separate k6 runs, one after the other, so the difference is an estimate, not a per-request measurement.
 
-| Run | p50 | p95 | p99 |
-|---|---|---|---|
-| 1 | _to be filled from run \<link\>_ | | |
-| 2 | _to be filled from run \<link\>_ | | |
-| 3 | _to be filled from run \<link\>_ | | |
+| Run | Counts | p50 | p95 | p99 |
+|---|---|---|---|---|
+| 1 | yes | +0.40 ms | +0.49 ms | +0.99 ms |
+| 2 | yes | +0.42 ms | +0.51 ms | +0.76 ms |
+| 3 | yes | +0.41 ms | +0.49 ms | +0.65 ms |
+
+Against the target: in each of the three runs the estimated added p95 (+0.49 ms, +0.51 ms, +0.49 ms) is under 10 ms, and so is the gateway run's whole p95 (0.76 ms, 0.79 ms, 0.76 ms), which does not depend on the subtraction. This is on a shared runner, with k6, the gateway and LegacyRecords on one host and one Compose network, so the extra hop through the gateway crosses no real network; where the gateway and the system behind it are on different hosts, that network time comes on top and was not measured here.
 
 ### Memory (NFR-3)
 
-Target: under 256 MB. The gateway container during each gateway run.
+Target: under 256 MB. The gateway container during each gateway run, `docker stats`' memory usage, in MiB as the log gives it.
 
 | Run | Peak (warm-up and measured minute) | Mean over the last 30 s of the measured minute | Readings in those 30 s |
 |---|---|---|---|
-| 1 | _to be filled from run \<link\>_ | | |
-| 2 | _to be filled from run \<link\>_ | | |
-| 3 | _to be filled from run \<link\>_ | | |
+| 1 | 86.0 MiB | 78.0 MiB | 30 |
+| 2 | 87.9 MiB | 69.8 MiB | 30 |
+| 3 | 79.4 MiB | 69.7 MiB | 30 |
+
+Against the target: what was measured is MiB, and the target is in MB (1 MiB = 1.048576 MB). Converted, 256 MB is 244.140625 MiB. The highest reading of any gateway run, 87.9 MiB (run 2), is under that, and so is every mean. These readings cover 90 s of load at 200 requests per second each time; memory over a longer run or another load was not measured.
 
 ### Startup (NFR-4)
 
@@ -76,22 +86,25 @@ Target: under 5 s with reachable issuers.
 
 | | |
 |---|---|
-| Median of 10 starts | _to be filled from run \<link\>_ |
-| Slowest start | _to be filled from run \<link\>_ |
-| All 10 starts | _to be filled from run \<link\>_ |
-| Longest gap between two readiness polls | _to be filled from run \<link\>_ |
+| Median of 10 starts | 665.0 ms |
+| Slowest start | 701.7 ms |
+| All 10 starts | 701.5, 652.1, 701.4, 652.2, 655.9, 652.6, 701.4, 652.2, 701.7, 674.2 ms |
+| Longest gap between two readiness polls | 53.2 ms (polled every 50 ms) |
+
+Against the target: all 10 starts, the slowest 701.7 ms, are under 5 s. They are restarts with the image already on the runner and Keycloak up, as [Startup](#startup) describes; the readiness polls are about 50 ms apart, so each time can be up to one poll gap later than the moment the gateway became ready.
 
 ### Audit chain after the load (TST-4, AUD-8)
 
 | | |
 |---|---|
-| Requests k6 sent through the gateway, all runs, warm-up included | _to be filled from run \<link\>_ |
-| Decision entries in the chain | _to be filled from run \<link\>_ |
-| `gravenward verify` | _to be filled from run \<link\>_ |
+| Requests k6 sent through the gateway, all runs, warm-up included | 54005 |
+| Decision entries added by each k6 run | direct runs 0 each; gateway runs 18002, 18001 and 18002 |
+| Decision entries in the chain | 54005 (of them the load test's allowed request: 54005); completion entries: 54005; log files: 1 |
+| `gravenward verify` | exit 0, 108054 entries in 1 files checked, 0 warnings |
 
 ## Method
 
-The workflow `.github/workflows/load-test.yml` runs `scripts/load-test.sh` in one job. The script sets up the stack once, measures startup, then does every run, one after the other, and writes `results.json` and `summary.md`; the job prints `summary.md` to its job summary and uploads everything as an artifact. `scripts/load-test.py` does the sampling, the start timing and the arithmetic; `tests/load/records.js` is the k6 script.
+The workflow `.github/workflows/load-test.yml` runs `scripts/load-test.sh` in one job. The script sets up the stack once, measures startup, then does every run, one after the other, and writes `results.json` and `summary.md`; the job prints `summary.md` to its job summary, prints `summary.md` and `results.json` to its log, and uploads everything as an artifact. `scripts/load-test.py` does the sampling, the start timing and the arithmetic; `tests/load/records.js` is the k6 script.
 
 ### The stack
 
