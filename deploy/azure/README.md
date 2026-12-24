@@ -187,8 +187,9 @@ reads the chain from the last line on disk, as a start does (the other gateway m
 before it writes anything. A heartbeat that takes 5 seconds or more from its read to its forced write (an SMB stall,
 or a pause between the two) could have written over another gateway's takeover unseen, so the holder then writes
 nothing until it has taken the record again as a takeover does (write, wait 10 seconds, read back): it is ready
-again about 15 seconds later if no other gateway is there (and writes `gateway_start` first if another gateway wrote
-to the chain meanwhile, `audit_written_while_unsure`), and waits as above if one is. Reads and writes of the
+again about 15 seconds later if no other gateway is there (and writes `gateway_start` first if the last line on disk
+is not the last one it knows it wrote, as when another gateway wrote to the chain meanwhile,
+`audit_written_while_unsure`), and waits as above if one is. Reads and writes of the
 record that fail are tried again every second, for as long as it takes. The CI job checks each of these cases: the
 second gateway is never ready while the first runs, is ready about 40 seconds after the first is killed, two gateways
 racing for a stale record leave one writer, a paused holder writes nothing after another took over, waits for that
@@ -227,8 +228,17 @@ What this means for operations:
   the other writer stopped cleanly, which removes its record, at once. It then continues the chain after the other
   writer's last entry; if the folder's log files are gone by then (moved aside or deleted), it starts a new chain
   there as a start in an empty folder does and logs `audit_chain_lost` with the `instance_id` of the chain that is
-  gone and the last `seq` it wrote there, and the anchors of that chain show the loss (VER-3). The same holds when a
-  gateway recovers from a write error. Still find the other writer and stop it (a second app or revision on the
+  gone and the last `seq` it wrote there. The same holds when a gateway recovers from a write error, and when the
+  audit folder itself was removed or renamed (`audit_folder_gone`: the gateway takes the lock and the owner record
+  again, which creates the folder). Only anchors show such a loss (VER-3), and only for entries that were forced to
+  disk and anchored before the files went; the warning says which check finds it. When the new chain kept the old
+  `instance_id` (the folder's `instance_id` file was still there),
+  `gravenward verify <copy of the audit folder> --anchors anchors.jsonl` (see "Exporting anchors") reports the old
+  chain's anchors as `hash_differs` or `missing_from_chain` and exits 1. When the `instance_id` file went too, the new
+  chain has a new `instance_id`, and the same command lists the old chain's anchors as `other_instance_not_checked`
+  and exits 0: put the copy of the audit folder in an empty parent folder and run
+  `gravenward verify <parent folder> --all-instances --anchors anchors.jsonl`, which reports the old `instance_id` as
+  `log_missing` and exits 1. Still find the other writer and stop it (a second app or revision on the
   share, or a replica the platform left running): while it runs, this gateway stays not ready, and two copies on one
   share are a deployment fault that the owner record only contains. A restart is not needed, but if you restart the
   revision, do it as `update.sh` does, not with `az containerapp revision restart` (see "After changing the policy or

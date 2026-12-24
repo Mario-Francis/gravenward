@@ -109,6 +109,45 @@ public sealed class AuditWriterStartTests : IDisposable
         await FinishesTheFirstStartAsync();
     }
 
+    // Section 7.5: the folder inspection found an empty first log file, but the file opened for chain_start holds bytes
+    // (an SMB client can answer a length it has cached, and the inspection reads the length by name): chain_start never
+    // goes after them. The writer faults, and the retry reads the folder again, here a partly written line, which it
+    // moves aside before it finishes the first start (AUD-12).
+    [Fact]
+    public async Task FirstLogFileThatHoldsBytesOnceOpenedGetsNoChainStartAfterThem()
+    {
+        _folder.WriteText("instance_id", _unfinishedInstanceId + "\n");
+        _folder.WriteBytes("audit-000001.jsonl", []);
+        var partial = "{\"type\":\"cut"u8.ToArray();
+        var opens = 0;
+        Stream OpenLog(string path)
+        {
+            // Bytes that the inspection did not see.
+            if (Interlocked.Increment(ref opens) == 1)
+            {
+                _folder.AppendBytes("audit-000001.jsonl", partial);
+            }
+
+            return new ControlledStream(path);
+        }
+
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, openLog: OpenLog, retryInterval: TimeSpan.FromMilliseconds(200)),
+            AuditWriterStatus.Faulted);
+
+        var faulted = await writer.Started;
+        Assert.Equal(
+            $"{_folder.FirstLogPath} holds {partial.Length} bytes now, though the folder held no entry when it was "
+                + "read: not starting a new chain there; the folder is read again at the retry (section 7.5)",
+            faulted.Reason);
+        await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
+        var entries = ReadChain(_folder.FirstLogPath);
+        Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
+        Assert.Equal("partial_line", Text(entries[1], "reason"));
+        Assert.Equal(_unfinishedInstanceId, Text(entries[0], "instance_id"));
+        Assert.Equal(partial, _folder.ReadBytes("audit-000001.jsonl.partial"));
+    }
+
     // QA (section 7.5): a first log file that is not there yet is created on its own and the folder forced to disk before
     // the file is opened for entries, as a rotation creates the next one, so the file is there after a power loss. In
     // an empty folder instance_id is created, and the folder synced, first. Before either, the owner record is created

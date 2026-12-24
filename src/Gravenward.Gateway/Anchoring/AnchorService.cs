@@ -216,12 +216,11 @@ internal sealed partial class AnchorService : BackgroundService
     {
         var synced = _writer.LastSynced;
 
-        // Section 7.5: the writer started a new chain, as the log files of the last anchor's chain were gone. The new
-        // chain is anchored as at a start, at once once its gateway_start is on disk, and its seq are not compared with
-        // the other chain's; an anchor_emitted still owed to the chain that is gone goes with it.
-        if (_last is { } anchored
-            && synced is not null
-            && !string.Equals(synced.InstanceId, anchored.InstanceId, StringComparison.Ordinal))
+        // Section 7.5: the writer started a new chain, as the log files of the last anchor's chain were gone; it may
+        // keep that chain's instance_id (an unfinished first start), so the writer's generation tells them apart. The
+        // new chain is anchored as at a start, at once once its gateway_start is on disk, and its seq are not compared
+        // with the other chain's; an anchor_emitted still owed to the chain that is gone goes with it.
+        if (_last is { } anchored && synced is not null && !IsSameChain(anchored, synced))
         {
             _last = null;
             _lastTriedAt = null;
@@ -270,6 +269,10 @@ internal sealed partial class AnchorService : BackgroundService
         _lastTriedAt = _time.GetTimestamp();
     }
 
+    // Whether two points are in one chain of the writer, whose seq can be compared.
+    private static bool IsSameChain(AuditSyncPoint one, AuditSyncPoint other) =>
+        one.Generation == other.Generation && string.Equals(one.InstanceId, other.InstanceId, StringComparison.Ordinal);
+
     // Until the last tick before the interval is over, so that anchors are never more than the interval apart.
     private bool IntervalPending() =>
         _lastTriedAt is { } triedAt && _time.GetElapsedTime(triedAt) <= Interval - PollInterval;
@@ -311,10 +314,15 @@ internal sealed partial class AnchorService : BackgroundService
     }
 
     // Under _gate. Starts the owed write unless one is under way; one at a time, and only while the writer can take it,
-    // which it never can after gateway_stop (section 7.7).
+    // which it never can after gateway_stop (section 7.7), and while it still writes the anchor's chain: once it has
+    // started a new one, Emit drops the owed entry at the next tick, as it would name an entry of another chain.
+    // Readiness is read before the synced point, which the writer moves to a new chain before it is ready there.
     private Task RecordIfOwed()
     {
-        if (_recordOwed && _recording.IsCompleted && _writer.State.IsReady)
+        if (_recordOwed
+            && _recording.IsCompleted
+            && _writer.State.IsReady
+            && (_writer.LastSynced is not { } synced || IsSameChain(_last!, synced)))
         {
             _recording = RecordAsync(_last!);
         }

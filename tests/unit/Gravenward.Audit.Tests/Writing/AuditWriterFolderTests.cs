@@ -354,8 +354,11 @@ public sealed class AuditWriterFolderTests : IDisposable
     }
 
     // Section 7.5: a file in the folder that cannot be looked up (here the folder cannot be searched, as a share that
-    // cannot be reached answers) is not a missing file: Inspect throws, so the writer faults and tries again, rather
-    // than taking the folder for one with log files and no instance_id, which fails it for good.
+    // cannot be reached answers) is not a missing file: Inspect throws rather than taking the folder for one with log
+    // files and no instance_id, which it would report as a Problem, and a Problem fails the writer for good. This test
+    // checks the inspection only: the writer's own folder check and owner record read fail first in a folder that
+    // cannot be searched, and the writer treats an exception of the inspection, as of any step there, as a fault to
+    // try again (OpenChainAsync).
     [Fact]
     public async Task InspectThrowsWhenAFileCannotBeLookedUp()
     {

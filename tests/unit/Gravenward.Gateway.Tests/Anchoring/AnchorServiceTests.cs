@@ -392,9 +392,13 @@ public sealed class AnchorServiceTests
 
     // Section 7.5 (Draft 32): log files that are gone when the writer recovers from a fault give a new chain, as at a
     // start. Its seq start again at 0, so it is anchored as at a start, from its gateway_start, at once, and never
-    // left behind the seq of the chain that is gone.
-    [Fact]
-    public async Task NewChainAfterTheLogFilesAreGoneIsAnchoredAsAtAStart()
+    // left behind the seq of the chain that is gone, also when it keeps that chain's instance_id (an unfinished first
+    // start): the writer's generation tells the chains apart. The last anchor of the chain that is gone is not sent
+    // again, and no anchor_emitted names it in the new chain.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewChainAfterTheLogFilesAreGoneIsAnchoredAsAtAStart(bool keepInstanceId)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var harness = AnchorHarness.Create(controlledLog: true);
@@ -404,7 +408,11 @@ public sealed class AnchorServiceTests
         await WaitForEntriesAsync(harness, entries => entries.Count(IsAnchorEmitted) == 1);
 
         File.Delete(Path.Combine(harness.Audit.Folder, "audit-000001.jsonl"));
-        File.Delete(Path.Combine(harness.Audit.Folder, "instance_id"));
+        if (!keepInstanceId)
+        {
+            File.Delete(Path.Combine(harness.Audit.Folder, "instance_id"));
+        }
+
         harness.LogFile!.Fault = new IOException("No space left on device");
         var lost = await harness.Writer.AppendAsync(
             new JsonObject { [AuditFields.Type] = "decision" }, cancellationToken);
@@ -419,8 +427,10 @@ public sealed class AnchorServiceTests
         Assert.Equal(2, records.Count);
         var entries = await WaitForEntriesAsync(harness, entries => entries.Count(IsAnchorEmitted) == 1);
         Assert.Equal("chain_start,gateway_start,anchor_emitted", Types(entries));
+        Assert.Equal(1L, harness.Writer.GatewayStartSeq);
         Assert.Equal(harness.Writer.GatewayStartSeq, records[1].Seq);
-        Assert.NotEqual(first.Attributes["instance_id"], records[1].Attributes["instance_id"]);
+        Assert.Equal(keepInstanceId, Equals(first.Attributes["instance_id"], records[1].Attributes["instance_id"]));
+        Assert.NotEqual(first.Hash, records[1].Hash);
         AssertAnchors(entries[1], records[1]);
         AssertAnchorEmitted(entries[2], entries[1]);
     }

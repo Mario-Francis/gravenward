@@ -186,7 +186,7 @@ public sealed class VerifyWriterTests : IDisposable
 
         public override bool CanWrite => true;
 
-        public override long Length => throw new NotSupportedException();
+        public override long Length => _inner.Length;
 
         public override long Position
         {
