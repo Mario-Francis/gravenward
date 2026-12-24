@@ -575,3 +575,39 @@ jobs:
           docker compose -f "$COMPOSE_FILE_PATH" down -v || true
           docker rm -f gravenward-smoke gravenward-no-audit || true
           docker volume rm gravenward-smoke-audit || true
+
+  smb-lock:
+    # T21 spike: the audit lock (AUD-13) on Linux cifs mounts of a Samba share on 127.0.0.1, against the code as it is.
+    # Reports only: the script exits 0 whatever it sees (2 on a setup error). Add --strict once the lock is fixed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the gateway (Release)
+        run: dotnet build src/Gravenward.Gateway/Gravenward.Gateway.csproj --configuration Release
+
+      - name: Install Samba and cifs-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba cifs-utils
+
+      - name: Audit lock on an SMB mount (spike)
+        run: |
+          set -o pipefail
+          bash scripts/smb-lock-test.sh | tee "$RUNNER_TEMP/smb-lock.txt"
+          {
+            echo '### Audit lock on an SMB mount (T21 spike)'
+            echo '```'
+            sed -n '/^SUMMARY$/,$p' "$RUNNER_TEMP/smb-lock.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
