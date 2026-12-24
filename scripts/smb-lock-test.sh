@@ -1,41 +1,54 @@
 #!/usr/bin/env bash
-# T21 spike: does the audit lock (AUD-13) hold on an SMB (cifs) mount? Linux only, with sudo, Samba and cifs-utils.
-# bash 3.2 or later, curl and python3. The usage text below is the documentation.
+# T21: the audit lock and the owner record (AUD-13, section 7.5) on SMB (cifs) mounts. Linux only, with sudo, Samba and
+# cifs-utils. bash 3.2 or later, curl and python3. The usage text below is the documentation.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/smb-lock-test.sh [--strict] [--gateway-dll <path>]
+Usage: scripts/smb-lock-test.sh [--gateway-dll <path>] [--cli-dll <path>]
 
-Tests the gateway's audit lock (AUD-13) on Linux cifs mounts of a Samba share served on 127.0.0.1, with the code as
-it is: nothing is changed or rebuilt. Needs root through sudo (passwordless when not run as root), Samba (smbd,
-smbpasswd) and cifs-utils (mount.cifs), which it does not install, and the gateway's Release build.
+Tests that two gateways never write one audit chain when their audit folder is on one Samba share, served on
+127.0.0.1 and mounted twice through cifs as two hosts would mount it (AUD-13, section 7.5). Operating-system locks may
+not reach across SMB clients, so the gateway also keeps the owner record, gravenward.owner. Needs root through sudo
+(passwordless when not run as root), Samba (smbd, smbpasswd) and cifs-utils (mount.cifs), which it does not install,
+and the Release builds of the gateway and the CLI. Nothing is changed or rebuilt.
 
 It starts its own smbd, with its own configuration, user database and share in a temporary folder, on port 4450 (so
 that a system smbd on 445 is left alone), and adds the Samba user for the current Unix user with a random password.
-It mounts the share four times, each with vers=3.1.1,nosharesock and its own session:
+It mounts the share several times, each with vers=3.1.1,nosharesock and its own session:
 
-  brl A, brl B      default locking: flock is sent to the server as an SMB byte-range lock
+  brl A, brl B      default locking (as Azure Files is mounted): flock is sent to the server as a byte-range lock
   nobrl A, nobrl B  nobrl: locks stay in this machine's kernel, per mount
+  two more pairs    a share with oplocks and leases off, and the default share with cache=none
 
-First a python3 probe (fcntl.flock LOCK_EX|LOCK_NB) shows what the kernel itself answers, by errno name: a holder on
-mount A, a second open of the file in the holder (as the gateway's own check does), and another process on A and on B.
+First a python3 probe (flock, POSIX and OFD locks) shows what the kernel itself answers, by errno name: a holder on
+mount A, a second open of the file in the holder (as the gateway's own check does), and another process on A and on
+B. The probes only report.
+
 Then it runs the built gateway (dotnet Gravenward.Gateway.dll) with a public-only policy, telemetry off and
-GRAVENWARD_AUDIT_DIR on a mount, each instance on its own ports, and reports:
+GRAVENWARD_AUDIT_DIR on the brl mounts, one folder of the share through both, each instance on its own ports, and
+checks, with the owner record's stale time of 30 s and the takeover's 10 s:
 
-  brl:   is A ready within 30 s, and its lock log lines; is B, on the other mount, ready within 20 s; after a SIGTERM
-         to A, is B ready within 20 s; after a kill -9 of B, is a new gateway on mount A ready within 30 s
-  nobrl: is A ready within 30 s; is B ready within 20 s while A runs (it should be: the lock is node-local)
+  1. A on mount A is ready; B on mount B is never ready over 50 s while A runs, and A stays ready.
+  2. After a kill -9 of A, B is ready within 60 s, and not sooner than 25 s: it waited for A's record to go stale.
+  3. A paused holder fences itself: A2 starts on mount A, B is stopped with SIGSTOP until A2 has taken over (more
+     than 30 s), then continued with SIGCONT and sent requests. 15 s later B is not ready and has logged why, nothing
+     was written after A2 took over, and A2 is still ready.
+  4. Two starters racing on a stale record leave one writer: after a kill -9 of A2 and B, C (mount A) and D (mount B)
+     start at once; one is ready within 90 s, and 20 s later exactly one of them is ready.
+  5. A clean stop removes the record: the one that is ready exits 0 after SIGTERM and gravenward.owner is gone; E on
+     mount B is then ready within 20 s.
+  6. gravenward verify (the CLI) checks the folder: it exits 0 (so no bad_json and no break in the chain), and the
+     chain holds one chain_start, five gateway_start entries (A, B, A2, the winner of 4 and E) and two gateway_stop
+     entries (the winner and E), so neither the paused B nor the loser of 4 wrote anything.
 
-Then the gateways' logs and a SUMMARY block.
+Then the gateways' logs, the CLI's report and a SUMMARY block.
 
-  --strict              Exit 1 unless the secure behaviour is seen: brl A ready, brl B not ready while A runs, brl B
-                        ready after A stops, and nobrl B ready while nobrl A is ready (the control shows that a lock
-                        that is not shared is seen as such). For use once the lock is fixed.
   --gateway-dll <path>  The gateway to run; default src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll.
+  --cli-dll <path>      The CLI for gravenward verify; default src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll.
   --help                Print this help.
 
-Exit codes: 0 done (always, without --strict); 1 with --strict, the secure behaviour was not seen; 2 usage or setup
+Exit codes: 0 every gateway check passed; 1 a gateway check failed (the SUMMARY block says which); 2 usage or setup
 error, such as no sudo, a missing build or a share that does not mount. Everything it started is stopped, unmounted
 and removed at exit.
 EOF
@@ -51,23 +64,23 @@ setup_error() {
   exit 2
 }
 
-strict=false
 gateway_dll=
+cli_dll=
 while [ $# -gt 0 ]; do
   case $1 in
     --help)
       usage
       exit 0
       ;;
-    --strict)
-      strict=true
-      shift
-      ;;
-    --gateway-dll)
+    --gateway-dll | --cli-dll)
       if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#--}" != "$2" ]; then
-        usage_error "--gateway-dll needs a value"
+        usage_error "$1 needs a value"
       fi
-      gateway_dll=$2
+      if [ "$1" = --gateway-dll ]; then
+        gateway_dll=$2
+      else
+        cli_dll=$2
+      fi
       shift 2
       ;;
     *)
@@ -82,6 +95,10 @@ if [ -z "$gateway_dll" ]; then
   gateway_dll=$root/src/Gravenward.Gateway/bin/Release/net10.0/Gravenward.Gateway.dll
 fi
 [ -f "$gateway_dll" ] || setup_error "$gateway_dll is missing: build the gateway first (Release)"
+if [ -z "$cli_dll" ]; then
+  cli_dll=$root/src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll
+fi
+[ -f "$cli_dll" ] || setup_error "$cli_dll is missing: build the CLI first (Release)"
 for tool in dotnet curl python3; do
   command -v "$tool" > /dev/null || setup_error "$tool is not on the PATH"
 done
@@ -161,8 +178,7 @@ trap 'exit 2' HUP INT TERM
 as_root mkdir -p "$samba/lock" "$samba/state" "$samba/cache" "$samba/run" "$samba/ncalrpc" "$samba/bind-dns" \
   "$samba/log" || setup_error "cannot make the Samba folders"
 as_root mkdir -p -m 0700 "$samba/private" || setup_error "cannot make the Samba folders"
-mkdir -p "$share/probe-brl" "$share/probe-nobrl" "$share/probe-nolease" "$share/probe-nocache" "$share/brl" \
-  "$share/nobrl"
+mkdir -p "$share/probe-brl" "$share/probe-nobrl" "$share/probe-nolease" "$share/probe-nocache" "$share/brl"
 cat > "$conf" <<EOF
 [global]
   server role = standalone server
@@ -256,6 +272,7 @@ echo "kernel: $(uname -r)"
 echo "samba: $(as_root smbd -V 2> /dev/null || echo unknown)"
 echo "dotnet: $(dotnet --version 2> /dev/null || echo unknown)"
 echo "gateway: $gateway_dll"
+echo "cli: $cli_dll"
 echo "mounts (from /proc/mounts):"
 for mount in "$brl_a" "$brl_b" "$nobrl_a" "$nobrl_b"; do
   grep -F " $mount cifs " /proc/mounts | sed 's/^/  /' || echo "  $mount: not in /proc/mounts"
@@ -386,6 +403,9 @@ routes:
         public: true
 YAML
 instances=
+ready_answer=
+held_why=
+stopped=
 
 # start_gateway <name> <audit folder> <main port> <health port>: sets gateway_pid.
 start_gateway() {
@@ -396,19 +416,25 @@ start_gateway() {
   instances="$instances $1"
 }
 
+# is_ready <health port>: 0 when /healthz/ready answers 200 now. Sets ready_answer to the answer.
+is_ready() {
+  ready_answer=$(curl -s --max-time 1 -w ' %{http_code}' "http://127.0.0.1:$1/healthz/ready" 2> /dev/null) \
+    || ready_answer='(no answer)'
+  case $ready_answer in
+    *' 200') return 0 ;;
+  esac
+  return 1
+}
+
 # wait_ready <pid> <health port> <seconds>: 0 once /healthz/ready answers 200, else 1. Sets ready_answer to the last
 # answer.
+# shellcheck disable=SC2329 # invoked through succeeds below
 wait_ready() {
   local polls=$(($3 * 2)) i=0
-  ready_answer=
   while [ "$i" -lt "$polls" ]; do
-    ready_answer=$(curl -s --max-time 1 -w ' %{http_code}' "http://127.0.0.1:$2/healthz/ready" 2> /dev/null) \
-      || ready_answer='(no answer)'
-    case $ready_answer in
-      *' 200')
-        return 0
-        ;;
-    esac
+    if is_ready "$2"; then
+      return 0
+    fi
     if ! kill -0 "$1" 2> /dev/null; then
       ready_answer='(the process has exited)'
       return 1
@@ -419,37 +445,32 @@ wait_ready() {
   return 1
 }
 
-# check_ready <variable> <pid> <health port> <seconds>: sets the variable to yes or no (and ready_answer).
-check_ready() {
-  if wait_ready "$2" "$3" "$4"; then
-    printf -v "$1" '%s' yes
-  else
-    printf -v "$1" '%s' no
-  fi
+# stays_not_ready <pid> <health port> <seconds> <holder pid> <holder health port>: 0 when, over that time, the gateway
+# runs and never answers ready while the holder runs and always does. Sets held_why when it returns 1.
+stays_not_ready() {
+  local polls=$(($3 * 2)) i=0
+  held_why=
+  while [ "$i" -lt "$polls" ]; do
+    if is_ready "$2"; then
+      held_why="it answered ready after $((i / 2)) s"
+      return 1
+    fi
+    if ! kill -0 "$1" 2> /dev/null; then
+      held_why='it exited'
+      return 1
+    fi
+    if ! kill -0 "$4" 2> /dev/null || ! is_ready "$5"; then
+      held_why="the holder was not ready after $((i / 2)) s (last answer: $ready_answer)"
+      return 1
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  return 0
 }
 
-# lock_lines <name>: the instance's log lines about the lock and the writer's failure.
-lock_lines() {
-  local lines
-  lines=$(grep -E '"event":"audit_(lock_[a-z_]+|failed|faulted|still_faulted)"' "$work/$1.err" | head -n 8 || true)
-  if [ -n "$lines" ]; then
-    printf '%s\n' "$lines" | sed 's/^/    /'
-  else
-    echo '    (no lock lines)'
-  fi
-}
-
-# says_not_enforced <name>: whether the writer failed closed because the lock was not enforced.
-says_not_enforced() {
-  if grep -qF 'does not enforce the audit lock' "$work/$1.err"; then
-    echo yes
-  else
-    echo no
-  fi
-}
-
-# stop_gateway <pid> <signal>: sends it and waits up to 30 s for the exit. Sets stopped to how it ended.
-stop_gateway() {
+# kill_gateway <pid> <signal>: sends it and waits up to 30 s for the exit. Sets stopped to how it ended.
+kill_gateway() {
   local i=0 code=0
   kill "-$2" "$1" 2> /dev/null || true
   while kill -0 "$1" 2> /dev/null && [ "$i" -lt 60 ]; do
@@ -466,66 +487,252 @@ stop_gateway() {
   stopped="exited with $code"
 }
 
-# Set by check_ready.
-a_ready=
-b_ready=
-b_ready_after=
-c_ready=
-na_ready=
-nb_ready=
+# logged <name> <text>: whether the instance's log holds the text.
+logged() {
+  grep -qF -- "$2" "$work/$1.err"
+}
+
+# guard_of <name>: what kept the instance not ready, by its log: the owner record, the lock, or both.
+guard_of() {
+  local lock=no owner=no
+  if logged "$1" '"event":"audit_lock_held_elsewhere"'; then
+    lock=yes
+  fi
+  if logged "$1" '"event":"audit_owner_held_elsewhere"'; then
+    owner=yes
+  fi
+  case $lock$owner in
+    yesyes) echo 'the lock, then the owner record' ;;
+    yesno) echo 'the lock only (the lock reached across the mounts)' ;;
+    noyes) echo 'the owner record (the lock did not reach across the mounts)' ;;
+    *) echo 'neither (see its log)' ;;
+  esac
+}
+
+# audit_lines <name>: the instance's log lines about the lock, the owner record and the writer's failure.
+audit_lines() {
+  local lines
+  lines=$(grep -E '"event":"audit_(lock_[a-z_]+|owner_[a-z_]+|failed|faulted|still_faulted)"' "$work/$1.err" \
+    | head -n 12 || true)
+  if [ -n "$lines" ]; then
+    printf '%s\n' "$lines" | sed 's/^/    /'
+  else
+    echo '    (no audit lines)'
+  fi
+}
+
+# line_count: the lines in the chain's log files, read through mount A.
+line_count() {
+  local total=0 file lines
+  for file in "$chain_a"/audit-*.jsonl; do
+    [ -f "$file" ] || continue
+    lines=$(wc -l < "$file" | tr -d ' ')
+    total=$((total + lines))
+  done
+  echo "$total"
+}
+
+# owner_record: the owner record, read through mount A, for the log.
+owner_record() {
+  if [ -f "$chain_a/gravenward.owner" ]; then
+    tr -d '\n' < "$chain_a/gravenward.owner" 2> /dev/null || echo '(gone)'
+  else
+    echo '(none)'
+  fi
+}
+
+# check <yes|no> <what>: one of the gateway checks; any no fails the run.
+checks=
+failed=0
+check() {
+  local verdict=PASS
+  if [ "$1" != yes ]; then
+    verdict=FAIL
+    failed=$((failed + 1))
+  fi
+  echo "  $verdict  $2"
+  checks="$checks
+  $verdict  $2"
+}
+
+# succeeds <command>...: runs it in this shell, so that what it sets stays set, and sets ok to yes when it succeeds,
+# else to no. fails <command>...: the same, the other way round.
+ok=
+succeeds() {
+  if "$@"; then
+    ok=yes
+  else
+    ok=no
+  fi
+}
+fails() {
+  if "$@"; then
+    ok=no
+  else
+    ok=yes
+  fi
+}
+
+# Counts chain_start, gateway_start and gateway_stop in the complete lines of a folder's log files.
+counter=$work/count-entries.py
+cat > "$counter" <<'PY'
+import glob, json, os, sys
+
+counts = {"chain_start": 0, "gateway_start": 0, "gateway_stop": 0}
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "audit-*.jsonl"))):
+    with open(path, "rb") as log:
+        for line in log:
+            if line.endswith(b"\n"):
+                kind = json.loads(line).get("type")
+                if kind in counts:
+                    counts[kind] += 1
+print("%d %d %d" % (counts["chain_start"], counts["gateway_start"], counts["gateway_stop"]))
+PY
+
+chain_a=$brl_a/brl
+chain_b=$brl_b/brl
+guard_b=
+guard_cd=
 
 echo
-echo "gateway, default mounts (brl), audit folder brl/ on the share:"
-start_gateway brl-A "$brl_a/brl" 18201 18202
+echo "gateway, default mounts (brl), audit folder brl/ on the share, through mount A ($chain_a) and mount B ($chain_b):"
+
+echo "1. one holder: B is never ready while A runs"
+start_gateway A "$chain_a" 18201 18202
 pid_a=$gateway_pid
-check_ready a_ready "$pid_a" 18202 30
-echo "  A on mount A ready within 30 s: $a_ready (last answer: $ready_answer)"
-a_not_enforced=$(says_not_enforced brl-A)
-echo "  A failed closed with 'does not enforce the audit lock': $a_not_enforced"
-lock_lines brl-A
-
-start_gateway brl-B "$brl_b/brl" 18211 18212
+succeeds wait_ready "$pid_a" 18202 30
+check "$ok" "A on mount A ready within 30 s (last answer: $ready_answer)"
+start_gateway B "$chain_b" 18211 18212
 pid_b=$gateway_pid
-check_ready b_ready "$pid_b" 18212 20
-echo "  B on mount B ready within 20 s while A runs: $b_ready (last answer: $ready_answer)"
-b_not_enforced=$(says_not_enforced brl-B)
-echo "  B failed closed with 'does not enforce the audit lock': $b_not_enforced"
-lock_lines brl-B
+if stays_not_ready "$pid_b" 18212 50 "$pid_a" 18202; then
+  check yes "B on mount B never ready over 50 s while A runs, and A ready throughout"
+else
+  check no "B on mount B never ready over 50 s while A runs, and A ready throughout: $held_why"
+fi
+guard_b=$(guard_of B)
+echo "  B was kept not ready by: $guard_b"
+echo "  owner record: $(owner_record)"
 
-stop_gateway "$pid_a" TERM
-echo "  SIGTERM to A: $stopped"
-check_ready b_ready_after "$pid_b" 18212 20
-echo "  B ready within 20 s after A stopped: $b_ready_after (last answer: $ready_answer)"
-lock_lines brl-B
+echo "2. a crashed holder: B is ready once A's record is stale"
+kill_gateway "$pid_a" KILL
+echo "  kill -9 of A: $stopped"
+killed_at=$SECONDS
+succeeds wait_ready "$pid_b" 18212 60
+b_ready=$ok
+waited=$((SECONDS - killed_at))
+check "$b_ready" "B ready within 60 s of the kill (after $waited s; last answer: $ready_answer)"
+ok=no
+if [ "$b_ready" = yes ] && [ "$waited" -ge 25 ]; then
+  ok=yes
+fi
+check "$ok" "B waited for the record to go stale: ready $waited s after the kill, not sooner than 25 s"
+echo "  owner record: $(owner_record)"
 
-stop_gateway "$pid_b" KILL
-echo "  kill -9 of B (the holder, if it took the lock): $stopped"
-start_gateway brl-C "$brl_a/brl" 18221 18222
+echo "3. a paused holder fences itself: B is stopped while A2 takes over, then continued"
+start_gateway A2 "$chain_a" 18221 18222
+pid_a2=$gateway_pid
+sleep 5
+fails is_ready 18222
+check "$ok" "A2 on mount A not ready while B runs (answer: $ready_answer)"
+kill -STOP "$pid_b" 2> /dev/null || true
+stopped_at=$SECONDS
+succeeds wait_ready "$pid_a2" 18222 60
+check "$ok" "A2 ready within 60 s of the SIGSTOP to B (after $((SECONDS - stopped_at)) s)"
+lines_at_takeover=$(line_count)
+paused=$((SECONDS - stopped_at))
+if [ "$paused" -lt 35 ]; then
+  sleep $((35 - paused))
+fi
+echo "  B paused for $((SECONDS - stopped_at)) s; the chain has $lines_at_takeover lines; owner record: $(owner_record)"
+kill -CONT "$pid_b" 2> /dev/null || true
+for _ in 1 2 3; do
+  curl -s --max-time 2 -o /dev/null "http://127.0.0.1:18211/api/records/health" 2> /dev/null || true
+done
+sleep 15
+fails is_ready 18212
+check "$ok" "B not ready 15 s after the SIGCONT (answer: $ready_answer)"
+succeeds kill -0 "$pid_b"
+check "$ok" "B still running, so its readiness was its own answer"
+succeeds logged B 'another gateway may have taken over the audit folder'
+check "$ok" "B logged that another gateway may have taken over the audit folder"
+lines_now=$(line_count)
+succeeds [ "$lines_now" = "$lines_at_takeover" ]
+check "$ok" "nothing written after A2 took over ($lines_at_takeover lines then, $lines_now now)"
+succeeds is_ready 18222
+check "$ok" "A2 still ready (answer: $ready_answer)"
+
+echo "4. two starters racing on a stale record leave one writer"
+kill_gateway "$pid_a2" KILL
+echo "  kill -9 of A2: $stopped"
+kill_gateway "$pid_b" KILL
+echo "  kill -9 of B: $stopped"
+start_gateway C "$chain_a" 18231 18232
 pid_c=$gateway_pid
-check_ready c_ready "$pid_c" 18222 30
-echo "  C on mount A ready within 30 s after the kill -9: $c_ready (last answer: $ready_answer)"
-lock_lines brl-C
-stop_gateway "$pid_c" TERM
-echo "  SIGTERM to C: $stopped"
+start_gateway D "$chain_b" 18241 18242
+pid_d=$gateway_pid
+raced_at=$SECONDS
+ok=no
+while [ $((SECONDS - raced_at)) -lt 90 ]; do
+  if is_ready 18232 || is_ready 18242; then
+    ok=yes
+    break
+  fi
+  sleep 0.5
+done
+check "$ok" "C or D ready within 90 s (after $((SECONDS - raced_at)) s)"
+sleep 20
+succeeds is_ready 18232
+c_ready=$ok
+succeeds is_ready 18242
+d_ready=$ok
+case $c_ready$d_ready in
+  yesno | noyes) ok=yes ;;
+  *) ok=no ;;
+esac
+check "$ok" "exactly one ready 20 s later (C: $c_ready, D: $d_ready)"
+if [ "$c_ready" = yes ]; then
+  winner=C pid_winner=$pid_c loser=D pid_loser=$pid_d
+else
+  winner=D pid_winner=$pid_d loser=C pid_loser=$pid_c
+fi
+guard_cd="C: $(guard_of C); D: $(guard_of D)"
+echo "  ready: $winner; kept not ready: $guard_cd; owner record: $(owner_record)"
+
+echo "5. a clean stop removes the record, so the next start does not wait"
+# The other one first: it watches the record, and would take the folder as soon as the record is gone.
+kill_gateway "$pid_loser" KILL
+echo "  kill -9 of $loser: $stopped"
+kill_gateway "$pid_winner" TERM
+succeeds [ "$stopped" = 'exited with 0' ]
+check "$ok" "$winner exits 0 after SIGTERM ($stopped)"
+# Past the cifs attribute cache (actimeo, 1 s by default) of the other mount.
+sleep 2
+succeeds [ ! -e "$chain_a/gravenward.owner" ]
+check "$ok" "gravenward.owner gone after the clean stop"
+start_gateway E "$chain_b" 18251 18252
+pid_e=$gateway_pid
+succeeds wait_ready "$pid_e" 18252 20
+check "$ok" "E on mount B ready within 20 s (last answer: $ready_answer)"
+kill_gateway "$pid_e" TERM
+succeeds [ "$stopped" = 'exited with 0' ]
+check "$ok" "E exits 0 after SIGTERM ($stopped)"
+
+echo "6. the chain"
+verify_code=0
+dotnet "$cli_dll" verify "$chain_a" --json > "$work/verify.json" 2> "$work/verify.err" || verify_code=$?
+succeeds [ "$verify_code" -eq 0 ]
+check "$ok" "gravenward verify exits 0 (exit $verify_code)"
+fails grep -q bad_json "$work/verify.json"
+check "$ok" "the report names no bad_json"
+counts=$(python3 -I "$counter" "$chain_a" 2> "$work/count.err") || counts="(the count failed: $(cat "$work/count.err"))"
+succeeds [ "$counts" = '1 5 2' ]
+check "$ok" "one chain_start, five gateway_start and two gateway_stop entries (counted: $counts)"
 
 echo
-echo "gateway, nobrl mounts (negative control), audit folder nobrl/ on the share:"
-start_gateway nobrl-A "$nobrl_a/nobrl" 18231 18232
-pid_na=$gateway_pid
-check_ready na_ready "$pid_na" 18232 30
-echo "  A on mount A ready within 30 s: $na_ready (last answer: $ready_answer)"
-lock_lines nobrl-A
-start_gateway nobrl-B "$nobrl_b/nobrl" 18241 18242
-pid_nb=$gateway_pid
-check_ready nb_ready "$pid_nb" 18242 20
-echo "  B on mount B ready within 20 s while A runs: $nb_ready (last answer: $ready_answer)"
-lock_lines nobrl-B
-stop_gateway "$pid_nb" TERM
-echo "  SIGTERM to B: $stopped"
-stop_gateway "$pid_na" TERM
-echo "  SIGTERM to A: $stopped"
-
-echo
+for name in $instances; do
+  echo "--- audit lines of $name"
+  audit_lines "$name"
+done
 for name in $instances; do
   echo "--- stderr of $name"
   cat "$work/$name.err"
@@ -534,37 +741,14 @@ for name in $instances; do
     cat "$work/$name.out"
   fi
 done
+echo "--- gravenward verify --json"
+cat "$work/verify.json"
+if [ -s "$work/verify.err" ]; then
+  echo "--- gravenward verify stderr"
+  cat "$work/verify.err"
+fi
 echo "--- smbd log (last 30 lines)"
 as_root tail -n 30 "$samba/log/smbd.log" 2> /dev/null || echo '(none)'
-
-# --- Verdicts.
-case $brl_probe_second in
-  EACCES*) kernel_eacces=yes ;;
-  *) kernel_eacces=no ;;
-esac
-if [ "$a_ready" = no ] && [ "$a_not_enforced" = yes ]; then
-  a_fails_closed=yes
-else
-  a_fails_closed=no
-fi
-if [ "$nobrl_probe_other" = ok ] || { [ "$na_ready" = yes ] && [ "$nb_ready" = yes ]; }; then
-  nobrl_local=yes
-else
-  nobrl_local=no
-fi
-if [ "$kernel_eacces" = yes ] && [ "$a_fails_closed" = yes ] && [ "$nobrl_local" = yes ]; then
-  hypothesis=confirmed
-elif [ "$kernel_eacces" = no ] && [ "$a_fails_closed" = no ] && [ "$nobrl_local" = no ]; then
-  hypothesis=refuted
-else
-  hypothesis='partly (see the three lines above it)'
-fi
-if [ "$a_ready" = yes ] && [ "$b_ready" = no ] && [ "$b_ready_after" = yes ] && [ "$na_ready" = yes ] \
-  && [ "$nb_ready" = yes ]; then
-  secure=pass
-else
-  secure=fail
-fi
 
 echo
 echo "SUMMARY"
@@ -572,20 +756,12 @@ echo "  kernel, default mount: second flock in the holder:     $brl_probe_second
 echo "  kernel, default mount: flock from another mount:       $brl_probe_other"
 echo "  kernel, nobrl mount:   second flock in the holder:     $nobrl_probe_second"
 echo "  kernel, nobrl mount:   flock from another mount:       $nobrl_probe_other"
-echo "  brl   A ready:                                         $a_ready"
-echo "  brl   A failed closed ('does not enforce the lock'):   $a_not_enforced"
-echo "  brl   B ready while A runs:                            $b_ready"
-echo "  brl   B ready after A stopped (SIGTERM):               $b_ready_after"
-echo "  brl   new gateway ready after kill -9 of B:            $c_ready"
-echo "  nobrl A ready:                                         $na_ready"
-echo "  nobrl B ready while A runs (lock is node-local):       $nb_ready"
-echo "  cifs answers EACCES, not EWOULDBLOCK, to a held flock: $kernel_eacces"
-echo "  so A fails closed on a default mount, never ready:     $a_fails_closed"
-echo "  nobrl lock is node-local (another mount can take it):  $nobrl_local"
-echo "  hypothesis: $hypothesis"
-echo "  secure behaviour (the --strict check): $secure"
-
-if $strict && [ "$secure" != pass ]; then
+echo "  B, while A ran, was kept not ready by:                 $guard_b"
+echo "  the racing starters were kept not ready by:            $guard_cd"
+echo "  gateway checks:$checks"
+if [ "$failed" -gt 0 ]; then
+  echo "  result: $failed gateway check(s) failed"
   exit 1
 fi
+echo "  result: every gateway check passed"
 exit 0

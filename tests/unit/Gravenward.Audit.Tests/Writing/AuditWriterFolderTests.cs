@@ -346,6 +346,7 @@ public sealed class AuditWriterFolderTests : IDisposable
     }
 
     // A failed start also leaves the files as they were: nothing is written over a folder the writer cannot continue.
+    // The lock and the owner record (section 7.5), which the writer holds until it is disposed, are left out.
     private async Task<string> FailedStartAsync()
     {
         var before = Snapshot();
@@ -361,7 +362,7 @@ public sealed class AuditWriterFolderTests : IDisposable
         var files = new StringBuilder();
         foreach (var name in _folder.FileNames())
         {
-            if (!string.Equals(name, "gravenward.lock", StringComparison.Ordinal))
+            if (name is not ("gravenward.lock" or "gravenward.owner"))
             {
                 files.Append(name).Append(':').Append(Convert.ToHexString(File.ReadAllBytes(_folder.PathOf(name)))).Append(';');
             }

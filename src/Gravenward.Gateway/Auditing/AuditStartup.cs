@@ -7,14 +7,15 @@ namespace Gravenward.Gateway.Auditing;
 
 /// <summary>
 /// Starts the audit writer in the background when the host starts, so the health port answers while it waits for the
-/// lock (AUD-13), and stops it when the host stops (OPS-3, section 7.7). The stop begins in <see cref="StoppingAsync"/>,
-/// which the host calls before it stops any service: requests in flight get <see cref="DrainTimeout"/> to finish, while
-/// the web server, which stops before this service, takes no new ones. Those still running are then aborted, and each
-/// records itself as <c>shutdown_aborted</c>; one that has not handed over its entry <see cref="AbortGrace"/> later has
-/// it handed over for it. Then <c>gateway_stop</c> is written as the writer's last entry, and the writer forces
-/// everything to disk, closes the log file and releases the lock. Last, the final anchor names the newest synced entry,
-/// <c>gateway_stop</c> after a clean stop, and the anchors still queued get a few seconds to be exported (T15); the
-/// traces, metrics and logs still to export are flushed at the same time, within the same few seconds (T16).
+/// lock or the owner record (AUD-13, section 7.5), and stops it when the host stops (OPS-3, section 7.7). The stop
+/// begins in <see cref="StoppingAsync"/>, which the host calls before it stops any service: requests in flight get
+/// <see cref="DrainTimeout"/> to finish, while the web server, which stops before this service, takes no new ones.
+/// Those still running are then aborted, and each records itself as <c>shutdown_aborted</c>; one that has not handed
+/// over its entry <see cref="AbortGrace"/> later has it handed over for it. Then <c>gateway_stop</c> is written as the
+/// writer's last entry, and the writer forces everything to disk, closes the log file, removes its owner record and
+/// releases the lock. Last, the final anchor names the newest synced entry, <c>gateway_stop</c> after a clean stop,
+/// and the anchors still queued get a few seconds to be exported (T15); the traces, metrics and logs still to export
+/// are flushed at the same time, within the same few seconds (T16).
 /// </summary>
 internal sealed partial class AuditStartup : IHostedLifecycleService
 {

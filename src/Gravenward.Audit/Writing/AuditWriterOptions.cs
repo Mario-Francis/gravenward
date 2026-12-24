@@ -16,12 +16,15 @@ public sealed class AuditWriterOptions
     /// </summary>
     public int RotateMegabytes { get; init; } = AuditWriter.DefaultRotateMegabytes;
 
-    /// <summary>The UTC clock for <c>ts</c> (AUD-14), and the timers for the lock retry, syncs and write checks.</summary>
+    /// <summary>
+    /// The UTC clock for <c>ts</c> (AUD-14), and the timers for the lock retry, syncs, write checks and the owner
+    /// record (section 7.5).
+    /// </summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>
-    /// The operating log (not the audit log, TEL-3): lock waits, recovery, rotation and why the writer is not ready.
-    /// Never entry contents. A logger that throws never stops the writer.
+    /// The operating log (not the audit log, TEL-3): lock and owner waits, recovery, rotation and why the writer is not
+    /// ready. Never entry contents. A logger that throws never stops the writer.
     /// </summary>
     public ILogger Logger { get; init; } = NullLogger.Instance;
 
@@ -44,6 +47,24 @@ public sealed class AuditWriterOptions
 
     /// <summary>How often the writer checks that it can create a file in the folder (OPS-2).</summary>
     internal TimeSpan WriteCheckInterval { get; init; } = AuditWriter.DefaultWriteCheckInterval;
+
+    /// <summary>
+    /// Section 7.5: how often the holder reads the owner record back and writes it with its counter one higher; 5
+    /// seconds.
+    /// </summary>
+    internal TimeSpan OwnerHeartbeatInterval { get; init; } = AuditWriter.DefaultOwnerHeartbeatInterval;
+
+    /// <summary>
+    /// Section 7.5: how long another gateway's owner record must stay unchanged, by this writer's own clock, before it
+    /// takes the folder over; 30 seconds. More than three heartbeat intervals.
+    /// </summary>
+    internal TimeSpan OwnerStaleAfter { get; init; } = AuditWriter.DefaultOwnerStaleAfter;
+
+    /// <summary>How often a writer that waits for another gateway's owner record reads it; every second.</summary>
+    internal TimeSpan OwnerPollInterval { get; init; } = AuditWriter.DefaultOwnerPollInterval;
+
+    /// <summary>The boot ID in the owner record; null makes a new one for each writer.</summary>
+    internal Guid? BootId { get; init; }
 
     /// <summary>How long <see cref="AuditWriter.DisposeAsync"/> waits for the background task to finish.</summary>
     internal TimeSpan StopTimeout { get; init; } = AuditWriter.DefaultStopTimeout;

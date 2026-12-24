@@ -7,15 +7,17 @@ using Gravenward.Audit.Canonical;
 namespace Gravenward.Audit.Writing;
 
 /// <summary>
-/// The files in the audit folder: <c>instance_id</c> (AUD-6), <c>gravenward.lock</c> (AUD-13) and the log files
-/// <c>audit-000001.jsonl</c> and on, numbered with six digits. A partly written last line moved aside goes to the log
-/// file's name with <c>.partial</c> added (AUD-12), and <c>.gravenward-write-check</c> is created and deleted to check
-/// that the folder is writable (section 7.6); neither is a log file (<see cref="ListLogFiles"/>).
+/// The files in the audit folder: <c>instance_id</c> (AUD-6), <c>gravenward.lock</c> and <c>gravenward.owner</c>
+/// (AUD-13, section 7.5) and the log files <c>audit-000001.jsonl</c> and on, numbered with six digits. A partly
+/// written last line moved aside goes to the log file's name with <c>.partial</c> added (AUD-12), and
+/// <c>.gravenward-write-check</c> is created and deleted to check that the folder is writable (section 7.6); neither
+/// is a log file (<see cref="ListLogFiles"/>).
 /// </summary>
 public static class AuditFolder
 {
     public const string InstanceIdFileName = "instance_id";
     public const string LockFileName = "gravenward.lock";
+    public const string OwnerFileName = "gravenward.owner";
     public const string PartialSuffix = ".partial";
     public const string WriteCheckFileName = ".gravenward-write-check";
     public const int FirstLogNumber = 1;
@@ -112,10 +114,10 @@ public static class AuditFolder
 
     /// <summary>
     /// The full paths of the folder's log files, in number order, never by time (section 7.5). Only names that
-    /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, a <c>.partial</c> copy
-    /// and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other name are never read as
-    /// logs (section 7.6). The writer finds the highest-numbered file with it, and the verify tool lists a folder's files
-    /// with it (VER-1).
+    /// <see cref="TryParseLogFileName"/> accepts are log files, so <c>instance_id</c>, the lock, the owner record, a
+    /// <c>.partial</c> copy and its <c>.partial.2</c> and on (AUD-12), <c>.gravenward-write-check</c> and any other
+    /// name are never read as logs (section 7.6). The writer finds the highest-numbered file with it, and the verify tool
+    /// lists a folder's files with it (VER-1).
     /// </summary>
     public static IReadOnlyList<string> ListLogFiles(string folder)
     {

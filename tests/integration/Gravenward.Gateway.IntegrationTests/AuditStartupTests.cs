@@ -151,6 +151,11 @@ public sealed class AuditStartupTests : IDisposable
         Assert.Equal(started.Count, ReadChain(audit.FirstLogPath).Count);
 
         await other.KillAsync(cancellationToken);
+
+        // The killed process also left its owner record (section 7.5), which would keep the gateway not ready until it
+        // has not changed for 30 s; the writer's own tests and the SMB job cover that wait. As an operator may once the
+        // process that wrote it is known to be gone, the test removes it, and the gateway goes on at once.
+        File.Delete(Path.Combine(audit.Folder, AuditFolder.OwnerFileName));
         Assert.True(await WaitUntilReadyAsync(gateway), $"the gateway did not become ready: {writer.State.Status} {writer.State.Reason}");
 
         // It continued the other process's chain: same instance, next seq, linked to its last entry. (ReadChain checks

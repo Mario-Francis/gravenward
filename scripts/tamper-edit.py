@@ -16,6 +16,7 @@ Run with python3 -I. The script calls it as:
                                                             of a request ID) to a string, integer or boolean (T19)
     tamper-edit.py judge <case> <exit> <json> <expect>      read what verify reported; print one result line
     tamper-edit.py snapshot <folder> <out>                  record the size and SHA-256 of each file in the folder
+                                                            but the owner record (gravenward.owner)
     tamper-edit.py unchanged <folder> <snapshot>            exit 1, naming them, if any of those files was changed
 
 An edit changes the folder in place and prints what verify should report, as one JSON object; rewrite-target prints
@@ -37,6 +38,7 @@ from pathlib import Path
 
 # fullmatch, and [0-9] with re.ASCII: \d would take other digits, and $ would allow a final LF.
 LOG_NAME = re.compile(r"audit-([0-9]{6})\.jsonl", re.ASCII)
+OWNER_RECORD = "gravenward.owner"
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
 INSTANCE_ID_FILE = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n")
 DIGITS = re.compile(r"[0-9]+", re.ASCII)
@@ -675,10 +677,12 @@ def file_digest(path, size):
 
 
 def snapshot(folder, out):
-    """The size and SHA-256 of each file in the folder, links followed, for unchanged."""
+    """The size and SHA-256 of each file in the folder, links followed, for unchanged. The owner record
+    (gravenward.owner, section 7.5) is left out: a running gateway writes it again every 5 seconds, and like the lock
+    it is not part of the chain."""
     files = {}
     for path in sorted(Path(folder).iterdir()):
-        if path.is_file():
+        if path.is_file() and path.name != OWNER_RECORD:
             # Only as many bytes as the size says: a running gateway may append while the file is read.
             size = path.stat().st_size
             files[path.name] = [size, file_digest(path, size)]

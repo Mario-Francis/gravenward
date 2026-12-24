@@ -29,7 +29,8 @@ alone: use this script for every change, the policy, the CA file and storageKeyI
      environment (storageKeyIndex) makes none; the script then activates the latest revision again, whose new
      replica mounts the current policy, CA file and share key (a replica that kept running would not see them).
   6. Waits until the revision is running and healthy and its one replica is ready (the readiness probe on
-     /healthz/ready, which turns true once the gateway holds the audit lock).
+     /healthz/ready, which turns true once the gateway holds the audit lock and the owner record; about 40 s later
+     than usual when the old replica did not stop cleanly).
 
   --resource-group <group>   The resource group the gateway was deployed to.
   --parameters <file>        The parameter file to deploy (.bicepparam). Its using statement names the template.
@@ -220,8 +221,8 @@ on_exit() {
       fi
       echo "  az containerapp logs show --resource-group $group --name $app --type system --tail 100"
       echo "  az deployment operation group list --resource-group $group --name $deployment_name --output table"
-      echo "A gateway that stays not ready may be waiting for the audit lock: see 'Handles left open after a crash'"
-      echo "in deploy/azure/README.md."
+      echo "A gateway that stays not ready may be waiting for the audit lock or another gateway's owner record: see"
+      echo "'Audit lock on Azure Files' and 'Handles left open after a crash' in deploy/azure/README.md."
     } >&2
   fi
 }

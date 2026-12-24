@@ -13,8 +13,11 @@ internal static class TestWriters
 
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
-    // The lock retry is short so tests that wait for a lock run fast. The retry after a fault, the write check and the
-    // stop timeout keep the writer's own values unless a test sets them.
+    // The lock retry and the owner record's poll are short so tests that wait for a lock or a record run fast. The
+    // retry after a fault, the write check and the stop timeout keep the writer's own values unless a test sets them.
+    // The owner record's heartbeat comes with the write check unless a test sets it, so that the writer's timers fall
+    // due together as before; its stale time is an hour unless a test sets it, so that a slow test machine never
+    // fails a writer for a late heartbeat, and only the tests of the owner record wait for one to go stale.
     public static AuditWriterOptions Options(
         string folder,
         TimeProvider? time = null,
@@ -30,7 +33,15 @@ internal static class TestWriters
         TimeSpan? stopTimeout = null,
         Action<string>? checkWritable = null,
         Func<string, string?>? syncFolder = null,
-        IAuditWriterMetrics? metrics = null) => new()
+        IAuditWriterMetrics? metrics = null,
+        TimeSpan? ownerHeartbeatInterval = null,
+        TimeSpan? ownerStaleAfter = null,
+        TimeSpan? ownerPollInterval = null,
+        Guid? bootId = null)
+    {
+        var heartbeat = ownerHeartbeatInterval ?? writeCheckInterval ?? AuditWriter.DefaultWriteCheckInterval;
+        var stale = TimeSpan.FromHours(1) > heartbeat * 4 ? TimeSpan.FromHours(1) : heartbeat * 4;
+        return new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -48,7 +59,12 @@ internal static class TestWriters
             CheckWritable = checkWritable,
             SyncFolder = syncFolder,
             Metrics = metrics,
+            OwnerHeartbeatInterval = heartbeat,
+            OwnerStaleAfter = ownerStaleAfter ?? stale,
+            OwnerPollInterval = ownerPollInterval ?? TimeSpan.FromMilliseconds(20),
+            BootId = bootId,
         };
+    }
 
     /// <summary>
     /// Starts a writer and waits until its start has ended with <paramref name="expected"/>. A writer that does not is

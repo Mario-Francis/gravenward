@@ -46,8 +46,8 @@ public sealed class FolderSyncTests : IDisposable
         Assert.Equal("open failed with errno 2", AuditFolder.SyncDirectory(_folder.PathOf("missing")));
     }
 
-    // Three folder syncs here: after instance_id, after the first log file and after the rotation's next file. Each
-    // fails; only the first is logged, and every entry is still written.
+    // Four folder syncs here: after the owner record (section 7.5), after instance_id, after the first log file and
+    // after the rotation's next file. Each fails; only the first is logged, and every entry is still written.
     [Fact]
     public async Task FolderSyncThatFailsIsLoggedOnceAndTheWriterGoesOn()
     {
@@ -69,7 +69,7 @@ public sealed class FolderSyncTests : IDisposable
             Assert.True(writer.State.IsReady);
         }
 
-        Assert.Equal(3, Volatile.Read(ref syncs));
+        Assert.Equal(4, Volatile.Read(ref syncs));
         var warning = Assert.Single(log.Records, record => record.Message.Contains("cannot force the folder", StringComparison.Ordinal));
         Assert.Equal(LogLevel.Warning, warning.Level);
         Assert.Equal(

@@ -93,16 +93,17 @@ placeholder with no certificate in it, and the template refuses it: replace its 
 
 Each audit folder holds one hash chain, named by its `instance_id` (AUD-6), and only one process may append to it:
 two writers would interleave entries with the same `seq`, and the chain would no longer verify. The gateway takes an
-exclusive lock on `gravenward.lock` in the folder and stays not ready until it holds it (AUD-13). The template adds
+exclusive lock on `gravenward.lock` in the folder and holds the owner record `gravenward.owner`, and stays not ready
+until it holds both (AUD-13, section 7.5; see "Audit lock on Azure Files"). The template adds
 the platform's side: `activeRevisionsMode: Single`, `minReplicas` and `maxReplicas` 1 with no scale rules, so that
 the platform never runs two copies on the share on purpose; and `terminationGracePeriodSeconds: 60`, so that a
 stopping gateway has time for its 30 s of requests in flight, `gateway_stop` and the last anchor (OPS-3) before it is
 killed.
 
-The readiness probe reads `/healthz/ready`, which is false until the lock is held. So a new revision cannot take over
-while the old one runs: in Single revision mode the platform starts the new revision first and moves traffic to it
-only once it is ready, but it can become ready only once the old one has let go of the lock. Updates therefore stop
-the old revision first, with a short outage (Updating, below).
+The readiness probe reads `/healthz/ready`, which is false until the lock and the owner record are held. So a new
+revision cannot take over while the old one runs: in Single revision mode the platform starts the new revision first
+and moves traffic to it only once it is ready, but it can become ready only once the old one has let go of the lock
+and its owner record. Updates therefore stop the old revision first, with a short outage (Updating, below).
 
 ## Updating (DEP-2)
 
@@ -133,7 +134,7 @@ What it does, in order (`deploy/azure/update.sh --help` has the options and exit
    revision activate`). Its new replica mounts the current secrets and the share with the current key, which is why
    a restart is not needed on top.
 6. Waits until the revision is active, running and healthy, with one replica whose container is ready (the readiness
-   probe: the gateway holds the lock). The outage ends here.
+   probe: the gateway holds the lock and the owner record). The outage ends here.
 
 Each wait takes at most `--timeout` seconds (default 300, at least 90). If anything fails after step 3, the script
 says so, prints the `az containerapp revision activate` command that starts the previous revision again, and the
@@ -141,12 +142,47 @@ commands to look at (the revision list, the revision's console and system logs, 
 first deployment of a group is not an update: use `az deployment group create` (Deploy, above).
 
 The outage lasts from step 3 to step 6: the old replica's stop (up to 60 s), the deployment, and the new replica's
-start (pulling the image, the startup probe, taking the lock). Plan updates for a quiet time; callers get errors
-meanwhile.
+start (pulling the image, the startup probe, taking the lock and the owner record). A clean stop removes the owner
+record, so the new replica takes it at once; if the old replica was killed instead (it did not stop within its grace
+period, or its host failed), the new one waits about 40 s more for the record to go stale. Plan updates for a quiet
+time; callers get errors meanwhile.
 
 ## Audit lock on Azure Files
 
-See PR discussion; result pending.
+T21 tested the lock on cifs mounts of an SMB share (CI's `smb-lock` job, `scripts/smb-lock-test.sh`: two mounts of
+one Samba share, each its own SMB session, as two hosts would mount Azure Files). The result: **operating-system
+locks do not reliably reach across SMB clients**, so `gravenward.lock` alone cannot keep a gateway on another host
+out of the folder. The lock is kept: it still guards the folder between processes on one host, and the gateway still
+refuses to start where the file system does not enforce it at all.
+
+What guards the chain across hosts is the **owner record**, `gravenward.owner` in the audit folder (AUD-13, section
+7.5). The gateway that holds the folder writes its boot ID (new at each start) and a counter that goes up every 5
+seconds, each write forced to disk. A gateway that starts and finds another gateway's record stays not ready while
+the counter moves, and takes the folder over only once the record has not changed for 30 seconds by its own clock (no
+clock is compared across hosts): it writes its own record, waits 10 seconds and reads it back, and opens the chain
+only if the record is still its own. Before each heartbeat the holder reads the record back, and once it finds
+another boot ID there it stops writing at once and reports not ready for good, until it is restarted; a holder that
+was paused past the 30 seconds (or whose heartbeat is otherwise late enough for a takeover) does the same. The CI job
+checks each of these cases: the second gateway is never ready while the first runs, is ready about 40 seconds after
+the first is killed, two gateways racing for a stale record leave one writer, a paused holder writes nothing after
+another took over, and the chain verifies.
+
+What this means for operations:
+
+- **The single replica (DEP-2) and `update.sh` remain the first protection**; the owner record is the second, for
+  when two copies run on the share by mistake or during a platform fault.
+- **A clean stop removes the owner record**, so a restart or an update with a clean stop is not delayed. A restart
+  after a crash (a kill, a host failure, a stop past the grace period) finds the dead gateway's record and waits about
+  40 seconds (30 for the record to go stale, 10 to read it back) before it is ready.
+- **Never delete `gravenward.owner` while a gateway runs** on the share, from any host: a gateway that finds no record
+  takes the folder at once, and the running one stops writing only at its next heartbeat. Delete it only to skip the
+  wait after a crash, and only when you are certain that no gateway runs on the share.
+- Backups and copies of the folder may include `gravenward.owner` and `gravenward.lock`; neither is part of the chain,
+  `gravenward verify` ignores both, and neither should be restored into a folder a gateway uses.
+- The gateway logs `audit_owner_held_elsewhere` when it waits for another gateway's record, `audit_owner_stale` and
+  `audit_owner_taken` when it takes the folder over, and `audit_failed` with the reason when it stops because another
+  gateway has taken over. A replica that keeps logging `audit_owner_held_elsewhere` means another gateway is writing
+  to the share: find it before anything else.
 
 ## OpenTelemetry route (DEP-1, ANC-3)
 
@@ -245,7 +281,9 @@ Next time, go back to index 0 the same way and renew `secondary`.
 ### Handles left open after a crash
 
 If a replica's host fails, its SMB handles on the share, and the lock on `gravenward.lock` with them, may stay open
-until the service times them out, and the next replica stays not ready until then (AUD-13). List and close them:
+until the service times them out, and the next replica stays not ready until then (AUD-13). Its owner record stays
+too, and the next replica waits about 40 seconds for it as after any crash (see "Audit lock on Azure Files"); the
+owner record is never held open, so it needs no handle closed. List and close the handles:
 
 ```sh
 az storage share list-handle --account-name <account> --name audit --recursive --auth-mode login --enable-file-backup-request-intent
@@ -314,8 +352,12 @@ Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
       from the deployment list's `gatewayAppName` output, and the `runningState` and replica `ready` values the
       script waits for (`Running` or `RunningAtMaxScale`, `Healthy`, one replica ready).
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
-- [ ] The audit lock: a second app on the same share, or a second process, never becomes ready while the gateway runs
-      (see "Audit lock on Azure Files").
+- [ ] The owner record on the real share (see "Audit lock on Azure Files"): with two replicas forced for the test
+      (`minReplicas` and `maxReplicas` 2, or a second app that mounts the same share), the second never becomes ready
+      while the first runs, and logs `audit_owner_held_elsewhere` (or `audit_lock_held_elsewhere`, if the lock does
+      reach across hosts on Azure Files). Once the first's replica is killed, the second becomes ready about 40 s
+      later, and `gravenward verify` passes on a copy of the folder. Note how long a clean `update.sh` and a crash
+      restart each take to become ready.
 - [ ] After `update.sh`, the chain has one writer at a time: the new revision's `gateway_start` follows the old one's
       `gateway_stop`, and `gravenward verify` passes on a copy of the folder.
 - [ ] Handle cleanup works as described, with the temporary IP rule and the data role.

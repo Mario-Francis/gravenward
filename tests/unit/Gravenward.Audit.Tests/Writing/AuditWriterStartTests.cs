@@ -26,7 +26,9 @@ public sealed class AuditWriterStartTests : IDisposable
         await using var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root));
 
         Assert.Equal(AuditWriterStatus.Ready, writer.State.Status);
-        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
+
+        // The owner record is there while the writer runs (section 7.5); a clean stop removes it.
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,gravenward.owner,instance_id", Joined(_folder.FileNames()));
 
         var instanceId = _folder.ReadText("instance_id");
         Assert.Matches("\\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\n\\z", instanceId);
@@ -109,7 +111,8 @@ public sealed class AuditWriterStartTests : IDisposable
 
     // QA (section 7.5): a first log file that is not there yet is created on its own and the folder forced to disk before
     // the file is opened for entries, as a rotation creates the next one, so the file is there after a power loss. In
-    // an empty folder instance_id is created, and the folder synced, first.
+    // an empty folder instance_id is created, and the folder synced, first. Before either, the owner record is created
+    // and the folder synced (AUD-13); the stop removes the record without a sync.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -145,7 +148,8 @@ public sealed class AuditWriterStartTests : IDisposable
         {
         }
 
-        var createLog = "sync folder: audit-000001.jsonl,gravenward.lock,instance_id|open audit-000001.jsonl 0";
+        var createLog = "sync folder: audit-000001.jsonl,gravenward.lock,gravenward.owner,instance_id"
+            + "|open audit-000001.jsonl 0";
         string[] taken;
         lock (steps)
         {
@@ -153,8 +157,12 @@ public sealed class AuditWriterStartTests : IDisposable
         }
 
         Assert.Equal(
-            unfinishedFirstStart ? createLog : "sync folder: gravenward.lock,instance_id|" + createLog,
+            unfinishedFirstStart
+                ? "sync folder: gravenward.lock,gravenward.owner,instance_id|" + createLog
+                : "sync folder: gravenward.lock,gravenward.owner"
+                    + "|sync folder: gravenward.lock,gravenward.owner,instance_id|" + createLog,
             string.Join("|", taken));
+        Assert.Equal("audit-000001.jsonl,gravenward.lock,instance_id", Joined(_folder.FileNames()));
         Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
     }
 

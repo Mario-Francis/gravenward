@@ -82,7 +82,14 @@ public sealed class AuditCrashTests : IDisposable
         // Killed just after a rotation, the last file holds no complete entry yet; the restart then begins it (AUD-7).
         var lastFileEmpty = ReadEntries(files[^1], out _).Count == 0;
 
-        await using (var writer = await TestWriters.StartAsync(TestWriters.Options(_folder.Root)))
+        // The killed writer left its owner record (section 7.5), which no heartbeat moves on any more: the new writer
+        // takes the folder over once the record has not changed for its stale time, here 3 s rather than 30.
+        Assert.True(File.Exists(_folder.PathOf("gravenward.owner")), "the killed writer left no owner record");
+        var restart = TestWriters.Options(
+            _folder.Root,
+            ownerHeartbeatInterval: TimeSpan.FromMilliseconds(200),
+            ownerStaleAfter: TimeSpan.FromSeconds(3));
+        await using (var writer = await TestWriters.StartAsync(restart))
         {
             var after = await writer.AppendAsync(new JsonObject { ["type"] = "after" }, cancellationToken);
             Assert.True(after.IsWritten, $"{after.Status}");
