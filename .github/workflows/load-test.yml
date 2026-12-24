@@ -1,0 +1,94 @@
+name: Load test
+
+# T24 (NFR-1, NFR-3, NFR-4, TST-4): scripts/load-test.sh on the Compose stack, by hand only. The method, what makes a
+# run not count and how to rerun this on chosen hardware are in docs/performance.md. Every result, the k6 summaries,
+# the docker stats samples, the start times and verify's output, is in the job's artifact, and summary.md in the job
+# summary. On a GitHub-hosted runner these are shared-runner numbers.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'How many runs (direct and through the gateway, each 30 s warm-up + 60 s measured), 1 to 10'
+        required: false
+        default: '3'
+        type: string
+      runner:
+        description: 'Runner label: ubuntu-latest, or a larger or self-hosted runner (docs/performance.md)'
+        required: false
+        default: 'ubuntu-latest'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  load-test:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    env:
+      RUNS: ${{ inputs.runs || '3' }}
+      RESULTS: ${{ github.workspace }}/load-results
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build metadata
+        # OPS-5: the values --version and gateway_start report, passed to the image build as the docker job does.
+        run: |
+          {
+            echo "GRAVENWARD_VERSION=0.1.0-load.$GITHUB_RUN_NUMBER"
+            echo "GRAVENWARD_COMMIT=$(git rev-parse --short=12 HEAD)"
+            echo "GRAVENWARD_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+
+      - name: Compose files are valid
+        # The project and files that scripts/load-test.sh uses.
+        run: |
+          docker compose -p gravenward-load -f deploy/compose/compose.yaml -f tests/load/compose.load.yaml \
+            config --quiet
+
+      - name: Build the images and pull the others
+        # Before the load test, so that no build or pull falls into a measurement (NFR-4: the image is already there).
+        run: |
+          compose=(docker compose -p gravenward-load -f deploy/compose/compose.yaml -f tests/load/compose.load.yaml)
+          "${compose[@]}" build
+          "${compose[@]}" pull --ignore-buildable
+
+      - name: Load test
+        run: bash scripts/load-test.sh --out "$RESULTS" --runs "$RUNS" --no-build
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "$RESULTS/summary.md" ]; then
+            cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            # Also in the log, which can be read where the artifact and the summary page cannot.
+            cat "$RESULTS/summary.md"
+            echo '--- results.json'
+            cat "$RESULTS/results.json"
+          else
+            echo 'The load test wrote no summary.md; see the log of the step above.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: load-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULTS }}
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Remove the stack and its volumes
+        # load-test.sh removes them itself; this is for a run cut off by the timeout.
+        if: always()
+        run: |
+          docker compose -p gravenward-load -f deploy/compose/compose.yaml -f tests/load/compose.load.yaml \
+            down -v --remove-orphans || true
+          docker rm -f gravenward-load-k6 || true

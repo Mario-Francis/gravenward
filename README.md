@@ -175,6 +175,7 @@ It prints the decision, reason, status, route and rule (here `deny`, `explicit_d
 - [Compose demo stack](deploy/compose/README.md)
 - [Audit log format](docs/audit-format.md) (for writers of verifiers, with test vectors)
 - [Security tests](docs/security-tests.md) (every TST-6 case by ID, with its tests)
+- [Performance](docs/performance.md): the load test (added latency, memory, startup and the audit chain after the load), its recorded results on a shared GitHub-hosted runner, and how to rerun it on chosen hardware
 - [NIST SP 800-53 control mapping](controls/README.md) (to help with your own assessment; using Gravenward does not by itself make a system compliant)
 - [Requirements](docs/requirements.md) (source of truth) and [build plan](docs/build-plan.md)
 - [Changelog](CHANGELOG.md) and [agent rules](AGENTS.md)

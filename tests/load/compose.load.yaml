@@ -1,0 +1,27 @@
+# T24: the load test's changes to deploy/compose/compose.yaml, used only by scripts/load-test.sh as
+#
+#   docker compose -p gravenward-load -f deploy/compose/compose.yaml -f tests/load/compose.load.yaml ...
+#
+# Everything else is the demo stack as it is: the gateway image built from the root Dockerfile, LegacyRecords as the
+# upstream, Keycloak with the demo realm and the OpenTelemetry Collector. With several -f files Compose resolves
+# relative paths from the first file's folder, deploy/compose, hence the ../../ below.
+services:
+  gateway:
+    # NFR-1's 2 vCPU / 4 GB, as docker run --cpus=2 --memory=4g. Only the gateway is limited; k6 and LegacyRecords run
+    # in containers of their own without limits.
+    cpus: 2
+    mem_limit: 4g
+    environment:
+      # Section 8's defaults instead of the demo's small values, which are there to make a short demo rotate
+      # (1 MiB) and anchor (60 s) often: AUD-7's 100 MB and ANC-1's 300 s.
+      GRAVENWARD_AUDIT_ROTATE_MB: "100"
+      GRAVENWARD_ANCHOR_INTERVAL_S: "300"
+      # The OpenTelemetry SDK's own default, 60 s, instead of the demo's 10 s.
+      OTEL_METRIC_EXPORT_INTERVAL: "60000"
+
+  otel-collector:
+    # The same collector and pipelines, with the debug exporter at verbosity basic (one line per batch) instead of
+    # detailed, which would print every span of 200 requests a second into the runner's Docker logs. The gateway still
+    # exports every trace, metric, log record and anchor over OTLP, as in the demo.
+    volumes:
+      - ../../tests/load/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
