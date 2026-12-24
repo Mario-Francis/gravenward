@@ -16,7 +16,8 @@ any failure:
   deleted line    one entry removed from the middle of a file: missing_entry
   swapped lines   two neighbouring entries swapped: reordered_entry
   cut-off end     the last 100 entries of the newest file removed: an anchored seq is missing_from_chain
-  replaced file   the second file replaced with the second file of another chain: break_between_files
+  replaced file   the second file replaced with the second file of another chain: break_between_files, and every
+                  anchor after the first file not_checked
   rewritten tail  one value changed near the end of the newest file, with that entry's hash and every later prev_hash
                   and hash recomputed by the writer's own hash rules, so that the chain itself checks out: only an
                   anchor catches it, as hash_differs (section 10.1)
@@ -26,20 +27,24 @@ across at least 3 files (rotation at 1 MiB) with tests/tools/Gravenward.AuditStr
 replaced file. Before any change it writes an anchor file (section 7.8) from the untouched chain: the last entry of
 each file, the newest entry among them.
 
-  --audit-dir <dir>  Use a real instance folder instead of a fresh chain. It is never changed: it is copied once to a
-                     temporary folder, and each case runs on its own copy of that; all are removed at exit. Copying
-                     the folder of a running gateway can catch a partly written last line: verify reports that only
-                     as a warning, so the control case still passes.
+  --audit-dir <dir>  Use a real instance folder instead of a fresh chain. It is never changed: its files (links
+                     followed) are copied once to a temporary folder, and each case runs on its own copy of that; all
+                     are removed at exit. A check at exit that the folder's files still start with the bytes they had
+                     fails the run (exit 2) if one was changed. Stop the gateway first: copying the folder of a running
+                     gateway can catch a partly written last line, which verify reports only as a warning, but also a
+                     rotation half done, which fails the control case. The copy is made again once if the log files
+                     changed while it was made; if the control still fails, stop the gateway or rerun.
   --anchors <file>   With --audit-dir: anchors exported from the monitoring system (JSON Lines, as gravenward verify
                      --anchors reads them), instead of anchors written from the copy. Export them before running, or
                      after the gateway stopped. The cut-off end and the rewritten tail must reach an anchored entry
-                     to be caught; if the export has no anchor that they can reach, the case is not checkable.
+                     to be caught; if no anchor of the export matches the untouched chain, or none is one that they
+                     can reach, those cases are not checkable, and the others still run.
   --no-build         Use the Release outputs already built, as by dotnet build Gravenward.slnx --configuration Release.
   --help             Print this help.
 
 Prints one line per case: ok or FAILED for the control; caught, MISSED or skipped (not checkable) for the others.
 Exit codes: 0 the control passed and every case was caught; 1 the control failed, or a case was missed or not
-checkable; 2 usage or setup error.
+checkable; 2 usage or setup error, or the folder given with --audit-dir was changed.
 EOF
 }
 
@@ -106,7 +111,7 @@ fi
 command -v dotnet > /dev/null || setup_error "dotnet is not on the PATH"
 command -v python3 > /dev/null || setup_error "python3 is not on the PATH"
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." > /dev/null && pwd -P)
 edit=(python3 -I "$root/scripts/tamper-edit.py")
 cli_dll=$root/src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll
 stress_dll=$root/tests/tools/Gravenward.AuditStress/bin/Release/net10.0/Gravenward.AuditStress.dll
@@ -114,13 +119,45 @@ rewrite_dll=$root/tests/tools/Gravenward.ChainRewrite/bin/Release/net10.0/Graven
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/gravenward-tamper.XXXXXX") || setup_error "cannot make a temporary folder"
 stress_pid=
+source_snapshot=
+
+# stop_stress <tenths>: waits that long for AuditStress to exit, then kills it. Returns its exit code, or 124 if it had
+# to be killed.
+stop_stress() {
+  local polls=0 code=0
+  while kill -0 "$stress_pid" 2> /dev/null; do
+    polls=$((polls + 1))
+    if [ "$polls" -gt "$1" ]; then
+      kill "$stress_pid" 2> /dev/null || true
+      sleep 1
+      kill -9 "$stress_pid" 2> /dev/null || true
+      wait "$stress_pid" 2> /dev/null || true
+      stress_pid=
+      return 124
+    fi
+    sleep 0.1
+  done
+  wait "$stress_pid" || code=$?
+  stress_pid=
+  return "$code"
+}
+
 cleanup() {
+  local code=$? changed
   exec 3>&-
   if [ -n "$stress_pid" ]; then
     kill "$stress_pid" 2> /dev/null || true
-    wait "$stress_pid" 2> /dev/null || true
+    stop_stress 50 || true
+  fi
+  if [ -n "$source_snapshot" ]; then
+    if ! changed=$("${edit[@]}" unchanged "$audit_dir" "$source_snapshot" 2>&1); then
+      echo "tamper-test: ERROR: files in $audit_dir changed during the run (it must never be written):" >&2
+      echo "$changed" >&2
+      code=2
+    fi
   fi
   rm -rf "$work"
+  exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
@@ -130,7 +167,8 @@ if $build; then
     tests/tools/Gravenward.AuditStress/Gravenward.AuditStress.csproj \
     tests/tools/Gravenward.ChainRewrite/Gravenward.ChainRewrite.csproj; do
     progress "building $project"
-    if ! dotnet build "$root/$project" --configuration Release > "$work/build.log" 2>&1; then
+    # No build servers, so that no MSBuild node or compiler server outlives the script.
+    if ! dotnet build "$root/$project" --configuration Release --disable-build-servers > "$work/build.log" 2>&1; then
       cat "$work/build.log" >&2
       setup_error "the build of $project failed"
     fi
@@ -201,9 +239,9 @@ make_chain() {
     sleep 0.1
   done
   exec 3>&-
-  wait "$stress_pid" || code=$?
-  stress_pid=
+  stop_stress 300 || code=$?
   rm -f "$fifo"
+  [ "$code" -ne 124 ] || stress_failed "did not stop within 30 s of its standard input closing, so it was killed"
   [ "$code" -eq 0 ] || stress_failed "exited with code $code"
   read -r files total newest <<< "$(count_logs "$folder")"
   while [ "$files" -gt "$want_files" ] && [ "$newest" -lt "$want_lines" ]; do
@@ -213,10 +251,50 @@ make_chain() {
   [ "$newest" -ge "$want_lines" ] || stress_failed "left $newest complete lines in the newest file"
 }
 
+# Prints the name and size of each log file in a folder, one per line.
+log_sizes() {
+  local log size
+  for log in "$1"/audit-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl; do
+    [ -f "$log" ] || continue
+    size=$(wc -c < "$log") || return 1
+    echo "${log##*/} $((size))"
+  done
+}
+
+# Copies the files of the folder given with --audit-dir to $base, following links, so that no edit can reach the folder
+# through one.
+copy_audit_dir() {
+  local links
+  rm -rf "$base"
+  if ! { mkdir "$base" && cp -RL "$audit_dir/." "$base/"; }; then
+    setup_error "cannot copy $audit_dir"
+  fi
+  links=$(find "$base" -type l -print) || setup_error "cannot read the copy of $audit_dir"
+  [ -z "$links" ] || setup_error "the copy of $audit_dir still holds links, so it is not edited: $links"
+}
+
 base=$work/base
 if [ -n "$audit_dir" ]; then
+  source_snapshot=$work/source.json
+  progress "recording $audit_dir, to check at exit that it was not changed"
+  if ! "${edit[@]}" snapshot "$audit_dir" "$source_snapshot"; then
+    source_snapshot=
+    setup_error "cannot read $audit_dir"
+  fi
   progress "copying $audit_dir"
-  cp -R "$audit_dir" "$base" || setup_error "cannot copy $audit_dir"
+  sizes=$(log_sizes "$audit_dir") || setup_error "cannot read $audit_dir"
+  copy_audit_dir
+  # A gateway that wrote or rotated during the copy can leave it with a file that ends early, or a newest file that
+  # starts a rotation the copy of the file before it does not show. Copying again once makes that much less likely.
+  sizes_after=$(log_sizes "$audit_dir") || setup_error "cannot read $audit_dir"
+  if [ "$sizes" != "$sizes_after" ]; then
+    progress "the log files changed while they were copied (is the gateway running?): copying again"
+    copy_audit_dir
+    sizes=$(log_sizes "$audit_dir") || setup_error "cannot read $audit_dir"
+    if [ "$sizes" != "$sizes_after" ]; then
+      progress "they changed again: if the control fails, stop the gateway first, or rerun"
+    fi
+  fi
 else
   progress "writing a chain of at least 3 files"
   # The newest file needs more entries than the cut-off end removes.
@@ -238,7 +316,8 @@ missed=0
 skipped=0
 copies=0
 
-# verify_case <name> <copy> <expect>: verifies the copy and judges the report against what the edit should give.
+# verify_case <name> <copy> <expect>: verifies the copy and judges the report against what the edit should give. The
+# judge's exit code: 0 as expected, 1 not, 3 a control that passed with no anchor matched.
 verify_case() {
   local name=$1 copy=$2 expect=$3 code=0
   dotnet "$cli_dll" verify "$copy" --anchors "$anchors" --json > "$work/verify.json" 2> "$work/verify.err" || code=$?
@@ -254,6 +333,11 @@ verify_case() {
 run_case() {
   local name=$1 step=$2 copy expect rc=0 seq member value
   shift 2
+  if ! $anchor_cases && { [ "$step" = cut-end ] || [ "$step" = rewrite-target ]; }; then
+    printf '%-8s%-16s%s\n' skipped "$name" "not checkable: no anchor in $anchors_in matched the untouched chain"
+    skipped=$((skipped + 1))
+    return
+  fi
   copies=$((copies + 1))
   copy=$work/case-$copies
   cp -R "$base" "$copy" || setup_error "cannot copy the chain"
@@ -281,7 +365,12 @@ run_case() {
 
 copies=$((copies + 1))
 cp -R "$base" "$work/case-$copies" || setup_error "cannot copy the chain"
-if ! verify_case control "$work/case-$copies" "{\"control\":true,\"anchors\":$expected_anchors}"; then
+anchor_cases=true
+control=0
+verify_case control "$work/case-$copies" "{\"control\":true,\"anchors\":$expected_anchors}" || control=$?
+if [ "$control" -eq 3 ]; then
+  anchor_cases=false
+elif [ "$control" -ne 0 ]; then
   progress "the untouched chain does not verify with its anchors, so no tamper case was run"
   exit 1
 fi
@@ -289,7 +378,7 @@ run_case "field change" field-change
 run_case "deleted line" delete-line
 run_case "swapped lines" swap-lines
 run_case "cut-off end" cut-end 100 "$anchors"
-run_case "replaced file" replace-file "$work/other"
+run_case "replaced file" replace-file "$work/other" "$anchors"
 run_case "rewritten tail" rewrite-target "$anchors"
 
 progress "$caught of $((caught + missed + skipped)) cases caught, $missed missed, $skipped not checkable"

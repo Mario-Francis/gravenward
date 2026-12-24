@@ -19,7 +19,9 @@ internal static class ChainRewriter
     /// Sets <paramref name="member"/> of the entry at <paramref name="seq"/> to <paramref name="value"/> and rehashes
     /// it and every entry after it, in number order of the folder's log files. Each later entry's <c>prev_hash</c>
     /// names the new hash before it, a <c>file_rotated</c> entry's <c>old_last_hash</c> too (section 7.6), and an
-    /// <c>anchor_emitted</c> entry that names a rewritten entry gets its new hash as <c>anchor_hash</c> (ANC-4).
+    /// <c>anchor_emitted</c> entry that names a rewritten entry gets its new hash as <c>anchor_hash</c>; when
+    /// <paramref name="member"/> is <c>ts</c>, one that names the changed entry also gets the new value as
+    /// <c>anchor_ts</c> (ANC-4).
     /// Lines before the entry stay as they are, and so do bytes after the last LF of a file. Every line rewritten
     /// must pass the section 7.3 checks first.
     /// </summary>
@@ -35,6 +37,9 @@ internal static class ChainRewriter
         // Null until the entry at seq is rewritten; then the new hash of the entry last written.
         string? previousHash = null;
         var newHashes = new Dictionary<long, string>();
+        (long Seq, JsonNode Value)? newTs = string.Equals(member, AuditFields.Timestamp, StringComparison.Ordinal)
+            ? (seq, value)
+            : null;
         long entries = 0;
         long lastSeq = -1;
         var filesChanged = 0;
@@ -71,7 +76,7 @@ internal static class ChainRewriter
                 }
                 else
                 {
-                    Relink(entry, previousHash, newHashes);
+                    Relink(entry, previousHash, newHashes, newTs);
                 }
 
                 output.Write(EntryHash.WriteLine(entry, out var hash));
@@ -108,7 +113,12 @@ internal static class ChainRewriter
         entry[member] = value.DeepClone();
     }
 
-    private static void Relink(JsonObject entry, string previousHash, Dictionary<long, string> newHashes)
+    // newTs: the seq of the changed entry and its new ts, when the change was to ts.
+    private static void Relink(
+        JsonObject entry,
+        string previousHash,
+        Dictionary<long, string> newHashes,
+        (long Seq, JsonNode Value)? newTs)
     {
         entry[AuditFields.PrevHash] = previousHash;
         var type = entry[AuditFields.Type] is JsonValue typeValue && typeValue.TryGetValue<string>(out var text)
@@ -124,6 +134,10 @@ internal static class ChainRewriter
             && newHashes.TryGetValue(anchored, out var anchorHash))
         {
             entry[AuditFields.AnchorHash] = anchorHash;
+            if (newTs is { } ts && ts.Seq == anchored)
+            {
+                entry[AuditFields.AnchorTs] = ts.Value.DeepClone();
+            }
         }
     }
 
