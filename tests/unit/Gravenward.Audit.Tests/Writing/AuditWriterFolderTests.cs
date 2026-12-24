@@ -25,6 +25,32 @@ public sealed class AuditWriterFolderTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    // An audit folder that is not there is created, outside Windows for its owner and group only (0750, less the
+    // umask), and the folders on its path with it.
+    [Fact]
+    public async Task MissingFolderIsCreatedForItsOwnerAndGroupOnly()
+    {
+        var audit = _folder.PathOf(Path.Combine("parent", "audit"));
+        await using (var writer = await TestWriters.StartAsync(TestWriters.Options(audit)))
+        {
+            Assert.True(writer.State.IsReady);
+        }
+
+        Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(audit)));
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode notAllowed = UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite
+                | UnixFileMode.OtherExecute;
+            const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            foreach (var folder in new[] { audit, Path.GetDirectoryName(audit)! })
+            {
+                var mode = File.GetUnixFileMode(folder);
+                Assert.Equal(owner, mode & owner);
+                Assert.Equal(UnixFileMode.None, mode & notAllowed);
+            }
+        }
+    }
+
     [Fact]
     public async Task ChangedLastLineKeepsTheWriterNotReady()
     {

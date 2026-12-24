@@ -18,14 +18,16 @@ namespace Gravenward.Audit.Writing;
 /// (AUD-9). Deny entries handed to <see cref="AppendDroppableAsync"/> are dropped and counted once the queue is 90% full, and the
 /// count recorded in a <c>denies_dropped</c> entry (section 7.7). While it holds the folder it keeps the owner
 /// record's heartbeat. Once the record shows that another gateway has taken the folder over it stops writing at once
-/// and acts as a starting gateway: it waits for the record, takes it over once it has not changed for 30 seconds, and
-/// before it writes again reruns the startup checks from the last line on disk. After a heartbeat so slow that a
-/// takeover could have been written over unseen, it writes nothing until it has taken the record again as a takeover
-/// does. It never gives up on the lock or the record: one that is held elsewhere, or cannot be read, opened or created
-/// just now, is tried again for as long as it takes, and an audit folder that is gone (removed or renamed while it
-/// runs) is created again by taking the lock and the record again. Every reopening of the chain, after a fault or after
-/// taking the record again, applies the start rules to what is on disk, so a folder whose log files are gone gets a new
-/// chain, as at a first start (deleted logs are detected by anchors, section 7.5).
+/// and acts as a starting gateway: it lets go of the lock and takes it again, waits for the record, takes it over once
+/// it has not changed for 30 seconds, and before it writes again reruns the startup checks from the last line on disk.
+/// After a heartbeat so slow that a takeover could have been written over unseen, it writes nothing until it has taken
+/// the record again as a takeover does. It never gives up on the lock or the record: one that is held elsewhere, or
+/// cannot be read, opened or created just now, is tried again for as long as it takes, and an audit folder that is
+/// gone or was replaced (removed or renamed while it runs, and perhaps created again) is taken again by taking the
+/// lock and the record again, which creates the folder if it is not there. Every reopening of the chain, after a fault
+/// or after taking the record again, applies the start rules to what is on disk, so a folder whose log files are gone
+/// gets a new chain, as at a first start (deleted logs are detected by anchors, section 7.5); what the writer knows of
+/// its chain changes only once the log file it reopened is open and checked.
 /// </summary>
 public sealed partial class AuditWriter : IAsyncDisposable
 {
@@ -85,6 +87,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private readonly GuardedLogger _logger;
     private readonly string _folder;
     private readonly string _ownerPath;
+    private readonly string _lockPath;
     private readonly Guid _bootId;
     private readonly long _rotateBytes;
     private readonly Channel<PendingEntry> _queue;
@@ -116,7 +119,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private long _fsyncFailuresRecorded;
 
     // Section 7.6: the seq of the last complete entry in the folder when the writer first read it, or null when it held
-    // none (an empty folder or an unfinished first start). Set once, by the first inspection.
+    // none (an empty folder or an unfinished first start). Set by the first opening of the chain that gets as far as
+    // the open log file, and again by each one that opens a new chain (CommitChain), as the last complete entry of that
+    // chain then on disk.
     private bool _folderRead;
     private long? _lastSeqAtStart;
 
@@ -158,10 +163,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private bool _ownerUnsure;
 
     // Section 7.5: how many times this writer has stopped writing because another gateway's record was there
-    // (LoseOwner). Raised after the state shows it, and read by an append before it reads the state, so that an entry
-    // queued by an append that still saw the writer ready carries the count from before; the background task never
-    // writes such an entry (TryTake). And, used only by the background task, whether the chain is to be opened as at a
-    // start, gateway_start included, because the writer has taken the record again after stopping (RejoinAsync).
+    // (LoseOwner), or has opened a new chain in place of the one it wrote (CommitChain). Raised after the state shows
+    // it, or while the state is not ready, and read by an append before it reads the state, so that an entry queued by
+    // an append that still saw the writer ready carries the count from before; the background task never writes such
+    // an entry (TryTake), so none lands in another chain than the one the append saw ready. And, used only by the
+    // background task, whether the chain is to be opened as at a start, gateway_start included, because the writer has
+    // taken the record again after stopping (RejoinAsync).
     private long _fences;
     private bool _rejoining;
 
@@ -178,17 +185,25 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private AuditSyncPoint? _ownLast;
 
     // Used only by the background task: the chain the writer has open, as AuditSyncPoint.Generation counts it, or -1
-    // before it has opened one. StartChain raises it, so that a new chain whose log files kept the instance_id of the
+    // before it has opened one, and its instance_id (kept when the writer forgets the chain, RejoinAsync). An opening
+    // that finds a new chain raises it (CommitChain), so that a new chain whose log files kept the instance_id of the
     // one that is gone is still told apart from it (FsyncFailedEntry, and the anchor service).
     private long _chainGeneration = -1;
+    private string? _chainInstanceId;
 
     // Section 7.5, used only by the background task: a step found the audit folder itself gone (removed, or renamed,
-    // while the writer ran). The retry then lets the lock and the record go and takes both again, which creates the
-    // folder (RetryAsync), as nothing in a folder that is gone can be tried again.
+    // while the writer ran), or the lock file at its path another file (the folder replaced). The retry then lets the
+    // lock and the record go and takes both again, which creates the folder if it is not there (RetryAsync), as
+    // nothing in a folder that is gone can be tried again. And whether audit_folder_gone has been logged since the
+    // chain was last open, so that it is logged once a streak.
     private bool _folderGone;
+    private bool _folderGoneLogged;
 
-    // Used only by the background task, and by DisposeAsync once that task has ended.
+    // Used only by the background task, and by DisposeAsync once that task has ended. And, section 7.5, the device and
+    // inode of the lock file, where the write check can compare them with the file at the lock's path (Linux), and null
+    // where it only looks for the file there (HeldLockIdentity).
     private FileStream? _lockFile;
+    private FileIdentity? _lockIdentity;
     private Stream? _log;
     private string _logPath = string.Empty;
     private int _logNumber;
@@ -219,7 +234,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private Phase _phase;
 
     // Whether gateway_start has been written in the chain the writer has open (AUD-5); a new chain that replaces one
-    // whose log files are gone has not had its own yet (LoseChain).
+    // whose log files are gone has not had its own yet (CommitChain).
     private bool _startWritten;
     private bool _faultLogged;
     private bool _folderSyncFailureLogged;
@@ -249,6 +264,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _logger = new GuardedLogger(options.Logger);
         _folder = Path.GetFullPath(options.Folder);
         _ownerPath = Path.Combine(_folder, AuditFolder.OwnerFileName);
+        _lockPath = Path.Combine(_folder, AuditFolder.LockFileName);
         _bootId = options.BootId ?? Guid.NewGuid();
         _rotateBytes = options.RotateBytes ?? options.RotateMegabytes * BytesPerMegabyte;
         _queueFullState = new AuditWriterState(
@@ -313,8 +329,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     /// <summary>
     /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before; the latest one after the
-    /// writer has taken the owner record again (section 7.5). The startup anchor waits until <see cref="LastSynced"/>
-    /// has reached it (ANC-1, ANC-6).
+    /// writer has taken the owner record again (section 7.5). It goes back to null when the writer finds that the chain
+    /// it wrote is gone and opens a new one in its place, until that chain's own <c>gateway_start</c> is written
+    /// (AUD-5). The startup anchor waits until <see cref="LastSynced"/> has reached it (ANC-1, ANC-6).
     /// </summary>
     public long? GatewayStartSeq => Interlocked.Read(ref _gatewayStartSeq) is var seq and >= 0 ? seq : null;
 
@@ -638,7 +655,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // fails it for good (LockIsEnforced), as that never changes while the gateway runs. A stop ends the wait.
     private async Task<bool> TakeLockAsync(CancellationToken cancellationToken)
     {
-        var lockPath = Path.Combine(_folder, AuditFolder.LockFileName);
+        var lockPath = _lockPath;
         var heldElsewhere = new AuditWriterState(
             AuditWriterStatus.WaitingForLock, $"the audit lock on {lockPath} is held elsewhere");
         var heldLogged = false;
@@ -649,7 +666,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
             var opening = false;
             try
             {
-                Directory.CreateDirectory(_folder);
+                CreateFolder();
                 what = $"cannot open the lock file {lockPath}";
                 opening = true;
                 _lockFile = OpenLock(lockPath);
@@ -663,6 +680,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
                     return false;
                 }
 
+                _lockIdentity = HeldLockIdentity();
                 break;
             }
             catch (IOException ex) when (opening && AuditLock.IsHeldElsewhere(ex))
@@ -764,12 +782,43 @@ public sealed partial class AuditWriter : IAsyncDisposable
         errors = 0;
     }
 
+    // Read and searched by its owner and group only (0750, less the umask), as the folders it may create on its path;
+    // on a cifs mount the mount's dir_mode applies instead. A folder that is there is left as it is.
+    private void CreateFolder()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(_folder);
+        }
+        else
+        {
+            Directory.CreateDirectory(
+                _folder,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+        }
+    }
+
+    // Section 7.5: the device and inode of the lock file just taken, where they can be read and the file at the lock's
+    // path reads the same now; otherwise null (not Linux, no statx, or a file system whose numbers differ between an
+    // open file and its path), and the write check then only looks for the file at the path (LockFileReplaced).
+    private FileIdentity? HeldLockIdentity()
+    {
+        if (_lockFile is not { } lockFile || AuditLock.IdentityOf(lockFile) is not { } held)
+        {
+            return null;
+        }
+
+        return AuditLock.IdentityOf(_lockPath, out _) == held ? held : null;
+    }
+
     private FileStream OpenLock(string path) => _options.OpenLock is { } open ? open(path) : AuditLock.Open(path);
 
     private Stream OpenLog(string path) => _options.OpenLog is { } open ? open(path) : OpenLogFile(path);
 
     private async Task ReleaseLockAsync()
     {
+        _lockIdentity = null;
         if (_lockFile is { } lockFile)
         {
             _lockFile = null;
@@ -1213,17 +1262,24 @@ public sealed partial class AuditWriter : IAsyncDisposable
         return true;
     }
 
-    // Section 7.5: the audit folder itself is gone, so the lock this writer holds is on a file that is gone with it,
-    // and nothing in the folder can be tried again. Not ready until the writer has taken the lock and the record again
-    // (TakeFolderAsync); the start rules then apply to what is there, so a folder created empty gets a new chain.
+    // Section 7.5: the audit folder itself is gone, or was replaced, so the lock this writer holds is on a file that is
+    // gone from the path with it, and nothing in the folder can be tried again. Not ready until the writer has taken
+    // the lock and the record again (TakeFolderAsync); the start rules then apply to what is there, so a folder created
+    // empty gets a new chain. Logged once a streak, at the first: a folder that goes is an operator's act or a share
+    // that lost it, not an error that a reconnect gives for a moment, as the lock's and the record's are, so the first
+    // time says what happened, and audit_chain_lost and audit_owner_rejoined follow once the chain is open again.
     private void FolderGone()
     {
         _folderGone = false;
         SetState(new AuditWriterState(
             AuditWriterStatus.WaitingForLock,
-            $"the audit folder {_folder} is gone: taking the lock and the owner record again, which creates it "
-                + "(AUD-13)"));
-        LogFolderGone(_logger, _folder);
+            $"the audit folder {_folder} is gone or was replaced: taking the lock and the owner record again, which "
+                + "creates the folder if it is not there (AUD-13)"));
+        if (!_folderGoneLogged)
+        {
+            _folderGoneLogged = true;
+            LogFolderGone(_logger, _folder);
+        }
     }
 
     // Section 7.5: stops writing at once, and reports not ready. The record is not this writer's any more, so it is
@@ -1255,12 +1311,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // does not take the record, or does not open the chain if it took it meanwhile (OpenChainAsync looks again before
     // it writes), and waits for the stop, which removes a record of its own. A stop ends the wait.
     //
-    // After a retry found the audit folder itself gone (relock), the writer acts as a starting gateway in the same way,
-    // but first lets go of the lock, which it holds on a file that is gone with the folder, and of its record, and then
-    // takes the lock again, which creates the folder (TakeFolderAsync). A folder that turns out to be gone while it
-    // waits for the record does the same.
-    private async Task RejoinAsync(bool relock = false)
+    // As a starting gateway takes the lock before the record, the writer lets go of the lock and takes it again before
+    // it waits for the record, every time. The lock may be held on a file that is no longer at the lock's path: the
+    // folder renamed and created again (mv audit audit.old && mkdir audit), which a heartbeat finds as a record that
+    // is gone, or a folder removed and created again before the retry. Kept, it would leave the lock's path free for
+    // another process on this host while this one writes a new chain there. On a single gateway with no rival it is
+    // taken again at once. When a step found the audit folder itself gone or replaced (_folderGone), this is logged
+    // first (FolderGone); a folder that turns out to be gone while the writer waits for the record does the same
+    // (TakeFolderAsync).
+    private async Task RejoinAsync()
     {
+        var folderGone = _folderGone;
         await CloseLogAsync();
         AnswerQueued();
         ForgetChain();
@@ -1271,17 +1332,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _retaken = false;
         if (!Volatile.Read(ref _closing))
         {
-            if (relock)
+            // The record is not this writer's any more (LoseOwner), or is gone with the folder: there is nothing to
+            // remove, and one in a folder put in its place is watched as a start watches any record.
+            _ownerRecord = null;
+            _ownerRecordTried = null;
+            await ReleaseLockAsync();
+            if (folderGone)
             {
-                // Gone with the folder: there is nothing to remove, and a folder put back in its place is watched as
-                // a start watches any record.
-                _ownerRecord = null;
-                _ownerRecordTried = null;
-                await ReleaseLockAsync();
                 FolderGone();
             }
 
-            if (!await TakeFolderAsync(rejoining: true, lockHeld: !relock))
+            if (!await TakeFolderAsync(rejoining: true, lockHeld: false))
             {
                 _phase = Phase.Done;
                 return;
@@ -1302,7 +1363,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // What the writer knew of the chain: the next start reads it again from the folder (OpenChainAsync). What is still
     // owed (partial lines moved, fsync failures, denies dropped) stays owed; only the partial lines go with a chain
-    // whose log files turn out to be gone (LoseChain).
+    // whose log files turn out to be gone (CommitChain). The generation and instance_id of the chain stay, so that the
+    // next opening can tell whether what it finds is still that chain (ReadChainChange).
     private void ForgetChain()
     {
         _own.Clear();
@@ -1365,6 +1427,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // (section 7.5): an empty folder starts a new chain and an unfinished first start is finished, also after this
     // writer has written entries, when its log files are gone (deleted logs are detected by anchors, VER-3). A problem
     // in the folder fails the writer for good; any other error leaves it faulted, to try again.
+    //
+    // What the opening finds about the writer's chain (ReadChainChange) is applied only once the log file is open and
+    // a new chain's file is known to be empty (CommitChain). An opening that faults before then (an instance_id or a
+    // log file that cannot be created, an open that fails, or a file that holds entries after all) leaves what the
+    // writer knows as it was: no audit_chain_lost, no new generation, and nothing owed is dropped, so that the retry
+    // decides again from what is on disk then.
     private async Task OpenChainAsync()
     {
         var rejoining = _rejoining;
@@ -1391,13 +1459,6 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
             var newChain = found.IsEmpty || found.IsUnfinishedFirstStart;
 
-            // Only the first inspection: a later one may find lines that this run wrote and never synced.
-            if (!_folderRead)
-            {
-                _folderRead = true;
-                _lastSeqAtStart = newChain ? null : found.NextSeq - 1;
-            }
-
             // The last point at which a stop writes nothing.
             if (IsStopping)
             {
@@ -1406,19 +1467,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 return;
             }
 
-            // Whether this opening found the log files of this writer's chain gone, and the new chain keeps its
-            // instance_id.
-            var keepsLostInstanceId = false;
-            if (newChain)
+            var change = ReadChainChange(found);
+            if (change.NewGeneration)
             {
-                // AUD-5: every chain has its gateway_start.
+                // AUD-5: every chain has its gateway_start, also one that this writer goes on writing after another
+                // gateway started it.
                 writeStart = true;
-                if (_ownLast is { } lost)
-                {
-                    keepsLostInstanceId = found.IsUnfinishedFirstStart
-                        && string.Equals(found.InstanceId, lost.InstanceId, StringComparison.Ordinal);
-                    LoseChain(lost, keepsLostInstanceId);
-                }
             }
             else if (_retaken && !writeStart && !IsOwnLastLine(found))
             {
@@ -1441,8 +1495,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
             else if (found.IsUnfinishedFirstStart)
             {
                 // Not when the chain whose log files are gone had this instance_id: no first start was interrupted,
-                // and audit_chain_lost has said what happened.
-                if (!keepsLostInstanceId)
+                // and audit_chain_lost says what happened.
+                if (!change.KeepsLostInstanceId)
                 {
                     var instancePath = Path.Combine(_folder, AuditFolder.InstanceIdFileName);
                     LogUnfinishedFirstStart(_logger, instancePath);
@@ -1457,18 +1511,22 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 _logPath = found.LogPath!;
                 _nextSeq = found.NextSeq;
                 _prevHash = found.PrevHash!;
-                _chainGeneration = Math.Max(_chainGeneration, 0);
             }
 
             // Section 7.6: the file before an empty highest file is recovered first, so after file_rotated the entries
             // record the moves in file order.
             if (found.PreviousPartialBytes > 0
-                && !MovePartial(found.PreviousLogPath!, found.PreviousCompleteLength, found.PreviousPartialBytes))
+                && !MovePartial(
+                    found.PreviousLogPath!,
+                    found.PreviousCompleteLength,
+                    found.PreviousPartialBytes,
+                    change.Generation))
             {
                 return;
             }
 
-            if (found.PartialBytes > 0 && !MovePartial(_logPath, found.CompleteLength, found.PartialBytes))
+            if (found.PartialBytes > 0
+                && !MovePartial(_logPath, found.CompleteLength, found.PartialBytes, change.Generation))
             {
                 return;
             }
@@ -1476,14 +1534,20 @@ public sealed partial class AuditWriter : IAsyncDisposable
             // Section 7.6: one chain_recovered for the fsyncs that failed since the last one was written.
             if (fsyncFailuresCovered > _fsyncFailuresRecorded)
             {
-                fsyncRecovered = new PendingEntry(FsyncFailedEntry());
+                fsyncRecovered = new PendingEntry(FsyncFailedEntry(change));
                 _own.Enqueue(fsyncRecovered);
             }
 
             // A chain_recovered for every move not yet recorded, in the order the moves were made, so one that an earlier
-            // recovery made but could not write comes first.
+            // recovery made but could not write comes first; one that names a file of a chain that is gone goes with
+            // it.
             foreach (var moved in _recovered)
             {
+                if (change.Drops(moved))
+                {
+                    continue;
+                }
+
                 var entry = new PendingEntry(ChainRecoveredEntry(moved));
                 recovered.Add((moved, entry));
                 _own.Enqueue(entry);
@@ -1527,6 +1591,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
                     + "starting a new chain there; the folder is read again at the retry (section 7.5)");
                 return;
             }
+
+            CommitChain(change);
         }
         catch (Exception ex)
         {
@@ -1573,6 +1639,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _startWritten = true;
         _rejoining = false;
         _retaken = false;
+        _folderGoneLogged = false;
 
         // At once, rather than within a second: a start or recovery is rare, and it leaves every line in the file on disk.
         if (_unsynced && !SyncLog())
@@ -1596,10 +1663,98 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _started.TrySetResult(_state);
     }
 
+    // Section 7.5: what an opening finds about the chain this writer wrote, before anything of it is applied
+    // (CommitChain). The chain on disk is a new one from this writer's view (a new generation, NewGeneration) when the
+    // start rules start or finish one (an empty folder, or an unfinished first start), when it has another instance_id
+    // than the chain the writer had open (another gateway started it in a folder it found empty, or a folder was put in
+    // the place of this one), or when it ends before an entry that this writer forced to disk in it, which no failed
+    // fsync explains (the chain was cut back, so what follows is not the chain the anchors name). In each case the
+    // chain this writer wrote there, if it wrote any (_ownLast), is lost (Lost, logged as audit_chain_lost).
+    private ChainChange ReadChainChange(AuditFolderInspection found)
+    {
+        var newChain = found.IsEmpty || found.IsUnfinishedFirstStart;
+        long? lastOnDisk = newChain ? null : found.NextSeq - 1;
+        var keepsInstanceId = false;
+        string? lostWhat = null;
+        if (newChain)
+        {
+            keepsInstanceId = found.IsUnfinishedFirstStart
+                && _ownLast is { } own
+                && string.Equals(found.InstanceId, own.InstanceId, StringComparison.Ordinal);
+            lostWhat = "they are gone or empty, so the start rules start or finish a new chain there";
+        }
+        else if (_chainGeneration >= 0 && !string.Equals(found.InstanceId, _chainInstanceId, StringComparison.Ordinal))
+        {
+            lostWhat = "they hold another chain now (instance_id " + found.InstanceId
+                + "), which this gateway goes on writing as a new chain of its own";
+        }
+        else if (_lastSynced is { } synced
+            && synced.IsInChain(found.InstanceId!, _chainGeneration)
+            && found.NextSeq - 1 < synced.Seq)
+        {
+            keepsInstanceId = true;
+            var lastSeq = (found.NextSeq - 1).ToString(CultureInfo.InvariantCulture);
+            var syncedSeq = synced.Seq.ToString(CultureInfo.InvariantCulture);
+            lostWhat = "they end at seq " + lastSeq + ", before entries that this gateway had forced to disk (up to "
+                + "seq " + syncedSeq + "), which no failed fsync explains, so this gateway goes on from there as a new "
+                + "chain of its own";
+        }
+
+        if (lostWhat is null)
+        {
+            return new ChainChange(
+                Math.Max(_chainGeneration, 0),
+                NewGeneration: false,
+                _folderRead ? _lastSeqAtStart : lastOnDisk,
+                Lost: null,
+                KeepsLostInstanceId: false,
+                LostWhat: null);
+        }
+
+        return new ChainChange(
+            _chainGeneration + 1, NewGeneration: true, lastOnDisk, _ownLast, keepsInstanceId, lostWhat);
+    }
+
+    // Section 7.5: applies what the opening found (ReadChainChange), once the log file is open and checked. A new
+    // chain is a new generation. The chain this writer wrote, if it is lost, is logged: deleted logs are detected by
+    // anchors (VER-3), so the writer says which chain is gone, and how a check finds it, and goes on. The new chain
+    // has not had its gateway_start yet (AUD-5), and the startup anchor waits for that one (ANC-1), not for the old
+    // chain's. A chain_recovered for a moved partial line names a file of the chain before, so it goes with it; one
+    // owed for an fsync failure is still written (section 7.6): the failure happened in this run, and the lost entries
+    // may be why the files are empty. It names as last_synced_seq the last complete entry of the new chain on disk when
+    // it was read, and none in a chain that held none (FsyncFailedEntry). Denies dropped are this run's, and are still
+    // recorded. The fence count goes up (see _fences), so that an entry queued by an append that saw the writer ready
+    // in the chain before is never written in the new one (TryTake); the state is not ready while the chain is opened.
+    private void CommitChain(ChainChange change)
+    {
+        _folderRead = true;
+        _lastSeqAtStart = change.LastSeqAtStart;
+        if (change.NewGeneration)
+        {
+            if (change.Lost is { } lost)
+            {
+                LogLostChain(lost, change.KeepsLostInstanceId, change.LostWhat!);
+            }
+
+            _ownLast = null;
+            _startWritten = false;
+            Interlocked.Exchange(ref _gatewayStartSeq, -1);
+            _recovered.RemoveAll(moved => change.Drops(moved));
+            if (_chainGeneration >= 0)
+            {
+                Interlocked.Increment(ref _fences);
+            }
+        }
+
+        _chainGeneration = change.Generation;
+        _chainInstanceId = _instanceId;
+    }
+
     // AUD-12: the partly written line goes to a .partial file of its own, and chain_recovered is to record its name and
     // length, never its bytes (AUD-11). The heartbeat comes first if it is due (section 7.5), as a recovery can take
-    // several creates and forced writes. False when the writer must not write.
-    private bool MovePartial(string logPath, long completeLength, long partialBytes)
+    // several creates and forced writes. The move is made in the chain of that generation, the one the opening opens.
+    // False when the writer must not write.
+    private bool MovePartial(string logPath, long completeLength, long partialBytes, long generation)
     {
         if (!KeepOwner())
         {
@@ -1608,7 +1763,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
         var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes, SyncFolder);
         LogPartialLineMoved(_logger, logPath, partialBytes, partialFile);
-        _recovered.Add(new MovedPartial(partialFile, partialBytes));
+        _recovered.Add(new MovedPartial(partialFile, partialBytes, generation));
         return true;
     }
 
@@ -1621,10 +1776,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     };
 
     // Section 7.6: after a failed fsync the entries written since the last good one may be gone from the disk, so the
-    // recovery records the last entry known to be there. That is the last one this writer synced; when it has synced
-    // none (its start sync failed), the last complete entry the folder held when the writer first read it, which a
-    // restart had read back from the file.
-    private JsonObject FsyncFailedEntry()
+    // recovery records the last entry known to be there. That is the last one this writer synced in the chain the
+    // opening opens; when it has synced none there (its start sync failed), the last complete entry the chain held when
+    // the writer first read it, which a restart had read back from the file.
+    private JsonObject FsyncFailedEntry(ChainChange change)
     {
         var entry = new JsonObject
         {
@@ -1634,10 +1789,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
         // In a new chain (an empty folder or an unfinished first start) whose first sync failed no entry is known to be
         // on disk, not even chain_start, so last_synced_seq is left out: a field with no value is never written as null
-        // (section 7.3), and -1 is not a seq. An entry synced in a chain whose log files are gone is not of this chain,
-        // also when the new chain kept its instance_id, so only a sync in this generation counts.
-        var synced = _lastSynced is { } point && point.Generation == _chainGeneration ? point.Seq : (long?)null;
-        if ((synced ?? _lastSeqAtStart) is { } lastSyncedSeq)
+        // (section 7.3), and -1 is not a seq. An entry synced in another chain is not of this one, also when the new
+        // chain kept its instance_id, so only a sync in this chain and generation counts.
+        var synced = _lastSynced is { } point && point.IsInChain(_instanceId, change.Generation)
+            ? point.Seq
+            : (long?)null;
+        if ((synced ?? change.LastSeqAtStart) is { } lastSyncedSeq)
         {
             entry[AuditFields.LastSyncedSeq] = lastSyncedSeq;
         }
@@ -1650,11 +1807,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // A first start (section 7.5), in an empty folder or finishing one that was interrupted: chain_start is the first
     // entry, in the first log file. instance_id is written before the log file is opened, so a crash in between leaves
-    // a first start that the next start finishes. Each new chain is a new generation, also one that keeps the
-    // instance_id of a chain whose log files are gone.
+    // a first start that the next start finishes. Each new chain is a new generation (CommitChain), also one that keeps
+    // the instance_id of a chain whose log files are gone.
     private void StartChain(string instanceId, string logPath)
     {
-        _chainGeneration++;
         _instanceId = instanceId;
         _logPath = logPath;
         _nextSeq = 0;
@@ -1670,33 +1826,26 @@ public sealed partial class AuditWriter : IAsyncDisposable
         && string.Equals(found.PrevHash, own.Hash, StringComparison.Ordinal);
 
     // Section 7.5: the log files of the chain this writer wrote are gone (moved aside or deleted while it ran or had
-    // stopped writing), or hold none of it any more (a share that dropped data after a failed fsync left an empty
-    // audit-000001.jsonl), and the start rules start or finish a new chain. Deleted logs are detected by anchors
-    // (VER-3), so the writer says which chain is gone, and how a check finds it, and goes on. The new chain has not had
-    // its gateway_start yet (AUD-5), and the startup anchor waits for that one (ANC-1), not for the old chain's. A
-    // chain_recovered for a moved partial line names a file of the chain that is gone, so it goes with it. One owed
-    // for an fsync failure is still written (section 7.6): the failure happened in this run, and the lost entries may
-    // be why the files are empty; the entry names no last_synced_seq then, as no entry of the new chain was synced
-    // before it (FsyncFailedEntry). Denies dropped are this run's, and are still recorded.
-    private void LoseChain(AuditSyncPoint lost, bool keepsInstanceId)
+    // stopped writing), hold none of it any more (a share that dropped data after a failed fsync left an empty
+    // audit-000001.jsonl), hold another chain, or were cut back. The detection says which gravenward verify run finds
+    // the loss.
+    private void LogLostChain(AuditSyncPoint lost, bool keepsInstanceId, string what)
     {
-        if (_logger.IsEnabled(LogLevel.Warning))
+        if (!_logger.IsEnabled(LogLevel.Warning))
         {
-            var detection = keepsInstanceId
-                ? "the new chain keeps that instance_id, so gravenward verify --anchors on this folder reports an "
-                    + "anchor of the chain that is gone as hash_differs or missing_from_chain"
-                : "the new chain has a new instance_id, so gravenward verify --anchors on this folder lists the "
-                    + "anchors of the chain that is gone as other_instance_not_checked and passes; verify a parent "
-                    + "folder that holds this one with --all-instances, which reports that instance_id as "
-                    + "log_missing";
-            LogChainLost(_logger, _folder, lost.InstanceId, lost.Seq, detection);
+            return;
         }
 
-        _ownLast = null;
-        _lastSeqAtStart = null;
-        _recovered.Clear();
-        _startWritten = false;
-        Interlocked.Exchange(ref _gatewayStartSeq, -1);
+        var detection = keepsInstanceId
+            ? "the new chain keeps that instance_id, so gravenward verify --anchors on this folder reports an "
+                + "anchor of the chain that is gone as hash_differs or missing_from_chain"
+            : "the new chain has a new instance_id, so gravenward verify --anchors on this folder lists the "
+                + "anchors of the chain that is gone as other_instance_not_checked and passes; verify a parent "
+                + "folder that holds this one with --all-instances, which reports that instance_id as "
+                + "log_missing";
+        var instanceId = lost.InstanceId;
+        var seq = lost.Seq;
+        LogChainLost(_logger, _folder, instanceId, seq, what, detection);
     }
 
     private JsonObject GatewayStartEntry()
@@ -1779,9 +1928,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // every entry that arrives as failed, then after the retry interval recovers the folder as a start does, from the
     // last line on disk, after a heartbeat (section 7.5), or, after a heartbeat that may have written over a takeover,
     // after taking the record again (RetakeOwnerAsync), and then with gateway_start first if another gateway wrote
-    // meanwhile (OpenChainAsync). When a fault found the audit folder itself gone, it takes the lock and the record
-    // again instead, which creates the folder (RejoinAsync). The heartbeat goes on meanwhile, as the writer still holds
-    // the folder; one that finds another gateway's record ends it (LoseOwner). A stop ends it too.
+    // meanwhile (OpenChainAsync). When a fault found the audit folder itself gone or replaced, it takes the lock and
+    // the record again instead, which creates the folder if it is not there (RejoinAsync). The heartbeat goes on
+    // meanwhile, as the writer still holds the folder; one that finds another gateway's record ends it (LoseOwner). A
+    // stop ends it too.
     private async Task RetryAsync()
     {
         await CloseLogAsync();
@@ -1821,11 +1971,11 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return;
         }
 
-        // Section 7.5: a fault that found the audit folder itself gone would only come back at every retry, so the
-        // writer takes the folder again as a starting gateway does (RejoinAsync).
+        // Section 7.5: a fault that found the audit folder itself gone, or replaced, would only come back at every
+        // retry, so the writer takes the folder again as a starting gateway does (RejoinAsync).
         if (_folderGone)
         {
-            await RejoinAsync(relock: true);
+            await RejoinAsync();
             return;
         }
 
@@ -1939,7 +2089,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
 
             // Section 7.5: queued by an append that saw the writer ready before it stopped writing, as another gateway
-            // had taken the folder over. Never written after the writer has taken the record again.
+            // had taken the folder over, or before it opened a new chain in place of the one it wrote. Never written
+            // after the writer has taken the record again, or in the new chain.
             pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady));
         }
 
@@ -2285,6 +2436,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
+    // OPS-2, and section 7.5: the folder is writable, and its lock file is still the one this writer holds the lock on
+    // (LockFileReplaced). A folder replaced faults the writer, and the retry takes the folder again (RetryAsync).
     private bool CheckWritable()
     {
         try
@@ -2305,8 +2458,61 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return false;
         }
 
+        if (LockFileReplaced() is { } replaced)
+        {
+            RecordFailure(AuditOperation.WriteCheck);
+            _folderGone = true;
+            Fault(replaced);
+            return false;
+        }
+
         _lastWriteCheckAt = _options.TimeProvider.GetTimestamp();
         return true;
+    }
+
+    // Section 7.5: why the lock file at its path is not the one this writer holds the lock on, or null when it is, or
+    // when that cannot be told just now (the write check says whether the folder can be used). An audit folder renamed
+    // or removed while the writer runs and then created again (mv audit audit.old && mkdir audit, or a copy put in its
+    // place) leaves the lock held on a file that is no longer at the path, so that another process on this host could
+    // take the lock there, and the open log file writing into the folder that went. Where the writer knows the lock
+    // file's device and inode (HeldLockIdentity, on Linux) it compares them with the file at the path, which finds a
+    // copy too; elsewhere it looks only for the file. Cheap: one statx, or one lookup, at each write check.
+    private string? LockFileReplaced()
+    {
+        if (_lockFile is null)
+        {
+            return null;
+        }
+
+        bool missing;
+        if (_lockIdentity is { } held)
+        {
+            var found = AuditLock.IdentityOf(_lockPath, out missing);
+            if (!missing && (found is null || found == held))
+            {
+                return null;
+            }
+        }
+        else
+        {
+            try
+            {
+                missing = !AuditFolder.FileExists(_lockPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+
+            if (!missing)
+            {
+                return null;
+            }
+        }
+
+        var what = missing ? "is gone" : "is not the file this gateway holds the lock on";
+        return $"the lock file {_lockPath} {what}: the audit folder was replaced (renamed or removed, and created "
+            + "again) while the gateway ran; taking the lock and the owner record again (AUD-13, section 7.5)";
     }
 
     // Failed, as a write may have put some of them in the file; not ready when the writer stopped writing before the
@@ -2655,11 +2861,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     [LoggerMessage(EventId = 29, EventName = "audit_chain_lost", Level = LogLevel.Warning,
         Message = "the audit log files in {Folder} no longer hold the chain this gateway wrote (instance_id "
-            + "{InstanceId}, last written at seq {Seq}): they are gone or empty, so the start rules start or finish a "
-            + "new chain there (section 7.5). Only anchors show the loss (VER-3), and only of entries that were forced "
-            + "to disk and anchored before the files went: {Detection}")]
+            + "{InstanceId}, last written at seq {Seq}): {What} (section 7.5). Only anchors show the loss (VER-3), and "
+            + "only of entries that were forced to disk and anchored before the files went: {Detection}")]
     private static partial void LogChainLost(
-        ILogger logger, string folder, string instanceId, long seq, string detection);
+        ILogger logger, string folder, string instanceId, long seq, string what, string detection);
 
     [LoggerMessage(EventId = 30, EventName = "audit_owner_own_record_from_before", Level = LogLevel.Warning,
         Message = "the owner record {OwnerPath} holds this gateway's own record from before it stopped writing (boot "
@@ -2674,12 +2879,30 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private static partial void LogWrittenWhileUnsure(ILogger logger, string folder, long seq, long ownSeq);
 
     [LoggerMessage(EventId = 32, EventName = "audit_folder_gone", Level = LogLevel.Warning,
-        Message = "the audit folder {Folder} is gone (removed or renamed while the gateway ran): not ready until this "
-            + "gateway has taken the lock and the owner record again, which creates the folder, and then it reads the "
-            + "chain from what is there (AUD-13, section 7.5)")]
+        Message = "the audit folder {Folder} is gone or was replaced (removed or renamed while the gateway ran, and "
+            + "perhaps created again): not ready until this gateway has taken the lock and the owner record again, "
+            + "which creates the folder if it is not there, and then it reads the chain from what is there; logged "
+            + "once until the chain is open again (AUD-13, section 7.5)")]
     private static partial void LogFolderGone(ILogger logger, string folder);
 
-    private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
+    // A partly written line moved aside (AUD-12), in the chain of that generation (_chainGeneration).
+    private readonly record struct MovedPartial(string PartialFile, long PartialBytes, long Generation);
+
+    // Section 7.5: what an opening of the chain found (ReadChainChange), applied once the log file is open and checked
+    // (CommitChain): the generation of the chain it opens, whether that is a new chain, the seq to name in an owed
+    // fsync_failed when nothing of that chain was synced (FsyncFailedEntry), and the chain this writer wrote that is
+    // lost, if any, with whether the new chain keeps its instance_id and what became of its log files.
+    private readonly record struct ChainChange(
+        long Generation,
+        bool NewGeneration,
+        long? LastSeqAtStart,
+        AuditSyncPoint? Lost,
+        bool KeepsLostInstanceId,
+        string? LostWhat)
+    {
+        // A partial line moved in a chain before a new one names a file of that chain, and goes with it.
+        public bool Drops(MovedPartial moved) => NewGeneration && moved.Generation < Generation;
+    }
 
     // Section 7.5: the failures in a row of each step on the owner record while the writer waits for it or takes it.
     private sealed class OwnerStepErrors

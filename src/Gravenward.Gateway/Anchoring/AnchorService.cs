@@ -214,13 +214,17 @@ internal sealed partial class AnchorService : BackgroundService
     // Under _gate.
     private void Emit(AnchorExport export)
     {
+        // Read before readiness, which can then already be the readiness of a new chain that the writer started
+        // between the two reads. That is benign: synced still names an entry that was forced to disk, so an anchor of
+        // it is true, and its anchor_emitted is written only while LastSynced is still in the anchor's chain
+        // (RecordIfOwed); the next tick finds the new chain and starts over from it.
         var synced = _writer.LastSynced;
 
         // Section 7.5: the writer started a new chain, as the log files of the last anchor's chain were gone; it may
         // keep that chain's instance_id (an unfinished first start), so the writer's generation tells them apart. The
         // new chain is anchored as at a start, at once once its gateway_start is on disk, and its seq are not compared
         // with the other chain's; an anchor_emitted still owed to the chain that is gone goes with it.
-        if (_last is { } anchored && synced is not null && !IsSameChain(anchored, synced))
+        if (_last is { } anchored && synced is not null && !anchored.IsSameChainAs(synced))
         {
             _last = null;
             _lastTriedAt = null;
@@ -268,10 +272,6 @@ internal sealed partial class AnchorService : BackgroundService
         NoteDrop(export.Emit(_last));
         _lastTriedAt = _time.GetTimestamp();
     }
-
-    // Whether two points are in one chain of the writer, whose seq can be compared.
-    private static bool IsSameChain(AuditSyncPoint one, AuditSyncPoint other) =>
-        one.Generation == other.Generation && string.Equals(one.InstanceId, other.InstanceId, StringComparison.Ordinal);
 
     // Until the last tick before the interval is over, so that anchors are never more than the interval apart.
     private bool IntervalPending() =>
@@ -322,7 +322,7 @@ internal sealed partial class AnchorService : BackgroundService
         if (_recordOwed
             && _recording.IsCompleted
             && _writer.State.IsReady
-            && (_writer.LastSynced is not { } synced || IsSameChain(_last!, synced)))
+            && (_writer.LastSynced is not { } synced || _last!.IsSameChainAs(synced)))
         {
             _recording = RecordAsync(_last!);
         }

@@ -70,6 +70,51 @@ internal static class AuditLock
             ? new IOException(Describe("the audit lock is held elsewhere: flock", errno), _linuxWouldBlock)
             : new IOException(Describe("flock", errno) + "; the audit lock was not taken");
 
+    /// <summary>
+    /// Section 7.5: the device and inode of the open lock file, on Linux; null elsewhere, or where they cannot be read
+    /// (no statx, or a file system that gives no inode number).
+    /// </summary>
+    internal static FileIdentity? IdentityOf(FileStream lockFile)
+    {
+        ArgumentNullException.ThrowIfNull(lockFile);
+        if (!OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        try
+        {
+            return NativeMethods.IdentityOf(lockFile.SafeFileHandle, out _);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The same for the file at the path. <paramref name="missing"/> is true only when the file, or a folder on its
+    /// path, is not there; any other failure gives null with it false.
+    /// </summary>
+    internal static FileIdentity? IdentityOf(string path, out bool missing)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        missing = false;
+        if (!OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        try
+        {
+            return NativeMethods.IdentityOf(path, out missing);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
     [SupportedOSPlatform("linux")]
     private static FileStream OpenOnLinux(string path)
     {

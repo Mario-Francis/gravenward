@@ -229,9 +229,15 @@ What this means for operations:
   writer's last entry; if the folder's log files are gone by then (moved aside or deleted), it starts a new chain
   there as a start in an empty folder does and logs `audit_chain_lost` with the `instance_id` of the chain that is
   gone and the last `seq` it wrote there. The same holds when a gateway recovers from a write error, and when the
-  audit folder itself was removed or renamed (`audit_folder_gone`: the gateway takes the lock and the owner record
-  again, which creates the folder). Only anchors show such a loss (VER-3), and only for entries that were forced to
-  disk and anchored before the files went; the warning says which check finds it. When the new chain kept the old
+  audit folder itself was removed, renamed or replaced (`audit_folder_gone`, logged once until the chain is open
+  again: the gateway lets go of the lock and takes the lock and the owner record again, creating the folder if it is
+  not there). A folder renamed and created again (`mv audit audit.old && mkdir audit`), or replaced by a copy (found
+  where the share gives the lock file one inode number, as the gateway checks when it takes the lock), is found at the
+  next write check, within about 5 seconds, because the lock file at its path is gone or is another file. It
+  also logs `audit_chain_lost` when the log files hold another chain than the one it wrote (another gateway started
+  one there), or end before an entry it had forced to disk. Only anchors show such a loss (VER-3), and only for
+  entries that were forced to disk and anchored before the files went; the warning says what happened and which check
+  finds it. When the new chain kept the old
   `instance_id` (the folder's `instance_id` file was still there),
   `gravenward verify <copy of the audit folder> --anchors anchors.jsonl` (see "Exporting anchors") reports the old
   chain's anchors as `hash_differs` or `missing_from_chain` and exits 1. When the `instance_id` file went too, the new

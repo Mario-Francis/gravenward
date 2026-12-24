@@ -1119,9 +1119,10 @@ public sealed class AuditOwnerTests : IDisposable
                 StringComparison.Ordinal);
             Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
             Assert.Equal(
-                $"the audit folder {audit} is gone (removed or renamed while the gateway ran): not ready until this "
-                    + "gateway has taken the lock and the owner record again, which creates the folder, and then it "
-                    + "reads the chain from what is there (AUD-13, section 7.5)",
+                $"the audit folder {audit} is gone or was replaced (removed or renamed while the gateway ran, and "
+                    + "perhaps created again): not ready until this gateway has taken the lock and the owner record "
+                    + "again, which creates the folder if it is not there, and then it reads the chain from what is "
+                    + "there; logged once until the chain is open again (AUD-13, section 7.5)",
                 Assert.Single(_log.Records, record => record.EventName == "audit_folder_gone").Message);
             Assert.Equal(
                 AuditOwnerRecord.Format(_boot, 1),
@@ -1141,6 +1142,435 @@ public sealed class AuditOwnerTests : IDisposable
         {
             Assert.Equal("chain_start,gateway_start,before", Types(ReadFolderChain(moved)));
         }
+    }
+
+    // Section 7.5, QA 2: the audit folder renamed and a new one made in its place while the writer runs (mv audit
+    // audit.old && mkdir audit). The writer holds its lock on the file in the folder that went, so the write check at
+    // 5 s finds no lock file at the lock's path, and the heartbeat after it no record: the writer acts as a starting
+    // gateway, which lets the lock go and takes it again in the new folder before it starts a new chain there. A second
+    // writer on the folder then waits for the lock, rather than taking it while the first one writes there.
+    [Fact]
+    public async Task AuditFolderReplacedWhileTheWriterRunsIsLockedAgainBeforeItsNewChain()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("A folder with open files cannot be moved on Windows.");
+        }
+
+        var audit = _folder.PathOf("audit");
+        var moved = _folder.PathOf("audit.old");
+        var writer = await TestWriters.StartAsync(Options(folder: audit));
+        AuditWriter? second = null;
+        try
+        {
+            Assert.True((await AppendAsync(writer, "before")).IsWritten);
+            Directory.Move(audit, moved);
+            Directory.CreateDirectory(audit);
+
+            // The sync at 1 s still reaches the open file in the folder that went.
+            await AdvanceToTimerAsync(_second);
+            await AdvanceToTimerAsync(_heartbeat);
+            await WaitForEventAsync("audit_owner_rejoined");
+
+            Assert.Equal(_heartbeat, _time.Elapsed);
+            Assert.True(writer.State.IsReady, $"{writer.State}");
+            Assert.True(File.Exists(Path.Combine(audit, AuditFolder.LockFileName)), "no lock file in the new folder");
+            var faulted = Assert.Single(_log.Records, record => record.EventName == "audit_faulted");
+            Assert.StartsWith(
+                $"not ready: the lock file {Path.Combine(audit, AuditFolder.LockFileName)} is gone: the audit folder "
+                    + "was replaced (renamed or removed, and created again) while the gateway ran; taking the lock and "
+                    + "the owner record again (AUD-13, section 7.5); trying again every ",
+                faulted.Message,
+                StringComparison.Ordinal);
+            Assert.Single(_log.Records, record => record.EventName == "audit_folder_gone");
+            Assert.Single(_log.Records, record => record.EventName == "audit_chain_lost");
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+
+            var waiting = new AuditWriter(TestWriters.Options(audit));
+            second = waiting;
+            waiting.Start();
+            await TestWriters.WaitForAsync(
+                () => waiting.State.Status == AuditWriterStatus.WaitingForLock, () => $"{waiting.State}");
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+            Assert.Equal(AuditWriterStatus.WaitingForLock, waiting.State.Status);
+        }
+        finally
+        {
+            if (second is not null)
+            {
+                await second.DisposeAsync();
+            }
+
+            await writer.DisposeAsync();
+        }
+
+        Assert.Equal("chain_start,gateway_start,after", Types(ReadFolderChain(audit)));
+        Assert.Equal("chain_start,gateway_start,before", Types(ReadFolderChain(moved)));
+    }
+
+    // Section 7.5, QA 2: the audit folder renamed and a copy of it put in its place, the lock file and the owner record
+    // included, so that the heartbeat still finds this writer's record. The write check compares the lock file at the
+    // lock's path with the one the writer holds the lock on, by device and inode, and finds another file: the writer
+    // takes the folder again (the lock, and the record once it has not changed for the stale time, as its own bytes
+    // from before may lie over another gateway's), and writes on in the copy, never again through the open file in the
+    // folder that went.
+    [Fact]
+    public async Task AuditFolderReplacedByACopyIsTakenAgainAndWrittenThere()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "The lock file's device and inode are compared on Linux only.");
+        var audit = _folder.PathOf("audit");
+        var moved = _folder.PathOf("audit.old");
+        var writer = await TestWriters.StartAsync(Options(folder: audit));
+        try
+        {
+            Assert.True((await AppendAsync(writer, "before")).IsWritten);
+            await AdvanceToTimerAsync(_second);
+            Directory.Move(audit, moved);
+            Directory.CreateDirectory(audit);
+            foreach (var path in Directory.GetFiles(moved))
+            {
+                File.Copy(path, Path.Combine(audit, Path.GetFileName(path)));
+            }
+
+            await AdvanceToTimerAsync(_heartbeat);
+            await TestWriters.WaitForAsync(
+                () => writer.State.Status == AuditWriterStatus.Faulted, () => $"{writer.State}");
+            Assert.Equal(
+                $"the lock file {Path.Combine(audit, AuditFolder.LockFileName)} is not the file this gateway holds the "
+                    + "lock on: the audit folder was replaced (renamed or removed, and created again) while the "
+                    + "gateway ran; taking the lock and the owner record again (AUD-13, section 7.5)",
+                writer.State.Reason);
+
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+            await WaitForEventAsync("audit_owner_rejoined");
+            Assert.Single(_log.Records, record => record.EventName == "audit_folder_gone");
+            Assert.Contains(_log.Records, record => record.EventName == "audit_owner_own_record_from_before");
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_chain_lost");
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        Assert.Equal("chain_start,gateway_start,before,gateway_start,after", Types(ReadFolderChain(audit)));
+        Assert.Equal("chain_start,gateway_start,before", Types(ReadFolderChain(moved)));
+    }
+
+    // Section 7.5, QA 2: the audit folder removed while the writer waits for another gateway's record, at a start or
+    // after it stopped writing (rejoining). The next read of the record finds the folder gone: the writer lets the lock
+    // go and takes it again after a poll, which creates the folder, then creates its record in the empty folder and
+    // starts a new chain there. Never left not ready.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AuditFolderGoneWhileTheWriterWaitsForTheRecordIsCreatedAgain(bool rejoining)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("A folder with open files cannot be removed on Windows.");
+        }
+
+        var audit = _folder.PathOf("audit");
+        var ownerPath = Path.Combine(audit, AuditFolder.OwnerFileName);
+        AuditWriter writer;
+        if (rejoining)
+        {
+            writer = await TestWriters.StartAsync(Options(folder: audit));
+        }
+        else
+        {
+            Directory.CreateDirectory(audit);
+            File.WriteAllBytes(ownerPath, AuditOwnerRecord.Format(_other, 7));
+            writer = new AuditWriter(Options(folder: audit));
+            writer.Start();
+        }
+
+        try
+        {
+            // Rejoining: another gateway's record, which the heartbeat at 5 s finds.
+            if (rejoining)
+            {
+                AuditOwnerRecord.Write(ownerPath, AuditOwnerRecord.Format(_other, 7));
+                await AdvanceToTimerAsync(_heartbeat);
+            }
+
+            // Waiting for the other gateway's record, until its next read a poll from now.
+            var poll = _time.Elapsed + _second;
+            await TestWriters.WaitForAsync(
+                () => writer.State.Status == AuditWriterStatus.WaitingForOwner && _time.HasTimerDueAt(poll),
+                () => $"{writer.State} at {_time.Elapsed}");
+            Directory.Delete(audit, recursive: true);
+
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+            await WaitForEventAsync(rejoining ? "audit_owner_rejoined" : "audit_folder_gone");
+
+            Assert.Equal(poll + _second, _time.Elapsed);
+            Assert.Single(_log.Records, record => record.EventName == "audit_folder_gone");
+            Assert.Equal(rejoining, _log.Records.Any(record => record.EventName == "audit_chain_lost"));
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+            Assert.Equal(AuditOwnerRecord.Format(_boot, 1), AuditOwnerRecord.Read(ownerPath));
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        Assert.Equal("chain_start,gateway_start,after", Types(ReadFolderChain(audit)));
+    }
+
+    // Section 7.5: audit_folder_gone is logged once a streak, at the first time the folder is found gone, however often
+    // it is found gone again before the chain is open, and once more in a later streak. A folder that cannot be found
+    // is played by the hook before each step on the record.
+    [Fact]
+    public async Task AuditFolderGoneIsLoggedOnceAStreak()
+    {
+        var gone = 3;
+        var writer = new AuditWriter(Options(beforeOwnerRecord: operation =>
+        {
+            if (operation == AuditOwnerOperation.Read && Interlocked.Decrement(ref gone) >= 0)
+            {
+                throw new DirectoryNotFoundException("Could not find a part of the path.");
+            }
+        }));
+        try
+        {
+            writer.Start();
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+            Assert.Equal(TimeSpan.FromSeconds(3), _time.Elapsed);
+            Assert.Single(_log.Records, record => record.EventName == "audit_folder_gone");
+
+            // A later streak: the heartbeat at 8 s finds the folder gone, the retry at 13 s takes it again, and finds
+            // it gone once more while it waits for the record. The record is gone, so it is created at once after.
+            _folder.Delete(AuditFolder.OwnerFileName);
+            Volatile.Write(ref gone, 2);
+            await AdvanceToTimerAsync(TimeSpan.FromSeconds(8));
+            await TestWriters.WaitForAsync(
+                () => writer.State.Status == AuditWriterStatus.Faulted, () => $"{writer.State}");
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+            await WaitForEventAsync("audit_owner_rejoined");
+
+            Assert.Equal(TimeSpan.FromSeconds(14), _time.Elapsed);
+            Assert.Equal(2, _log.Records.Count(record => record.EventName == "audit_folder_gone"));
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        Assert.Equal("chain_start,gateway_start,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
+    }
+
+    // Section 7.5, QA 2: an opening that faults before it has opened and checked the log file changes nothing of what
+    // the writer knows of its chain. Here the folder inspection reads the log file as empty (as an SMB client can
+    // answer from a size it has cached), which with instance_id looks like an unfinished first start, but the file
+    // opened holds the chain after all: the writer faults without starting a new chain there, and at the retry
+    // continues the chain it wrote, with no audit_chain_lost, no new generation and no gateway_start, and records the
+    // fsync that failed before with the last entry it had synced, as the chain is the same.
+    [Fact]
+    public async Task OpeningThatFindsTheLogFileHoldsEntriesAfterAllLeavesTheChainAsItWas()
+    {
+        var opens = 0;
+        byte[]? held = null;
+        var writer = await TestWriters.StartAsync(Options(opened: stream =>
+        {
+            // The second log stream is the retry's: the file holds the chain again once it is open.
+            if (Interlocked.Increment(ref opens) == 2 && held is { } bytes)
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush();
+            }
+        }));
+        try
+        {
+            Assert.True((await AppendAsync(writer, "unsynced")).IsWritten);
+            var first = _stream!;
+            first.SyncFault = new IOException("Input/output error");
+            await AdvanceToTimerAsync(_second);
+            await TestWriters.WaitForAsync(() => first.IsDisposed, () => $"{writer.State}");
+            Assert.Equal(1L, writer.LastSynced!.Seq);
+            held = _folder.ReadBytes("audit-000001.jsonl");
+            _folder.WriteBytes("audit-000001.jsonl", []);
+
+            // The heartbeat at 5 s, then the retry at 6 s.
+            await AdvanceToTimerAsync(_heartbeat);
+            await AdvanceToTimerAsync(TimeSpan.FromSeconds(6));
+            await TestWriters.WaitForAsync(
+                () => writer.State.Reason?.Contains("bytes now", StringComparison.Ordinal) == true,
+                () => $"{writer.State}");
+            Assert.Equal(1L, writer.GatewayStartSeq);
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_chain_lost");
+
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+            Assert.Equal(3, Volatile.Read(ref opens));
+            Assert.Equal(1L, writer.GatewayStartSeq);
+            var synced = writer.LastSynced!;
+            Assert.Equal(3L, synced.Seq);
+            Assert.Equal(0L, synced.Generation);
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        var chain = ReadFolderChain(_folder.Root);
+        Assert.Equal("chain_start,gateway_start,unsynced,chain_recovered,after", Types(chain));
+        Assert.Equal("fsync_failed", Text(chain[3], "reason"));
+        Assert.Equal(1L, Number(chain[3], "last_synced_seq"));
+        Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_chain_lost");
+        Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_unfinished_first_start");
+        Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
+    }
+
+    // Section 7.5, QA 2: this writer stopped writing; another gateway found the folder empty and started a chain of its
+    // own there, with another instance_id; once its record is stale, this writer takes the folder over and goes on
+    // after that gateway's last entry. That chain is not the one this writer wrote, which is lost: it logs
+    // audit_chain_lost, writes as a new generation, and records the fsync that failed in its own chain with the last
+    // entry of the other chain that it read on disk, never with a seq of its own chain.
+    [Fact]
+    public async Task RejoinIntoAChainThatAnotherGatewayStartedIsANewGeneration()
+    {
+        var writer = await TestWriters.StartAsync(Options());
+        var lostInstanceId = _folder.ReadText("instance_id").TrimEnd('\n');
+        const string otherInstanceId = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
+        try
+        {
+            Assert.True((await AppendAsync(writer, "before")).IsWritten);
+            var first = _stream!;
+            first.SyncFault = new IOException("Input/output error");
+            await AdvanceToTimerAsync(_second);
+            await TestWriters.WaitForAsync(() => first.IsDisposed, () => $"{writer.State}");
+
+            // The other gateway: the folder emptied, its own chain started there, and its record.
+            _folder.Delete("audit-000001.jsonl");
+            _folder.WriteText("instance_id", otherInstanceId + "\n");
+            WriteNewChainAsOtherWriter(otherInstanceId, "chain_start", "gateway_start");
+            AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, 3));
+
+            // The heartbeat at 5 s finds the other record; it is stale 30 s later, and read back 10 s after that.
+            await AdvanceToTimerAsync(_heartbeat);
+            await TestWriters.WaitForAsync(
+                () => writer.State.Status == AuditWriterStatus.WaitingForOwner, () => $"{writer.State}");
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+            await WaitForEventAsync("audit_owner_rejoined");
+
+            var lost = Assert.Single(_log.Records, record => record.EventName == "audit_chain_lost");
+            Assert.StartsWith(
+                $"the audit log files in {_folder.Root} no longer hold the chain this gateway wrote (instance_id "
+                    + $"{lostInstanceId}, last written at seq 2): they hold another chain now (instance_id "
+                    + $"{otherInstanceId}), which this gateway goes on writing as a new chain of its own (section "
+                    + "7.5). Only anchors show the loss (VER-3), and only of entries that were forced to disk and "
+                    + "anchored before the files went: the new chain has a new instance_id, so ",
+                lost.Message,
+                StringComparison.Ordinal);
+            Assert.Equal(3L, writer.GatewayStartSeq);
+            var synced = writer.LastSynced!;
+            Assert.Equal(3L, synced.Seq);
+            Assert.Equal(1L, synced.Generation);
+            Assert.Equal(otherInstanceId, synced.InstanceId);
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        var chain = ReadFolderChain(_folder.Root);
+        Assert.Equal("chain_start,gateway_start,chain_recovered,gateway_start,after", Types(chain));
+        Assert.All(chain, entry => Assert.Equal(otherInstanceId, Text(entry, "instance_id")));
+        Assert.Equal("fsync_failed", Text(chain[2], "reason"));
+        Assert.Equal(1L, Number(chain[2], "last_synced_seq"));
+    }
+
+    // Section 7.5, QA 2: the chain on disk cut back to before entries this writer had forced to disk, under the same
+    // instance_id. No failed fsync explains a synced entry that is gone, so what follows is not the chain that the
+    // anchors name: at the retry after a fault the writer logs audit_chain_lost, writes as a new generation, and writes
+    // gateway_start before anything more.
+    [Fact]
+    public async Task ChainCutBackBeforeASyncedEntryIsLostAndGoesOnAsANewGeneration()
+    {
+        var writer = await TestWriters.StartAsync(Options());
+        var instanceId = _folder.ReadText("instance_id").TrimEnd('\n');
+        try
+        {
+            Assert.True((await AppendAsync(writer, "a")).IsWritten);
+            Assert.True((await AppendAsync(writer, "b")).IsWritten);
+            await AdvanceToTimerAsync(_second);
+            await TestWriters.WaitForAsync(() => writer.LastSynced?.Seq == 3, () => $"{writer.LastSynced}");
+
+            var first = _stream!;
+            first.Fault = new IOException("No space left on device");
+            Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "lost"));
+            await TestWriters.WaitForAsync(() => first.IsDisposed, () => $"{writer.State}");
+
+            // The first two lines only: chain_start and gateway_start.
+            var bytes = _folder.ReadBytes("audit-000001.jsonl");
+            var secondLineEnd = Array.IndexOf(bytes, (byte)'\n', Array.IndexOf(bytes, (byte)'\n') + 1);
+            _folder.WriteBytes("audit-000001.jsonl", bytes[..(secondLineEnd + 1)]);
+
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+            var lost = Assert.Single(_log.Records, record => record.EventName == "audit_chain_lost");
+            Assert.StartsWith(
+                $"the audit log files in {_folder.Root} no longer hold the chain this gateway wrote (instance_id "
+                    + $"{instanceId}, last written at seq 3): they end at seq 1, before entries that this gateway had "
+                    + "forced to disk (up to seq 3), which no failed fsync explains, so this gateway goes on from "
+                    + "there as a new chain of its own (section 7.5). Only anchors show the loss (VER-3), and only of "
+                    + "entries that were forced to disk and anchored before the files went: the new chain keeps that "
+                    + "instance_id, so ",
+                lost.Message,
+                StringComparison.Ordinal);
+            Assert.Equal(2L, writer.GatewayStartSeq);
+            var synced = writer.LastSynced!;
+            Assert.Equal(2L, synced.Seq);
+            Assert.Equal(1L, synced.Generation);
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        Assert.Equal("chain_start,gateway_start,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
+    }
+
+    // Section 7.5, QA 2, the fence count: an append that read the writer's state as ready in its chain queues its entry
+    // only after the writer has found that chain's log files gone and opened a new chain. It carries the count from
+    // before the new chain, so the writer answers it NotReady and never writes it in the new chain.
+    [Fact]
+    public async Task AppendThatSawTheWriterReadyBeforeANewChainIsNeverWrittenInIt()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var hold = 0;
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var writer = await TestWriters.StartAsync(Options(afterAppendSawReady: async () =>
+        {
+            if (Interlocked.Exchange(ref hold, 0) == 1)
+            {
+                reached.SetResult();
+                await release.Task;
+            }
+        }));
+        Volatile.Write(ref hold, 1);
+        var held = AppendAsync(writer, "held");
+        await reached.Task.WaitAsync(TestWriters.Timeout, cancellationToken);
+
+        _folder.Delete("audit-000001.jsonl");
+        _stream!.Fault = new IOException("No space left on device");
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "lost"));
+        await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(1));
+        Assert.Equal(1L, writer.LastSynced!.Generation);
+        Assert.False(held.IsCompleted);
+        release.SetResult();
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), await held);
+        Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        Assert.Equal("chain_start,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
     }
 
     // QA 3, Draft 33: after a slow heartbeat the writer takes its record again; if another gateway wrote to the chain
@@ -1404,6 +1834,29 @@ public sealed class AuditOwnerTests : IDisposable
     // each chained to the last complete line on disk, as that writer does.
     private void AppendAsOtherWriter(params string[] types) =>
         WriteAsOtherWriter("audit-000001.jsonl", [.. types.Select(type => new JsonObject { ["type"] = type })]);
+
+    // Plays a gateway that found the folder empty and started a chain of its own there, with this instance_id: entries
+    // of these types in the first log file, from chain_start at seq 0.
+    private void WriteNewChainAsOtherWriter(string instanceId, params string[] types)
+    {
+        var seq = -1L;
+        var prevHash = EntryHash.ZeroHash;
+        foreach (var type in types)
+        {
+            seq++;
+            var entry = new JsonObject
+            {
+                ["type"] = type,
+                ["v"] = 1,
+                ["seq"] = seq,
+                ["ts"] = "2026-12-20T12:00:03.000Z",
+                ["instance_id"] = instanceId,
+                ["prev_hash"] = prevHash,
+            };
+            var line = EntryHash.WriteLine(entry, out prevHash);
+            _folder.AppendBytes("audit-000001.jsonl", [.. line, (byte)'\n']);
+        }
+    }
 
     // The same, with whole entries (type and fields), to the named log file, which is created if it is not there.
     private void WriteAsOtherWriter(string file, params JsonObject[] entries)
