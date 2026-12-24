@@ -1,6 +1,8 @@
 using Gravenward.Core.Decisions;
 using Gravenward.Core.Policy;
+using Gravenward.Gateway.Auditing;
 using Gravenward.Gateway.Forwarding;
+using Gravenward.Gateway.Telemetry;
 using Gravenward.Gateway.Tokens;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Primitives;
@@ -14,7 +16,8 @@ namespace Gravenward.Gateway.Pipeline;
 /// allowed request, mapping of upstream failures to the error shape, and the completion entry. Each request has exactly
 /// one decision entry, allow or deny, and a forwarded one also a completion entry after it (section 7.7). A request still
 /// running when a stop's time for requests in flight is up is aborted and recorded as <c>shutdown_aborted</c> (OPS-3).
-/// Nothing here is logged.
+/// Each request has a server span (TEL-1, <see cref="RequestTracing"/>), and its outcome goes to every
+/// <see cref="IRequestOutcomeSink"/>, the request metrics among them (TEL-2). Nothing here is logged.
 /// </summary>
 internal sealed class GatewayPipeline
 {
@@ -36,7 +39,7 @@ internal sealed class GatewayPipeline
     private readonly UpstreamClients _upstreams;
     private readonly IHttpForwarder _forwarder;
     private readonly GatewayTransformer _transformer;
-    private readonly IRequestOutcomeSink _outcomes;
+    private readonly IRequestOutcomeSink[] _outcomes;
     private readonly IDecisionRecorder _decisions;
     private readonly InFlightRequests _inFlight;
     private readonly TimeProvider _timeProvider;
@@ -51,7 +54,7 @@ internal sealed class GatewayPipeline
         UpstreamClients upstreams,
         IHttpForwarder forwarder,
         GatewayTransformer transformer,
-        IRequestOutcomeSink outcomes,
+        IEnumerable<IRequestOutcomeSink> outcomes,
         IDecisionRecorder decisions,
         InFlightRequests inFlight,
         TimeProvider timeProvider)
@@ -75,7 +78,7 @@ internal sealed class GatewayPipeline
         _upstreams = upstreams;
         _forwarder = forwarder;
         _transformer = transformer;
-        _outcomes = outcomes;
+        _outcomes = [.. outcomes];
         _decisions = decisions;
         _inFlight = inFlight;
         _timeProvider = timeProvider;
@@ -120,6 +123,18 @@ internal sealed class GatewayPipeline
 
     private async Task HandleCoreAsync(HttpContext context, RequestAudit audit)
     {
+        // TEL-1, section 7.7: one strict reading of traceparent gives both the span's parent and the audit trace_id.
+        IncomingTrace? incoming = null;
+        try
+        {
+            incoming = TraceParent.Read(context.Request.Headers);
+        }
+        catch (Exception)
+        {
+            // Read as no traceparent: the span starts a trace of its own, and the entries have no trace_id.
+        }
+
+        var span = RequestTracing.StartServerSpan(context.Request.Method, incoming);
         GatewayRequest? request = null;
         ReplayableBodyStream? body = null;
         CancellationTokenSource? cancelRequest = null;
@@ -143,8 +158,12 @@ internal sealed class GatewayPipeline
             // AUD-11: the path as matched, without the query string.
             audit.Method = context.Request.Method;
             audit.Path = context.Request.Path.Value;
-            audit.TraceId = TraceParent.TraceId(context.Request.Headers);
-            request = new GatewayRequest(requestId, ForwardedHeaders.Compute(context, _settings));
+            audit.TraceId = incoming?.TraceId;
+            request = new GatewayRequest(requestId, ForwardedHeaders.Compute(context, _settings))
+            {
+                ServerSpan = span,
+                TraceParentValid = incoming is not null,
+            };
             audit.Request = request;
             audit.SourceIp = request.SourceIp?.ToString();
             context.Features.Set(request);
@@ -183,7 +202,7 @@ internal sealed class GatewayPipeline
 
         var duration = _timeProvider.GetElapsedTime(audit.Started);
         FinishAudit(audit, ending, duration);
-        _outcomes.Record(new RequestOutcome
+        var outcome = new RequestOutcome
         {
             RequestId = audit.RequestId,
             SourceIp = request?.SourceIp,
@@ -191,7 +210,43 @@ internal sealed class GatewayPipeline
             Reason = ending.Reason,
             UpstreamStatus = request?.UpstreamStatus,
             Duration = duration,
-        });
+            AuditDecision = audit.AllowQueued ? AuditEntries.Allow : AuditEntries.Deny,
+            Issuer = audit.Caller?.Issuer,
+            ResponseStatus = ResponseStatus(context, ending),
+        };
+        foreach (var sink in _outcomes)
+        {
+            try
+            {
+                sink.Record(outcome);
+            }
+            catch (Exception)
+            {
+                // The response has ended; a sink that fails takes nothing from it.
+            }
+        }
+
+        RequestTracing.EndServerSpan(span, audit.Method ?? context.Request.Method, outcome);
+    }
+
+    // The gateway's own answer, the older system's passed on, or what had started when the connection was closed.
+    private static int? ResponseStatus(HttpContext context, Ending ending)
+    {
+        try
+        {
+            if (ending.StatusCode is { } own)
+            {
+                return own;
+            }
+
+            return ending.Reason == RequestOutcome.Allowed || context.Response.HasStarted
+                ? context.Response.StatusCode
+                : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -424,6 +479,7 @@ internal sealed class GatewayPipeline
         }
 
         audit.EndHandOver(AuditStage.Allowed);
+        audit.AllowQueued = true;
 
         // Only the wait is cancelled: when the caller goes away during it, the entry may still be written, so a completion
         // follows.
@@ -435,7 +491,13 @@ internal sealed class GatewayPipeline
 
         // Not written, so no completion follows, and after a fault the deny for it is the decision entry; unless the stop
         // has recorded the request meanwhile.
-        return audit.EndAllow(result == AllowEntry.Faulted ? AuditStage.Open : AuditStage.Done) ? result : AllowEntry.Recorded;
+        if (!audit.EndAllow(result == AllowEntry.Faulted ? AuditStage.Open : AuditStage.Done))
+        {
+            return AllowEntry.Recorded;
+        }
+
+        audit.AllowQueued = false;
+        return result;
     }
 
     // A cancellation of the wait by cancellationToken is thrown; any other exception is a fault.
@@ -552,7 +614,7 @@ internal sealed class GatewayPipeline
     private static async Task<Ending> RespondAsync(HttpContext context, string requestId, int statusCode, string reason)
     {
         await GatewayError.WriteAsync(context, statusCode, reason, requestId);
-        return new Ending(reason);
+        return new Ending(reason, statusCode);
     }
 
     private static async Task<Ending> FailAsync(HttpContext context, string requestId, int statusCode, string reason)
@@ -572,9 +634,10 @@ internal sealed class GatewayPipeline
         catch (Exception) when (context.RequestAborted.IsCancellationRequested)
         {
             context.Abort();
+            return new Ending(reason);
         }
 
-        return new Ending(reason);
+        return new Ending(reason, statusCode);
     }
 
     internal sealed record Failure(int StatusCode, string? Reason, bool CloseConnection)
@@ -582,7 +645,8 @@ internal sealed class GatewayPipeline
         public static Failure CallerGone { get; } = new(0, null, CloseConnection: true);
     }
 
-    private sealed record Ending(string? Reason)
+    /// <param name="StatusCode">The status of the gateway's own answer, once it was written.</param>
+    private sealed record Ending(string? Reason, int? StatusCode = null)
     {
         public static Ending CallerGone { get; } = new(Reason: null);
 
@@ -645,6 +709,12 @@ internal sealed class GatewayPipeline
         public Decision? Decision { get; set; }
 
         public AuditCaller? Caller { get; set; }
+
+        /// <summary>
+        /// The request's decision entry is an allow: one was handed to the writer and not refused (TEL-2). Set and read
+        /// by the request only.
+        /// </summary>
+        public bool AllowQueued { get; set; }
 
         /// <summary>The stop handed over the request's last entry, as <c>shutdown_aborted</c>.</summary>
         public bool RecordedByStop => _recordedByStop;

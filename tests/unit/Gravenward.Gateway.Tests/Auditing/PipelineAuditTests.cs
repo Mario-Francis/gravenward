@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -60,16 +59,10 @@ public sealed class PipelineAuditTests : IAsyncDisposable
 
     private readonly TempAuditFolder _audit = new();
     private readonly CountingForwarder _forwarder = new();
-    private readonly StringWriter _logText = new(CultureInfo.InvariantCulture);
-    private readonly TextWriter _operatingLog;
+    private readonly TestLog _operatingLog = new();
     private ControlledStream? _log;
     private AuditWriter? _writer;
     private ServiceProvider? _services;
-
-    public PipelineAuditTests()
-    {
-        _operatingLog = TextWriter.Synchronized(_logText);
-    }
 
     private AuditWriter Writer => _writer ?? throw new InvalidOperationException("Not started.");
 
@@ -90,8 +83,7 @@ public sealed class PipelineAuditTests : IAsyncDisposable
             await _writer.DisposeAsync();
         }
 
-        await _operatingLog.DisposeAsync();
-        await _logText.DisposeAsync();
+        _operatingLog.Dispose();
         _audit.Dispose();
         GC.SuppressFinalize(this);
     }
@@ -146,10 +138,10 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         AssertError(second, 404, "no_route");
 
         // Reported once for the run, with no entry contents.
-        var log = _logText.ToString();
+        var log = _operatingLog.ToString();
         Assert.Equal(
-            "gravenward: audit: a decision entry was not written (Failed); more are counted until one is written (AUD-9)",
-            Assert.Single(log.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)));
+            "a decision entry was not written (Failed); more are counted until one is written (AUD-9)",
+            Assert.Single(_operatingLog.Lines));
         Assert.DoesNotContain("/nowhere", log, StringComparison.Ordinal);
     }
 
@@ -197,8 +189,8 @@ public sealed class PipelineAuditTests : IAsyncDisposable
 
         // Noted once, with no entry contents.
         Assert.Equal(
-            "gravenward: audit: deny entries are dropped while the audit queue is at least 90% full; the writer records how many in a denies_dropped entry (section 7.7)",
-            Assert.Single(_logText.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)));
+            "deny entries are dropped while the audit queue is at least 90% full; the writer records how many in a denies_dropped entry (section 7.7)",
+            Assert.Single(_operatingLog.Lines));
     }
 
     // NFR-2, fault injection while the decision entry is built.
@@ -219,8 +211,8 @@ public sealed class PipelineAuditTests : IAsyncDisposable
 
         // The denies that could not be built either are reported once, by the exception's type only.
         Assert.Equal(
-            "gravenward: audit: a decision entry was not written (InvalidOperationException); more are counted until one is written (AUD-9)",
-            Assert.Single(_logText.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)));
+            "a decision entry was not written (InvalidOperationException); more are counted until one is written (AUD-9)",
+            Assert.Single(_operatingLog.Lines));
     }
 
     // NFR-2: the allow could not be built, so the deny for the fault is the request's one decision entry.
@@ -246,7 +238,7 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         Assert.Equal("deny", Text(entries[2], "decision"));
         Assert.Equal("internal_error", Text(entries[2], "reason"));
         Assert.Equal("api", Text(entries[2], "route_id"));
-        Assert.Equal(string.Empty, _logText.ToString());
+        Assert.Equal(string.Empty, _operatingLog.ToString());
     }
 
     // The caller is gone before its allow is handed over: the entry is still queued without the token, so a completion
@@ -350,7 +342,7 @@ public sealed class PipelineAuditTests : IAsyncDisposable
             "hash,instance_id,prev_hash,seq,ts,type,v",
             Joined(entries[^1].Select(member => member.Key).Order(StringComparer.Ordinal)));
         Assert.Equal(AuditAppendStatus.Stopped, (await Writer.AppendAsync(new JsonObject { ["type"] = "late" }, cancellationToken)).Status);
-        Assert.Equal(string.Empty, _logText.ToString());
+        Assert.Equal(string.Empty, _operatingLog.ToString());
     }
 
     // OPS-3, section 7.7: a request still with the older system when the stop's time is up has its call cancelled, its
@@ -379,8 +371,8 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         Assert.True(_forwarder.SawCancellation);
         Assert.Empty(((MemoryStream)context.Response.Body).ToArray());
         Assert.Equal(
-            "gravenward: audit: 1 requests had not ended 0.2 s after the stop began; they are aborted and recorded as shutdown_aborted (OPS-3)",
-            Assert.Single(_logText.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)));
+            "1 requests had not ended 0.2 s after the stop began; they are aborted and recorded as shutdown_aborted (OPS-3)",
+            Assert.Single(_operatingLog.Lines));
     }
 
     // A request that does not end when aborted has its shutdown_aborted completion handed over for it, and when it does
@@ -409,8 +401,8 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         Assert.Equal("chain_start,gateway_start,decision,completion,gateway_stop", Types(entries));
         Assert.Equal("shutdown_aborted", Text(entries[3], "reason"));
         Assert.Contains(
-            "gravenward: audit: 1 aborted requests had not ended 0.2 s later; their shutdown_aborted entries are handed over for them",
-            _logText.ToString(),
+            "1 aborted requests had not ended 0.2 s later; their shutdown_aborted entries are handed over for them",
+            _operatingLog.ToString(),
             StringComparison.Ordinal);
     }
 
@@ -546,7 +538,7 @@ public sealed class PipelineAuditTests : IAsyncDisposable
         await startup.StopAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(AuditWriterStatus.Stopped, writer.State.Status);
-        Assert.Equal(string.Empty, _logText.ToString());
+        Assert.Equal(string.Empty, _operatingLog.ToString());
     }
 
     private async Task<GatewayPipeline> StartAsync(int queueCapacity = AuditWriter.QueueCapacity, Action<DecisionRecord>? faultHook = null)

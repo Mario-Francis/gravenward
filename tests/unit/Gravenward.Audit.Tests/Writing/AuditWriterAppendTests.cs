@@ -242,8 +242,8 @@ public sealed class AuditWriterAppendTests : IDisposable
         Assert.True(writer.State.IsReady);
         Assert.Equal("chain_start,gateway_start,a,b,c,d,e,g,h", Types(ReadChain(_folder.FirstLogPath)));
         Assert.Equal(
-            "gravenward: audit: not ready: the audit queue is full (4 entries); appends are refused until there is room (AUD-9)"
-                + "|gravenward: audit: the audit queue is below half full again (AUD-9)",
+            "not ready: the audit queue is full (4 entries); appends are refused until there is room (AUD-9)"
+                + "|the audit queue is below half full again (AUD-9)",
             string.Join("|", operatingLog.Lines));
     }
 
@@ -275,7 +275,7 @@ public sealed class AuditWriterAppendTests : IDisposable
         // The reason and the operating log never hold entry contents (AUD-11).
         Assert.DoesNotContain("secret-subject", writer.State.Reason, StringComparison.Ordinal);
         var line = Assert.Single(operatingLog.Lines);
-        Assert.StartsWith("gravenward: audit: not ready: cannot write to ", line, StringComparison.Ordinal);
+        Assert.StartsWith("not ready: cannot write to ", line, StringComparison.Ordinal);
         Assert.EndsWith("; trying again every 5 s (AUD-9)", line, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-subject", line, StringComparison.Ordinal);
     }

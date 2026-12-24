@@ -8,6 +8,7 @@ using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using OpenTelemetry.Exporter;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
@@ -37,7 +38,7 @@ public sealed class AnchorCollectorTests
                 AnchorExport.CreateOtlp(collector.Endpoint, OtlpExportProtocol.HttpProtobuf, new AnchorMetrics(meter)),
                 TimeSpan.FromSeconds(1),
                 TimeProvider.System,
-                TextWriter.Null)));
+                NullLogger.Instance)));
         var stopped = false;
         try
         {
@@ -91,7 +92,7 @@ public sealed class AnchorCollectorTests
                 new AnchorExport(exporter, new AnchorMetrics(meter)),
                 TimeSpan.FromSeconds(1),
                 TimeProvider.System,
-                TextWriter.Null)));
+                NullLogger.Instance)));
         try
         {
             using var client = gateway.CreateClient();

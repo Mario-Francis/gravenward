@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
-using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json.Nodes;
@@ -9,7 +8,10 @@ using Gravenward.Gateway.Anchoring;
 using Gravenward.Gateway.Auditing;
 using Gravenward.Gateway.Pipeline;
 using Gravenward.Gateway.Tests.Support;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OpenTelemetry.Exporter;
+using TestLog = Gravenward.Audit.Tests.Support.TestLog;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Gateway.Tests.Anchoring;
@@ -28,7 +30,7 @@ public sealed class BlockedCollectorTests
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var collector = new UnresponsiveCollector();
         using var audit = new TempAuditFolder();
-        using var log = new StringWriter(CultureInfo.InvariantCulture);
+        using var log = new TestLog();
         using var meter = new Meter(AnchorMetrics.MeterName);
         await using var writer = new AuditWriter(Options(audit.Folder, log));
         using var inFlight = new InFlightRequests();
@@ -83,7 +85,7 @@ public sealed class BlockedCollectorTests
         using var audit = new TempAuditFolder();
         using var meter = new Meter(AnchorMetrics.MeterName);
         var metrics = new AnchorMetrics(meter);
-        await using var writer = new AuditWriter(Options(audit.Folder, TextWriter.Null));
+        await using var writer = new AuditWriter(Options(audit.Folder, NullLogger.Instance));
         using var export = AnchorExport.CreateOtlp(ClosedPortEndpoint(), OtlpExportProtocol.HttpProtobuf, metrics);
         writer.Start();
         Assert.Equal(AuditWriterStatus.Ready, (await writer.Started.WaitAsync(_timeout, cancellationToken)).Status);
@@ -96,12 +98,12 @@ public sealed class BlockedCollectorTests
             () => metrics.ExportFailures == 1, () => $"{metrics.ExportFailures} export failures");
     }
 
-    private static AuditWriterOptions Options(string folder, TextWriter log) => new()
+    private static AuditWriterOptions Options(string folder, ILogger log) => new()
     {
         Folder = folder,
         GatewayStart = new AuditGatewayStart(
             "1.2.3-test", "0123456789ab", "2026-12-01T10:00:00Z", AnchorHarness.PolicyHash, allowHttpIssuers: false),
-        Log = log,
+        Logger = log,
     };
 
     // A port nothing listens on: bound, then released.

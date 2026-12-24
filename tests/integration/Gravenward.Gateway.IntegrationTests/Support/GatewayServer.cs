@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using Gravenward.Audit.Writing;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Pipeline;
@@ -196,12 +195,5 @@ internal sealed class GatewayServer : IAsyncDisposable
     }
 
     // Bound together so the two differ; released just before the gateway binds them.
-    internal static (int Main, int Health) FreeLoopbackPorts()
-    {
-        using var first = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        using var second = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        first.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        second.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        return (((IPEndPoint)first.LocalEndPoint!).Port, ((IPEndPoint)second.LocalEndPoint!).Port);
-    }
+    internal static (int Main, int Health) FreeLoopbackPorts() => LoopbackPorts.Pair();
 }

@@ -1,10 +1,10 @@
 using System.Diagnostics.Metrics;
-using System.Globalization;
 using System.Text;
 using Gravenward.Core.Policy;
 using Gravenward.Gateway.Tokens;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
+using TestLog = Gravenward.Audit.Tests.Support.TestLog;
 
 namespace Gravenward.Gateway.Tests.Support;
 
@@ -45,7 +45,8 @@ internal sealed class TestGateway : IAsyncDisposable
 
     public FakeLifetime Lifetime { get; } = new();
 
-    public StringWriter Error { get; } = new(CultureInfo.InvariantCulture);
+    /// <summary>The operating log of the loader.</summary>
+    public TestLog Error { get; } = new();
 
     public int? ExitCode { get; private set; }
 
@@ -101,7 +102,7 @@ internal sealed class TestGateway : IAsyncDisposable
         await Loader.StopAsync(CancellationToken.None);
         Loader.Dispose();
         _meter.Dispose();
-        await Error.DisposeAsync();
+        Error.Dispose();
         GC.SuppressFinalize(this);
     }
 

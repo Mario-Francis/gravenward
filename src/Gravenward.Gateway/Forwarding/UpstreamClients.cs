@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using Gravenward.Core.Policy;
+using Gravenward.Gateway.Telemetry;
 using Yarp.ReverseProxy.Forwarder;
 
 namespace Gravenward.Gateway.Forwarding;
@@ -10,7 +11,8 @@ internal sealed class UpstreamClients : IDisposable
 {
     private readonly Dictionary<string, Upstream> _byRouteId = new(StringComparer.Ordinal);
 
-    public UpstreamClients(GatewayPolicy policy)
+    /// <param name="metrics">The upstream duration metric (TEL-2); null records none.</param>
+    public UpstreamClients(GatewayPolicy policy, GatewayMetrics? metrics = null)
     {
         ArgumentNullException.ThrowIfNull(policy);
 
@@ -18,7 +20,7 @@ internal sealed class UpstreamClients : IDisposable
         {
             foreach (var route in policy.Routes)
             {
-                _byRouteId.Add(route.Id, Upstream.Create(route));
+                _byRouteId.Add(route.Id, Upstream.Create(route, metrics));
             }
         }
         catch
@@ -64,9 +66,8 @@ internal sealed class UpstreamClients : IDisposable
 
         public ForwarderRequestConfig RequestConfig { get; }
 
-        public static Upstream Create(RoutePolicy route)
+        public static Upstream Create(RoutePolicy route, GatewayMetrics? metrics)
         {
-            var timeout = TimeSpan.FromSeconds(route.TimeoutSeconds);
             var authorities = route.UpstreamCaFile is { } caFile ? UpstreamCertificates.Load(caFile) : null;
             // ConnectTimeout stays infinite: connecting is part of the deadline in UpstreamTimeoutHandler, which is marked
             // as a timeout and so always gives 504 (RTE-8), whatever the forwarder makes of the error.
@@ -77,6 +78,8 @@ internal sealed class UpstreamClients : IDisposable
                 AutomaticDecompression = DecompressionMethods.None,
                 UseCookies = false,
                 EnableMultipleHttp2Connections = true,
+
+                // TEL-1: the outgoing traceparent is the gateway's own (UpstreamTimeoutHandler), or the caller's.
                 ActivityHeadersPropagator = null,
             };
 
@@ -87,7 +90,8 @@ internal sealed class UpstreamClients : IDisposable
                     UpstreamCertificates.IsTrusted(authorities, certificate, chain, errors);
             }
 
-            var invoker = new HttpMessageInvoker(new UpstreamTimeoutHandler(handler, timeout), disposeHandler: true);
+            var invoker = new HttpMessageInvoker(
+                new UpstreamTimeoutHandler(handler, route, metrics), disposeHandler: true);
             return new Upstream(route, invoker, authorities);
         }
 

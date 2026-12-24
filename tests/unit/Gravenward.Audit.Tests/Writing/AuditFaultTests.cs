@@ -57,8 +57,8 @@ public sealed class AuditFaultTests : IDisposable
         Assert.Equal(2, (await AppendAsync(writer, "after")).Seq);
         Assert.Equal("chain_start,gateway_start,after", Types(ReadChain(_folder.FirstLogPath)));
         Assert.Equal(
-            $"gravenward: audit: not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 1 s (AUD-9)"
-                + "|gravenward: audit: ready again: the audit folder is writable and the chain is open (AUD-9)",
+            $"not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 1 s (AUD-9)"
+                + "|ready again: the audit folder is writable and the chain is open (AUD-9)",
             string.Join("|", _operatingLog.Lines));
     }
 
@@ -129,8 +129,8 @@ public sealed class AuditFaultTests : IDisposable
         Assert.Equal($"cannot open the audit chain in {_folder.Root}: Input/output error", writer.State.Reason);
         Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), await AppendAsync(writer, "refused"));
         Assert.Equal(
-            $"gravenward: audit: not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 1 s (AUD-9)"
-                + $"|gravenward: audit: still not ready: cannot open the audit chain in {_folder.Root}: Input/output error",
+            $"not ready: cannot write to {_folder.FirstLogPath}: No space left on device; trying again every 1 s (AUD-9)"
+                + $"|still not ready: cannot open the audit chain in {_folder.Root}: Input/output error",
             string.Join("|", _operatingLog.Lines));
 
         _cannotOpen = false;
@@ -325,7 +325,7 @@ public sealed class AuditFaultTests : IDisposable
         await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
         Assert.Equal(
-            $"gravenward: audit: stopped waiting for the audit writer after 0.3 s: a write to {_folder.FirstLogPath} has not ended; the files are closed if it does",
+            $"stopped waiting for the audit writer after 0.3 s: a write to {_folder.FirstLogPath} has not ended; the files are closed if it does",
             Assert.Single(_operatingLog.Lines));
         Assert.False(log.IsDisposed);
 

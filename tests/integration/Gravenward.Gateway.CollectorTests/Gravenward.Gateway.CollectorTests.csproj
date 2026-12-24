@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Needs Docker: T16, the built gateway exporting to a real OpenTelemetry Collector started with Testcontainers. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Gravenward.Gateway.CollectorTests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Testcontainers" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Gravenward.Gateway\Gravenward.Gateway.csproj" />
+    <ProjectReference Include="..\..\..\samples\LegacyRecords\LegacyRecords.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\..\shared\LegacyRecordsServer.cs" Link="Shared/LegacyRecordsServer.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\GatewayProcess.cs" Link="Shared/GatewayProcess.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\LoopbackPorts.cs" Link="Shared/LoopbackPorts.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\ConsoleLog.cs" Link="Shared/ConsoleLog.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TempAuditFolder.cs" Link="Shared/TempAuditFolder.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="otel-collector.yaml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- As in Gravenward.Gateway.IntegrationTests: GatewayProcess runs the gateway from its own output folder. -->
+  <Target Name="RecordGravenwardGatewayDll" DependsOnTargets="ResolveProjectReferences" BeforeTargets="GetAssemblyAttributes">
+    <ItemGroup>
+      <_GravenwardGatewayDll Include="@(_ResolvedProjectReferencePaths)" Condition="'%(_ResolvedProjectReferencePaths.Filename)%(_ResolvedProjectReferencePaths.Extension)' == 'Gravenward.Gateway.dll'" />
+    </ItemGroup>
+    <ItemGroup Condition="'@(_GravenwardGatewayDll)' != ''">
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>GravenwardGatewayDll</_Parameter1>
+        <_Parameter2>@(_GravenwardGatewayDll->'%(FullPath)')</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+</Project>

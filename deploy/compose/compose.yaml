@@ -1,0 +1,59 @@
+# T16: the gateway in front of the LegacyRecords sample, exporting traces, metrics, operating logs and anchors to an
+# OpenTelemetry Collector that prints them (debug exporter). Minimal on purpose; T18 extends this stack.
+#
+# The repository has no gateway image yet, so the gateway runs from a published build on the .NET runtime image.
+# From the repository root:
+#
+#   dotnet publish src/Gravenward.Gateway/Gravenward.Gateway.csproj -c Release -o deploy/compose/publish/gateway
+#   docker compose -f deploy/compose/compose.yaml up --build
+#
+# Then, for example: curl http://localhost:8080/api/records/health, and the collector's log shows the spans, the
+# metrics (every 10 s), the gateway's log records and its anchors (event gravenward.audit.anchor):
+#
+#   docker compose -f deploy/compose/compose.yaml logs -f otel-collector
+
+name: gravenward
+
+services:
+  otel-collector:
+    # Pinned to an exact version; the Testcontainers test in tests/integration/Gravenward.Gateway.CollectorTests uses
+    # the same image.
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+
+  legacy-records:
+    build:
+      context: ../..
+      dockerfile: samples/LegacyRecords/Dockerfile
+
+  gateway:
+    image: mcr.microsoft.com/dotnet/aspnet:10.0
+    # The image's non-root user, app (NFR-5).
+    user: "1654"
+    working_dir: /app
+    command: ["dotnet", "Gravenward.Gateway.dll"]
+    depends_on:
+      - otel-collector
+      - legacy-records
+    environment:
+      GRAVENWARD_POLICY_PATH: /etc/gravenward/policy.yaml
+      # A folder the app user owns: the volume below takes the image's /home/app, owner included.
+      GRAVENWARD_AUDIT_DIR: /home/app/audit
+      GRAVENWARD_ANCHOR_INTERVAL_S: "60"
+      # Section 8: one endpoint and protocol for every signal.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      # The SDK's own setting: metrics every 10 s here rather than its default 60 s.
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+    volumes:
+      - ./publish/gateway:/app:ro
+      - ./policy.yaml:/etc/gravenward/policy.yaml:ro
+      - gateway-home:/home/app
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+
+volumes:
+  gateway-home:

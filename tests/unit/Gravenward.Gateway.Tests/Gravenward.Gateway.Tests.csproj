@@ -23,6 +23,8 @@
     <Compile Include="..\Gravenward.Audit.Tests\Support\AuditChain.cs" Link="Shared/AuditChain.cs" />
     <!-- T15: a clock whose timers move only when a test moves it, for the anchor interval. -->
     <Compile Include="..\Gravenward.Audit.Tests\Support\FakeTime.cs" Link="Shared/FakeTime.cs" />
+    <!-- T16: an operating log that keeps each record's level, event name and message. -->
+    <Compile Include="..\Gravenward.Audit.Tests\Support\TestLog.cs" Link="Shared/TestLog.cs" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

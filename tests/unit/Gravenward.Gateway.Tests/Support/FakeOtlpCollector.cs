@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
@@ -9,13 +10,14 @@ namespace Gravenward.Gateway.Tests.Support;
 
 /// <summary>
 /// An OTLP/HTTP collector on a free loopback port that keeps the body of each request it receives and answers 200 with
-/// an empty <c>ExportLogsServiceResponse</c>. A gzip body, which <c>OTEL_EXPORTER_OTLP_COMPRESSION</c> can ask for, is
-/// kept unzipped.
+/// an empty export response, for logs, traces and metrics alike. A gzip body, which
+/// <c>OTEL_EXPORTER_OTLP_COMPRESSION</c> can ask for, is kept unzipped.
 /// </summary>
 internal sealed class FakeOtlpCollector : IAsyncDisposable
 {
     private readonly WebApplication _app;
     private readonly Channel<OtlpRequest> _requests = Channel.CreateUnbounded<OtlpRequest>();
+    private readonly ConcurrentQueue<OtlpRequest> _received = new();
 
     private FakeOtlpCollector(WebApplication app)
     {
@@ -24,6 +26,11 @@ internal sealed class FakeOtlpCollector : IAsyncDisposable
 
     /// <summary>The OTLP base URL, as <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> would give it.</summary>
     public Uri Endpoint => new(_app.Urls.Single());
+
+    /// <summary>
+    /// Every request received so far, in order, whether or not <see cref="NextRequestAsync"/> took it.
+    /// </summary>
+    public IReadOnlyList<OtlpRequest> Received => [.. _received];
 
     public static async Task<FakeOtlpCollector> StartAsync(CancellationToken cancellationToken)
     {
@@ -76,11 +83,13 @@ internal sealed class FakeOtlpCollector : IAsyncDisposable
             await context.Request.Body.CopyToAsync(body, context.RequestAborted);
         }
 
-        _requests.Writer.TryWrite(new OtlpRequest(
+        var request = new OtlpRequest(
             context.Request.Method,
             context.Request.Path.Value ?? string.Empty,
             context.Request.ContentType,
-            body.ToArray()));
+            body.ToArray());
+        _received.Enqueue(request);
+        _requests.Writer.TryWrite(request);
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "application/x-protobuf";
     }

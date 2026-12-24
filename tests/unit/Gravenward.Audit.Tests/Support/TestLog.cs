@@ -1,32 +1,55 @@
-using System.Text;
+using Microsoft.Extensions.Logging;
 
 namespace Gravenward.Audit.Tests.Support;
 
-/// <summary>The writer's operating log, one entry per line, safe to read while the writer runs.</summary>
-internal sealed class TestLog : TextWriter
+/// <summary>
+/// An operating log (TEL-3) that keeps each record's level, event name and message, safe to read while the writer
+/// runs. Records of every level are kept.
+/// </summary>
+internal sealed class TestLog : ILogger, IDisposable
 {
-    private readonly List<string> _lines = [];
+    private readonly List<TestLogRecord> _records = [];
 
-    public override Encoding Encoding => Encoding.UTF8;
+    /// <summary>The messages, in order.</summary>
+    public IReadOnlyList<string> Lines => [.. Records.Select(record => record.Message)];
 
-    public IReadOnlyList<string> Lines
+    public IReadOnlyList<TestLogRecord> Records
     {
         get
         {
-            lock (_lines)
+            lock (_records)
             {
-                return [.. _lines];
+                return [.. _records];
             }
         }
     }
 
-    public override void WriteLine(string? value)
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(
+        LogLevel logLevel,
+        EventId eventId,
+        TState state,
+        Exception? exception,
+        Func<TState, Exception?, string> formatter)
     {
-        lock (_lines)
+        ArgumentNullException.ThrowIfNull(formatter);
+        var record = new TestLogRecord(logLevel, eventId.Name, formatter(state, exception), exception);
+        lock (_records)
         {
-            _lines.Add(value ?? string.Empty);
+            _records.Add(record);
         }
     }
 
-    public override void Write(char value) => throw new NotSupportedException("The writer writes whole lines.");
+    /// <summary>The messages, one per line.</summary>
+    public override string ToString() => string.Join('\n', Lines);
+
+    public void Dispose()
+    {
+    }
 }
+
+internal sealed record TestLogRecord(LogLevel Level, string? EventName, string Message, Exception? Exception);

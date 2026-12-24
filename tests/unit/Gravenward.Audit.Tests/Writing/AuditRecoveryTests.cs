@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
@@ -61,7 +62,7 @@ public sealed class AuditRecoveryTests : IDisposable
         // The operating log names the files and counts the bytes; neither it nor the chain holds them (AUD-11).
         var line = Assert.Single(log.Lines);
         Assert.Equal(
-            $"gravenward: audit: moved a partly written last line of {_folder.FirstLogPath} ({_partial.Length} bytes) to audit-000001.jsonl.partial (AUD-12)",
+            $"moved a partly written last line of {_folder.FirstLogPath} ({_partial.Length} bytes) to audit-000001.jsonl.partial (AUD-12)",
             line);
         Assert.DoesNotContain("secret", Encoding.UTF8.GetString(_folder.ReadBytes("audit-000001.jsonl")), StringComparison.Ordinal);
 
@@ -127,8 +128,8 @@ public sealed class AuditRecoveryTests : IDisposable
 
         var secondPath = _folder.PathOf("audit-000002.jsonl");
         Assert.Equal(
-            $"gravenward: audit: moved a partly written last line of {secondPath} ({_partial.Length} bytes) to audit-000002.jsonl.partial (AUD-12)"
-                + $"|gravenward: audit: {secondPath} holds no complete line: continuing the chain from the last entry of audit-000001.jsonl (AUD-7, AUD-12)",
+            $"moved a partly written last line of {secondPath} ({_partial.Length} bytes) to audit-000002.jsonl.partial (AUD-12)"
+                + $"|{secondPath} holds no complete line: continuing the chain from the last entry of audit-000001.jsonl (AUD-7, AUD-12)",
             string.Join("|", log.Lines));
     }
 
@@ -186,8 +187,8 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("chain_start,gateway_start,file_rotated,chain_recovered,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
 
         Assert.Equal(
-            $"gravenward: audit: moved a partly written last line of {_folder.FirstLogPath} ({_partial.Length} bytes) to audit-000001.jsonl.partial (AUD-12)"
-                + $"|gravenward: audit: {_folder.PathOf("audit-000002.jsonl")} holds no complete line: continuing the chain from the last entry of audit-000001.jsonl (AUD-7, AUD-12)",
+            $"moved a partly written last line of {_folder.FirstLogPath} ({_partial.Length} bytes) to audit-000001.jsonl.partial (AUD-12)"
+                + $"|{_folder.PathOf("audit-000002.jsonl")} holds no complete line: continuing the chain from the last entry of audit-000001.jsonl (AUD-7, AUD-12)",
             string.Join("|", log.Lines));
         Assert.DoesNotContain(log.Lines, line => line.Contains("secret", StringComparison.Ordinal));
     }
@@ -255,7 +256,7 @@ public sealed class AuditRecoveryTests : IDisposable
         Assert.Equal("audit-000001.jsonl.partial", Text(entries[1], "partial_file"));
         Assert.Equal(partOfChainStart.Length, Number(entries[1], "partial_bytes"));
         Assert.Equal(2, log.Lines.Count);
-        Assert.Contains("warning: ", log.Lines[0], StringComparison.Ordinal);
+        Assert.Equal(LogLevel.Warning, log.Records[0].Level);
         Assert.Contains("finishing a first start that was interrupted, with the same instance_id", log.Lines[0], StringComparison.Ordinal);
         Assert.Contains("moved a partly written last line of", log.Lines[1], StringComparison.Ordinal);
     }

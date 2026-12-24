@@ -5,6 +5,7 @@ using Gravenward.Core.Policy;
 using Gravenward.Gateway.Anchoring;
 using Gravenward.Gateway.Health;
 using Gravenward.Gateway.Pipeline;
+using Gravenward.Gateway.Telemetry;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Gravenward.Gateway.Auditing;
@@ -14,9 +15,9 @@ internal static class AuditServiceCollectionExtensions
     /// <summary>
     /// The audit writer for <see cref="GatewaySettings.AuditDirectory"/>, started with the host and stopped after the
     /// server with <c>gateway_stop</c> (OPS-3), its readiness check (OPS-2), the pipeline's entries
-    /// (<see cref="AuditRecorder"/>), and anchoring to <see cref="GatewaySettings.OtlpEndpoint"/> (T15). A test can
-    /// register its own <see cref="AuditWriter"/>, <see cref="IDecisionRecorder"/> or <see cref="AnchorService"/>
-    /// first.
+    /// (<see cref="AuditRecorder"/>), anchoring to <see cref="GatewaySettings.ExportEndpoint"/> (T15), and the audit
+    /// metrics (T16). The stop flushes the <see cref="TelemetryExport"/> registered, if any. A test can register its
+    /// own <see cref="AuditWriter"/>, <see cref="IDecisionRecorder"/> or <see cref="AnchorService"/> first.
     /// </summary>
     public static IServiceCollection AddGravenwardAudit(this IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
     {
@@ -24,6 +25,8 @@ internal static class AuditServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(settings);
 
+        services.AddLogging();
+        services.AddGravenwardMetrics();
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(provider => new AuditWriter(new AuditWriterOptions
         {
@@ -36,29 +39,38 @@ internal static class AuditServiceCollectionExtensions
                 settings.AllowHttpIssuers),
             RotateMegabytes = settings.AuditRotateMegabytes,
             TimeProvider = provider.GetRequiredService<TimeProvider>(),
-            Log = Console.Error,
+            Logger = provider.GetRequiredService<ILogger<AuditWriter>>(),
+            Metrics = provider.GetRequiredService<GatewayMetrics>(),
         }));
         services.TryAddSingleton<InFlightRequests>();
-        services.TryAddSingleton<IDecisionRecorder>(provider =>
-            new AuditRecorder(provider.GetRequiredService<AuditWriter>(), policy, Console.Error));
+        services.TryAddSingleton<IDecisionRecorder>(provider => new AuditRecorder(
+            provider.GetRequiredService<AuditWriter>(), policy, provider.GetRequiredService<ILogger<AuditRecorder>>()));
         services.TryAddSingleton(provider =>
             new AnchorMetrics(provider.GetRequiredService<IMeterFactory>().Create(AnchorMetrics.MeterName)));
+        // Section 8: OTEL_SDK_DISABLED=true turns anchoring off with the rest of the export.
         services.TryAddSingleton(provider => new AnchorService(
             provider.GetRequiredService<AuditWriter>(),
-            settings.OtlpEndpoint is { } endpoint
+            settings.ExportEndpoint is { } endpoint
                 ? AnchorExport.CreateOtlp(endpoint, settings.OtlpProtocol, provider.GetRequiredService<AnchorMetrics>())
                 : null,
             settings.AnchorInterval,
             provider.GetRequiredService<TimeProvider>(),
-            Console.Error));
+            provider.GetRequiredService<ILogger<AnchorService>>(),
+            settings.ExportOffCause ?? AnchorService.DefaultOffCause));
         services.AddHostedService(provider => new AuditStartup(
             provider.GetRequiredService<AuditWriter>(),
             provider.GetRequiredService<InFlightRequests>(),
-            Console.Error,
-            provider.GetRequiredService<AnchorService>()));
+            provider.GetRequiredService<ILogger<AuditStartup>>(),
+            provider.GetRequiredService<AnchorService>(),
+            provider.GetService<TelemetryExport>()));
 
         // After AuditStartup, so it starts once the writer has been started and stops before the writer's stop begins.
         services.AddHostedService(provider => provider.GetRequiredService<AnchorService>());
+        services.AddHostedService(provider => new AuditTelemetry(
+            provider.GetRequiredService<GatewayMetrics>(),
+            provider.GetRequiredService<AuditWriter>(),
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<AuditTelemetry>>()));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, AuditReadinessCheck>());
         return services;
     }

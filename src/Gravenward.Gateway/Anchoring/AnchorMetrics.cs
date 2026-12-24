@@ -1,14 +1,15 @@
 using System.Diagnostics.Metrics;
+using Gravenward.Gateway.Telemetry;
 
 namespace Gravenward.Gateway.Anchoring;
 
 /// <summary>
 /// TEL-2 anchor export failures (ANC-5), counted in anchor log records: those of a batch the exporter could not export,
-/// and those dropped without an export (<see cref="DroppedAnchors"/>). Export of the metric is T16.
+/// and those dropped without an export (<see cref="DroppedAnchors"/>), on the gateway's meter (T16).
 /// </summary>
 internal sealed class AnchorMetrics
 {
-    public const string MeterName = "Gravenward.Gateway";
+    public const string MeterName = GatewayTelemetry.Name;
     public const string ExportFailuresName = "gravenward.audit.anchor.export_failures";
 
     private readonly Counter<long> _exportFailures;

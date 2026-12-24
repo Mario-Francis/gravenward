@@ -443,6 +443,55 @@ public sealed class GatewaySettingsTests
         Assert.Equal($"OTEL_EXPORTER_OTLP_PROTOCOL must be grpc or http/protobuf (got '{value}')", ex.Message);
     }
 
+    // Section 8: OTEL_SDK_DISABLED is true or false in any case; unset is false.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("false", false)]
+    [InlineData("False", false)]
+    [InlineData("true", true)]
+    [InlineData("TRUE", true)]
+    [InlineData("True", true)]
+    public void SdkDisabledIsRead(string? value, bool expected)
+    {
+        var settings = GatewaySettings.Read(Only(GatewaySettings.SdkDisabledVariable, value!));
+
+        Assert.Equal(expected, settings.SdkDisabled);
+    }
+
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("1")]
+    [InlineData("0")]
+    [InlineData(" true")]
+    [InlineData("disabled")]
+    public void OtherSdkDisabledValuesStopStartup(string value)
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only(GatewaySettings.SdkDisabledVariable, value)));
+
+        Assert.Equal($"OTEL_SDK_DISABLED must be true or false (got '{value}')", ex.Message);
+    }
+
+    // TEL-4, section 8: no endpoint, or the SDK disabled, is export off, and the cause never names the endpoint.
+    [Theory]
+    [InlineData(null, null, null, "OTEL_EXPORTER_OTLP_ENDPOINT is not set")]
+    [InlineData(null, "true", null, "OTEL_SDK_DISABLED is true")]
+    [InlineData("http://collector:4317", "true", null, "OTEL_SDK_DISABLED is true")]
+    [InlineData("http://collector:4317", "false", "http://collector:4317", null)]
+    [InlineData("http://collector:4317", null, "http://collector:4317", null)]
+    public void ExportIsOnOnlyWithAnEndpointAndTheSdkNotDisabled(
+        string? endpoint, string? disabled, string? expected, string? cause)
+    {
+        var settings = GatewaySettings.Read(Vars(
+            (GatewaySettings.OtlpEndpointVariable, endpoint),
+            (GatewaySettings.SdkDisabledVariable, disabled)));
+
+        Assert.Equal(expected is null ? null : new Uri(expected), settings.ExportEndpoint);
+        Assert.Equal(cause, settings.ExportOffCause);
+    }
+
     private static Func<string, string?> Only(string variable, string value) =>
         name => string.Equals(name, variable, StringComparison.Ordinal) ? value : null;
 

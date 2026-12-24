@@ -3,7 +3,9 @@ using Gravenward.Core.Policy;
 using Gravenward.Gateway.Auditing;
 using Gravenward.Gateway.Forwarding;
 using Gravenward.Gateway.Health;
+using Gravenward.Gateway.Logging;
 using Gravenward.Gateway.Pipeline;
+using Gravenward.Gateway.Telemetry;
 using Gravenward.Gateway.Tokens;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -37,9 +39,12 @@ internal static class GatewayHost
         // logging would take levels from Logging__* and the forwarded headers filter could be switched on.
         builder.Configuration.Sources.Clear();
 
-        // The framework's request lines include the query string, and the forwarder's include the upstream URL with it.
-        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
-        builder.Logging.AddFilter("Yarp", LogLevel.Warning);
+        // TEL-1 to TEL-4: the exporting providers, built now so that the first request is traced, or none when export
+        // is off. TEL-3: JSON lines on the console, and the same records over OTLP when export is on. A test's own
+        // logger providers, added by configureServices below, are kept.
+        var telemetry = TelemetryExport.Create(settings);
+        builder.Services.AddSingleton(_ => telemetry);
+        GatewayLogging.Configure(builder.Logging, telemetry);
 
         // OPS-3: requests in flight at SIGTERM get up to 30 s, counted by the audit stop, which then aborts those still
         // running and records them as shutdown_aborted. The server stops first and closes what is left of its
@@ -76,12 +81,16 @@ internal static class GatewayHost
     internal static void AddGatewayServices(IServiceCollection services, GatewayPolicy policy, GatewaySettings settings)
     {
         services.AddSingleton(policy);
+        services.AddLogging();
+        services.AddGravenwardMetrics();
+        services.TryAddSingleton(_ => TelemetryExport.Create(settings));
         services.AddGravenwardTokens(policy, settings);
         services.AddHttpForwarder();
         services.TryAddSingleton(_ => new DecisionEngine(policy));
-        services.TryAddSingleton(_ => new UpstreamClients(policy));
+        services.TryAddSingleton(provider =>
+            new UpstreamClients(policy, provider.GetRequiredService<GatewayMetrics>()));
         services.TryAddSingleton<GatewayTransformer>();
-        services.TryAddSingleton<IRequestOutcomeSink, NoRequestOutcomes>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IRequestOutcomeSink, TelemetryOutcomeSink>());
         services.TryAddSingleton<RequestIdGenerator>();
         services.TryAddSingleton<InFlightRequests>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, IssuerReadinessCheck>());

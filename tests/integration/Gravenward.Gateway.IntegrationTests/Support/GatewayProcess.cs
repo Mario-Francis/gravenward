@@ -68,7 +68,7 @@ internal sealed class GatewayProcess : IAsyncDisposable
         using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
         for (var attempt = 1; ; attempt++)
         {
-            var (mainPort, healthPort) = GatewayServer.FreeLoopbackPorts();
+            var (mainPort, healthPort) = LoopbackPorts.Pair();
             var output = new StringBuilder();
             Process process;
             try
@@ -191,11 +191,11 @@ internal sealed class GatewayProcess : IAsyncDisposable
         };
         startInfo.ArgumentList.Add(gatewayDll);
 
-        // Only these gateway settings, whatever the test run has set; and no OTLP export unless a test asks for one, so
-        // that a developer's collector is never sent the test's anchors.
+        // Only these gateway settings, whatever the test run has set; and no telemetry setting unless a test gives one,
+        // so that a developer's collector is never sent the test's telemetry.
         var inherited = startInfo.Environment.Keys
             .Where(key => key.StartsWith("GRAVENWARD_", StringComparison.Ordinal)
-                || key.StartsWith("OTEL_EXPORTER_OTLP_", StringComparison.Ordinal))
+                || key.StartsWith("OTEL_", StringComparison.Ordinal))
             .ToList();
         foreach (var name in inherited)
         {

@@ -11,13 +11,13 @@ namespace Gravenward.Gateway.IntegrationTests;
 // finishes, its completion entry is written, and the last entry is gateway_stop. Deferred from T07, IDN-12 end to end:
 // an http:// issuer with GRAVENWARD_ALLOW_HTTP_ISSUERS=true prints the startup warning, gateway_start records the
 // setting, and its tokens are checked and recorded. T15: without an OTLP endpoint, the warning that anchoring is off.
+// T16: the console output is JSON lines (TEL-3).
 public sealed class ProcessAuditTests : IAsyncLifetime
 {
     private const string _httpIssuersWarning =
-        "gravenward: warning: GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests";
+        "GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests";
 
-    private const string _anchoringOffWarning =
-        "gravenward: warning: anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)";
+    private const string _anchoringOffWarning = "anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)";
 
     private readonly TempAuditFolder _audit = new();
     private LegacyRecordsServer? _records;
@@ -72,6 +72,11 @@ public sealed class ProcessAuditTests : IAsyncLifetime
         Assert.True(gateway.HasExited);
         Assert.DoesNotContain("gateway_stop was not written", gateway.Output, StringComparison.Ordinal);
 
+        // TEL-3: every console line, the host's own lifecycle lines among them, is one JSON record.
+        Assert.Contains(
+            ConsoleLog.Records(gateway.Output),
+            record => (string?)record["category"] == "Microsoft.Hosting.Lifetime");
+
         // The whole folder verifies as one chain (AUD-3, AUD-4), and ends with nothing after gateway_stop.
         var entries = ReadFolderChain(_audit.Folder);
         Assert.Equal("gateway_stop", Text(entries[^1], "type"));
@@ -95,7 +100,9 @@ public sealed class ProcessAuditTests : IAsyncLifetime
         using var response = await client.SendAsync(request, cancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Contains(_httpIssuersWarning, gateway.Output, StringComparison.Ordinal);
+        var warning = ConsoleLog.Event(gateway.Output, "http_issuers_allowed");
+        Assert.Equal("warning", (string?)warning["level"]);
+        Assert.Equal(_httpIssuersWarning, (string?)warning["message"]);
         var requestId = Assert.Single(response.Headers.GetValues("X-Request-Id"));
         var entries = await AuditLog.WaitUntilAsync(
             _audit.Folder, log => AuditLog.OfRequest(log, requestId).Count == 2, cancellationToken);
@@ -126,7 +133,10 @@ public sealed class ProcessAuditTests : IAsyncLifetime
             new Uri("/api/records/slow?delay_ms=0", UriKind.Relative), cancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Contains(_anchoringOffWarning, gateway.Output, StringComparison.Ordinal);
+        var warning = ConsoleLog.Event(gateway.Output, "anchoring_off");
+        Assert.Equal("warning", (string?)warning["level"]);
+        Assert.Equal("Gravenward.Gateway.Anchoring.AnchorService", (string?)warning["category"]);
+        Assert.Equal(_anchoringOffWarning, (string?)warning["message"]);
         Assert.DoesNotContain(AuditLog.Read(_audit.Folder), entry => Text(entry, "type") == "anchor_emitted");
     }
 

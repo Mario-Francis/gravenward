@@ -1,15 +1,19 @@
+using System.Diagnostics;
+using System.Globalization;
 using Microsoft.Extensions.Primitives;
 
 namespace Gravenward.Gateway.Pipeline;
 
 /// <summary>
-/// The audit log's <c>trace_id</c> (section 7.2): the trace ID of a valid incoming W3C <c>traceparent</c> header of
-/// version 00, <c>00-&lt;32 hex&gt;-&lt;16 hex&gt;-&lt;2 hex&gt;</c> in lowercase, where neither ID is all zeros. Any other
-/// value, or more than one header line, gives none. T16 takes it over with the request's trace (TEL-1).
+/// A valid incoming W3C <c>traceparent</c> header of version 00, <c>00-&lt;32 hex&gt;-&lt;16 hex&gt;-&lt;2 hex&gt;</c>
+/// in lowercase, where neither ID is all zeros. Any other value, or more than one header line, is not valid. The check
+/// gives the audit log's <c>trace_id</c> (section 7.7) and the parent of the request's span (TEL-1), so the two always
+/// agree: a span continues the caller's trace exactly when the decision entry records its <c>trace_id</c>.
 /// </summary>
 internal static class TraceParent
 {
     public const string HeaderName = "traceparent";
+    public const string StateHeaderName = "tracestate";
 
     private const int _length = 55;
     private const int _traceIdStart = 3;
@@ -24,28 +28,58 @@ internal static class TraceParent
         return TraceId(headers[HeaderName]);
     }
 
-    public static string? TraceId(StringValues values)
-    {
-        if (values.Count != 1 || values[0] is not { Length: _length } value)
-        {
-            return null;
-        }
+    public static string? TraceId(StringValues values) =>
+        TryParse(values, out var text) ? text.Slice(_traceIdStart, _traceIdLength).ToString() : null;
 
-        var text = value.AsSpan();
-        if (!text.StartsWith("00-", StringComparison.Ordinal) || text[35] != '-' || text[52] != '-')
+    /// <summary>
+    /// The caller's trace, as the remote parent of the request's span, with its <c>tracestate</c> (TEL-1); null when
+    /// the <c>traceparent</c> is not valid, and the span then starts a trace of its own.
+    /// </summary>
+    public static IncomingTrace? Read(IHeaderDictionary headers)
+    {
+        ArgumentNullException.ThrowIfNull(headers);
+        if (!TryParse(headers[HeaderName], out var text))
         {
             return null;
         }
 
         var traceId = text.Slice(_traceIdStart, _traceIdLength);
-        var parentId = text.Slice(_parentIdStart, _parentIdLength);
-        if (!IsLowerHex(traceId) || !IsLowerHex(parentId) || !IsLowerHex(text.Slice(_flagsStart, 2))
-            || IsAllZeros(traceId) || IsAllZeros(parentId))
+        var flags = byte.Parse(
+            text.Slice(_flagsStart, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+        var state = headers[StateHeaderName];
+        var context = new ActivityContext(
+            ActivityTraceId.CreateFromString(traceId),
+            ActivitySpanId.CreateFromString(text.Slice(_parentIdStart, _parentIdLength)),
+            (ActivityTraceFlags)(flags & (byte)ActivityTraceFlags.Recorded),
+            state.Count == 0 ? null : state.ToString(),
+            isRemote: true);
+        return new IncomingTrace(traceId.ToString(), context);
+    }
+
+    private static bool TryParse(StringValues values, out ReadOnlySpan<char> text)
+    {
+        text = default;
+        if (values.Count != 1 || values[0] is not { Length: _length } value)
         {
-            return null;
+            return false;
         }
 
-        return traceId.ToString();
+        var span = value.AsSpan();
+        if (!span.StartsWith("00-", StringComparison.Ordinal) || span[35] != '-' || span[52] != '-')
+        {
+            return false;
+        }
+
+        var traceId = span.Slice(_traceIdStart, _traceIdLength);
+        var parentId = span.Slice(_parentIdStart, _parentIdLength);
+        if (!IsLowerHex(traceId) || !IsLowerHex(parentId) || !IsLowerHex(span.Slice(_flagsStart, 2))
+            || IsAllZeros(traceId) || IsAllZeros(parentId))
+        {
+            return false;
+        }
+
+        text = span;
+        return true;
     }
 
     private static bool IsLowerHex(ReadOnlySpan<char> text)
@@ -63,3 +97,8 @@ internal static class TraceParent
 
     private static bool IsAllZeros(ReadOnlySpan<char> text) => !text.ContainsAnyExcept('0');
 }
+
+/// <summary>
+/// A valid incoming <c>traceparent</c>: its trace ID, as the audit log records it, and the remote parent.
+/// </summary>
+internal sealed record IncomingTrace(string TraceId, ActivityContext Context);

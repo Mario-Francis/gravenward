@@ -6,22 +6,26 @@ namespace Gravenward.Gateway.Tokens;
 /// Loads every issuer's discovery document and keys at startup without holding startup up (IDN-2, OPS-6). Each issuer
 /// retries on its own until it loads once; later refreshes are the key cache's own.
 /// </summary>
-internal sealed class IssuerKeyLoader : IHostedService, IDisposable
+internal sealed partial class IssuerKeyLoader : IHostedService, IDisposable
 {
     private readonly IssuerRegistry _registry;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly Func<int, CancellationToken, Task> _waitBeforeRetry;
-    private readonly TextWriter _error;
+    private readonly ILogger _logger;
     private readonly Action<int> _setExitCode;
     private readonly CancellationTokenSource _stopping = new();
     private Task _loading = Task.CompletedTask;
 
-    public IssuerKeyLoader(IssuerRegistry registry, IHostApplicationLifetime lifetime, TimeProvider timeProvider)
+    public IssuerKeyLoader(
+        IssuerRegistry registry,
+        IHostApplicationLifetime lifetime,
+        TimeProvider timeProvider,
+        ILogger<IssuerKeyLoader> logger)
         : this(
             registry,
             lifetime,
             (attempt, cancellationToken) => Task.Delay(IssuerBackoff.Delay(attempt, Random.Shared), timeProvider, cancellationToken),
-            Console.Error,
+            logger,
             static code => Environment.ExitCode = code)
     {
     }
@@ -31,18 +35,18 @@ internal sealed class IssuerKeyLoader : IHostedService, IDisposable
         IssuerRegistry registry,
         IHostApplicationLifetime lifetime,
         Func<int, CancellationToken, Task> waitBeforeRetry,
-        TextWriter error,
+        ILogger logger,
         Action<int> setExitCode)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(lifetime);
         ArgumentNullException.ThrowIfNull(waitBeforeRetry);
-        ArgumentNullException.ThrowIfNull(error);
+        ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(setExitCode);
         _registry = registry;
         _lifetime = lifetime;
         _waitBeforeRetry = waitBeforeRetry;
-        _error = error;
+        _logger = logger;
         _setExitCode = setExitCode;
     }
 
@@ -111,9 +115,13 @@ internal sealed class IssuerKeyLoader : IHostedService, IDisposable
             return IssuerLoadResult.Loaded;
         }
 
-        await _error.WriteLineAsync($"gravenward: {conflict}");
+        LogIssuerConflict(_logger, conflict);
         _setExitCode(1);
         _lifetime.StopApplication();
         return IssuerLoadResult.Conflict;
     }
+
+    // IDN-11: two issuers that cannot be told apart stop the gateway.
+    [LoggerMessage(EventId = 1, EventName = "issuer_conflict", Level = LogLevel.Critical, Message = "{Problem}")]
+    private static partial void LogIssuerConflict(ILogger logger, string problem);
 }

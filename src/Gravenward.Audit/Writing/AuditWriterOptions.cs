@@ -1,3 +1,6 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace Gravenward.Audit.Writing;
 
 public sealed class AuditWriterOptions
@@ -17,10 +20,13 @@ public sealed class AuditWriterOptions
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>
-    /// Operating log lines (not the audit log): lock waits, recovery, rotation and why the writer is not ready. Never
-    /// entry contents.
+    /// The operating log (not the audit log, TEL-3): lock waits, recovery, rotation and why the writer is not ready.
+    /// Never entry contents. A logger that throws never stops the writer.
     /// </summary>
-    public TextWriter Log { get; init; } = TextWriter.Null;
+    public ILogger Logger { get; init; } = NullLogger.Instance;
+
+    /// <summary>Write and sync durations and failures (TEL-2); none when null.</summary>
+    public IAuditWriterMetrics? Metrics { get; init; }
 
     // Test seams. The capacity has no setting (proposal 6).
     internal int QueueCapacity { get; init; } = AuditWriter.QueueCapacity;

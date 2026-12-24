@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
@@ -69,10 +70,12 @@ public sealed class FolderSyncTests : IDisposable
         }
 
         Assert.Equal(3, Volatile.Read(ref syncs));
+        var warning = Assert.Single(log.Records, record => record.Message.Contains("cannot force the folder", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Warning, warning.Level);
         Assert.Equal(
-            $"gravenward: audit: warning: cannot force the folder {_folder.Root} to disk (fsync failed with errno 5): "
+            $"cannot force the folder {_folder.Root} to disk (fsync failed with errno 5): "
                 + "a file created or cut there may not survive a power loss; logged only once",
-            Assert.Single(log.Lines, line => line.Contains("cannot force the folder", StringComparison.Ordinal)));
+            warning.Message);
         Assert.Equal("chain_start,gateway_start,file_rotated,big", Types(ReadFolderChain(_folder.Root)));
     }
 

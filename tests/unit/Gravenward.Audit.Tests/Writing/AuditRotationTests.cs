@@ -53,7 +53,7 @@ public sealed class AuditRotationTests : IDisposable
 
         Assert.Equal(files.Count - 1, log.Lines.Count(line => line.EndsWith("reached the rotation size (AUD-7)", StringComparison.Ordinal)));
         Assert.Equal(
-            $"gravenward: audit: started {files[1]}: audit-000001.jsonl reached the rotation size (AUD-7)",
+            $"started {files[1]}: audit-000001.jsonl reached the rotation size (AUD-7)",
             log.Lines[0]);
 
         // A restart continues in the highest file, rotating from there if gateway_start does not fit.

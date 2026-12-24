@@ -6,7 +6,7 @@ namespace Gravenward.Gateway.Tokens;
 internal static class IssuerSecurity
 {
     public const string HttpIssuersWarning =
-        "warning: GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests";
+        "GRAVENWARD_ALLOW_HTTP_ISSUERS=true allows http:// issuer authorities; use it only for demos and tests";
 
     /// <returns>Null when every authority is allowed; otherwise the problem with the first one that is not.</returns>
     public static string? Check(GatewayPolicy policy, GatewaySettings settings)

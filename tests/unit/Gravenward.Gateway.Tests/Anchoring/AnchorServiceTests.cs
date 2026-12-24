@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Writing;
@@ -7,12 +6,14 @@ using Gravenward.Core.Policy;
 using Gravenward.Gateway.Anchoring;
 using Gravenward.Gateway.Auditing;
 using Gravenward.Gateway.Pipeline;
+using Gravenward.Gateway.Telemetry;
 using Gravenward.Gateway.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry.Exporter;
 using static Gravenward.Audit.Tests.Support.AuditChain;
+using TestLog = Gravenward.Audit.Tests.Support.TestLog;
 using TimerTime = Gravenward.Audit.Tests.Support.FakeTime;
 
 namespace Gravenward.Gateway.Tests.Anchoring;
@@ -31,7 +32,7 @@ public sealed class AnchorServiceTests
 
     private const string _anchorEmitted = "anchor_emitted";
     private const string _dropLine =
-        "gravenward: anchor: an anchor was dropped: the export queue is full or the export has stopped (ANC-5)";
+        "an anchor was dropped: the export queue is full or the export has stopped (ANC-5)";
 
     private static readonly GatewayPolicy _policy = PolicyLoader.Parse(
         """
@@ -370,7 +371,7 @@ public sealed class AnchorServiceTests
 
         Assert.Single(harness.Flush());
         Assert.Contains(
-            $"gravenward: anchor: anchor_emitted for seq {gatewayStart} was not written (Failed)",
+            $"anchor_emitted for seq {gatewayStart} was not written (Failed)",
             harness.Log.ToString(),
             StringComparison.Ordinal);
         Assert.DoesNotContain(ReadFolderChain(harness.Audit.Folder, out _), IsAnchorEmitted);
@@ -420,7 +421,7 @@ public sealed class AnchorServiceTests
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var harness = AnchorHarness.Create();
-        using var log = new StringWriter(CultureInfo.InvariantCulture);
+        using var log = new TestLog();
         using var anchors = new AnchorService(
             harness.Writer, export: null, AnchorHarness.Interval, harness.AnchorTime, log);
         await harness.StartWriterAsync();
@@ -430,11 +431,50 @@ public sealed class AnchorServiceTests
         await anchors.StopAsync(cancellationToken);
         await anchors.FinishAsync();
 
-        Assert.Equal(
-            "gravenward: warning: anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)"
-            + Environment.NewLine,
-            log.ToString());
+        var warning = Assert.Single(log.Records);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Equal("anchoring_off", warning.EventName);
+        Assert.Equal("anchoring is off: OTEL_EXPORTER_OTLP_ENDPOINT is not set (ANC-3)", warning.Message);
         Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(harness.Audit.Folder)));
+    }
+
+    // Section 8: OTEL_SDK_DISABLED=true with an endpoint is the same as no endpoint: no anchor, no anchor_emitted, and
+    // the warning names the cause, never the endpoint.
+    [Fact]
+    public async Task SdkDisabledTurnsAnchoringOffWithAnEndpointSet()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var audit = new TempAuditFolder();
+        const string endpoint = "http://collector.example.test:4317";
+        var settings = GatewaySettings.Read(name => name switch
+        {
+            GatewaySettings.AuditDirectoryVariable => audit.Folder,
+            GatewaySettings.OtlpEndpointVariable => endpoint,
+            GatewaySettings.SdkDisabledVariable => "TRUE",
+            _ => null,
+        });
+        using var log = new TestLog();
+        var services = new ServiceCollection();
+        services.AddSingleton<ILoggerFactory>(new SingleLoggerFactory(log));
+        services.AddGravenwardAudit(_policy, settings);
+        await using var provider = services.BuildServiceProvider();
+        var writer = provider.GetRequiredService<AuditWriter>();
+        var anchors = provider.GetRequiredService<AnchorService>();
+
+        writer.Start();
+        await writer.Started.WaitAsync(AnchorHarness.Timeout, cancellationToken);
+        await anchors.StartAsync(cancellationToken);
+        await anchors.TickAsync(cancellationToken);
+        await anchors.StopAsync(cancellationToken);
+        await anchors.FinishAsync();
+        await writer.DisposeAsync();
+
+        Assert.Null(settings.ExportEndpoint);
+        var warning = Assert.Single(log.Records, record => record.EventName == "anchoring_off");
+        Assert.Equal("anchoring is off: OTEL_SDK_DISABLED is true (ANC-3)", warning.Message);
+        Assert.DoesNotContain(
+            log.Records, record => record.Message.Contains("collector.example", StringComparison.Ordinal));
+        Assert.Equal("chain_start,gateway_start", Types(ReadFolderChain(audit.Folder)));
     }
 
     // The anchor service starts after the audit start, which starts the writer, and so stops before the audit stop.
@@ -457,9 +497,10 @@ public sealed class AnchorServiceTests
 
         var hosted = provider.GetServices<IHostedService>().ToList();
 
-        Assert.Equal(2, hosted.Count);
+        Assert.Equal(3, hosted.Count);
         Assert.IsType<AuditStartup>(hosted[0]);
         Assert.Same(provider.GetRequiredService<AnchorService>(), hosted[1]);
+        Assert.IsType<AuditTelemetry>(hosted[2]);
         Assert.Equal(TimeSpan.FromSeconds(300), provider.GetRequiredService<AnchorService>().Interval);
     }
 
@@ -472,7 +513,8 @@ public sealed class AnchorServiceTests
     [InlineData("http://collector:4318/v1/logs?key=k", "http://collector:4318/v1/logs?key=k")]
     public void HttpProtobufSendsToTheLogsPathUnderTheEndpoint(string endpoint, string expected)
     {
-        Assert.Equal(new Uri(expected), AnchorExport.LogsEndpoint(new Uri(endpoint), OtlpExportProtocol.HttpProtobuf));
+        Assert.Equal(
+            new Uri(expected), OtlpEndpoints.For(new Uri(endpoint), OtlpExportProtocol.HttpProtobuf, OtlpSignal.Logs));
     }
 
     [Fact]
@@ -480,7 +522,7 @@ public sealed class AnchorServiceTests
     {
         var endpoint = new Uri("http://collector:4317");
 
-        Assert.Same(endpoint, AnchorExport.LogsEndpoint(endpoint, OtlpExportProtocol.Grpc));
+        Assert.Same(endpoint, OtlpEndpoints.For(endpoint, OtlpExportProtocol.Grpc, OtlpSignal.Logs));
     }
 
     private static bool IsAnchorEmitted(JsonObject entry) => Text(entry, "type") == _anchorEmitted;

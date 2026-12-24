@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Gravenward.Audit.Canonical;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
@@ -364,8 +365,9 @@ public sealed class AuditWriterStartTests : IDisposable
                 Assert.True(writer.State.IsReady);
             }
 
-            var warning = Assert.Single(log.Lines);
-            Assert.StartsWith("gravenward: audit: warning: ", warning, StringComparison.Ordinal);
+            var record = Assert.Single(log.Records);
+            Assert.Equal(LogLevel.Warning, record.Level);
+            var warning = record.Message;
             Assert.Contains(_folder.InstanceIdPath, warning, StringComparison.Ordinal);
             Assert.Contains("finishing a first start that was interrupted, with the same instance_id", warning, StringComparison.Ordinal);
         }

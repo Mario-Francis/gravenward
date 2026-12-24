@@ -1,7 +1,7 @@
-using System.Text;
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
@@ -57,10 +57,12 @@ public sealed class AuditLockTests : IDisposable
             Assert.Equal(AuditWriterStatus.WaitingForLock, second.State.Status);
             Assert.False(second.State.IsReady);
             Assert.False(second.Started.IsCompleted);
-            var waiting = Assert.Single(log.Lines);
+            var waiting = Assert.Single(log.Records);
+            Assert.Equal(LogLevel.Warning, waiting.Level);
+            Assert.Equal("audit_lock_held_elsewhere", waiting.EventName);
             Assert.Equal(
-                $"gravenward: audit: the audit lock on {_folder.LockPath} is held elsewhere; not ready until it is released (AUD-13)",
-                waiting);
+                $"the audit lock on {_folder.LockPath} is held elsewhere; not ready until it is released (AUD-13)",
+                waiting.Message);
             Assert.Equal(
                 AuditAppendResult.NotWritten(AuditAppendStatus.NotReady),
                 await second.AppendAsync(new JsonObject { ["type"] = "test" }, cancellationToken));
@@ -75,7 +77,7 @@ public sealed class AuditLockTests : IDisposable
 
         var state = await second.Started.WaitAsync(TestWriters.Timeout, cancellationToken);
         Assert.Equal(AuditWriterStatus.Ready, state.Status);
-        Assert.Equal($"gravenward: audit: took the lock on {_folder.LockPath}", log.Lines[^1]);
+        Assert.Equal($"took the lock on {_folder.LockPath}", log.Lines[^1]);
         var entries = ReadChain(_folder.FirstLogPath);
         Assert.Equal("chain_start,gateway_start,from-first,gateway_start", Types(entries));
     }
@@ -111,7 +113,7 @@ public sealed class AuditLockTests : IDisposable
 
         Assert.Equal($"the file system does not enforce the audit lock on {_folder.LockPath} (AUD-13)", writer.State.Reason);
         Assert.False(writer.State.IsReady);
-        Assert.Equal($"gravenward: audit: not ready: {writer.State.Reason}", Assert.Single(log.Lines));
+        Assert.Equal($"not ready: {writer.State.Reason}", Assert.Single(log.Lines));
         Assert.Equal("gravenward.lock", Joined(_folder.FileNames()));
     }
 
@@ -198,18 +200,30 @@ public sealed class AuditLockTests : IDisposable
         }
     }
 
-    private sealed class ThrowingLog : TextWriter
+    private sealed class ThrowingLog : ILogger, IDisposable
     {
         private int _calls;
 
         public int Calls => Volatile.Read(ref _calls);
 
-        public override Encoding Encoding => Encoding.UTF8;
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
 
-        public override void WriteLine(string? value)
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
         {
             Interlocked.Increment(ref _calls);
             throw new InvalidOperationException("The operating log is broken.");
+        }
+
+        public void Dispose()
+        {
         }
     }
 }
