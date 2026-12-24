@@ -284,6 +284,25 @@ jobs:
             'rule: no-delete-for-apps' 'operation: DeletePermit' 'caller: keycloak')
           test "$out" = "$expected" || { echo "unexpected output:"; echo "$out"; exit 1; }
 
+      - name: Policy test on the Azure example policy
+        run: |
+          # T21: deploy/azure/examples/policy.yaml filled in as main.bicep fills it (DEP-4), once per example: the public
+          # upstream, and the private one with its upstream_ca_file line turned on, as private-upstream.bicepparam does.
+          # policy test does not open the CA file; the gateway does at startup.
+          cli=src/Gravenward.Cli/bin/Release/net10.0/gravenward.dll
+          example=deploy/azure/examples/policy.yaml
+          grep -qF "upstream: '{{upstream_url}}'" "$example"
+          sed 's|{{upstream_url}}|https://permits.example.com|' "$example" > "$RUNNER_TEMP/azure-public.yaml"
+          sed -e 's|{{upstream_url}}|https://legacy-permits.internal.example:8443|' \
+            -e 's|# upstream_ca_file:|upstream_ca_file:|' "$example" > "$RUNNER_TEMP/azure-private.yaml"
+          grep -qx '    upstream_ca_file: /etc/gravenward/upstream-ca.pem' "$RUNNER_TEMP/azure-private.yaml"
+          for policy in "$RUNNER_TEMP/azure-public.yaml" "$RUNNER_TEMP/azure-private.yaml"; do
+            dotnet "$cli" policy test --policy "$policy" --method POST --path /PermitService.asmx \
+              --soap-operation SubmitPermit --issuer entra --role ContractorPortal --expect allow
+            dotnet "$cli" policy test --policy "$policy" --method POST --path /PermitService.asmx \
+              --soap-operation DeletePermit --issuer entra --role VendorSupport --expect deny
+          done
+
 
   macos-bash:
     # T19: the scripts parse with macOS's own /bin/bash, 3.2, and their argument handling runs on it. No .NET or Docker.
@@ -575,6 +594,71 @@ jobs:
           docker compose -f "$COMPOSE_FILE_PATH" down -v || true
           docker rm -f gravenward-smoke gravenward-no-audit || true
           docker volume rm gravenward-smoke-audit || true
+
+  bicep:
+    # T21: the Azure template (DEP-1 to DEP-4) with a pinned Bicep CLI: lint with every rule of deploy/azure/bicepconfig.json
+    # and no result at all, every file compiles, and the compiled template keeps DEP-2, the ingress, the probes and the
+    # secure defaults (scripts/check-azure-template.py). Nothing is deployed and there is no what-if.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Microsoft's own NuGet package of the Linux x64 Bicep CLI, pinned by version and by the package's SHA-256.
+      BICEP_VERSION: 0.50.24
+      BICEP_NUPKG_SHA256: 241465bd948977a5ce272127d330ced921c21a99018302440cf4d3118f8313da
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download the Bicep CLI (pinned by version and SHA-256)
+        run: |
+          package=azure.bicep.commandline.linux-x64
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bicep.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/$package/$BICEP_VERSION/$package.$BICEP_VERSION.nupkg"
+          echo "$BICEP_NUPKG_SHA256  $RUNNER_TEMP/bicep.nupkg" | sha256sum -c -
+          unzip -q -j -o "$RUNNER_TEMP/bicep.nupkg" tools/bicep -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/bicep"
+          "$RUNNER_TEMP/bicep" --version
+
+      - name: Lint (any result fails)
+        run: |
+          # The template and both examples; bicepconfig.json turns every rule on, as errors. A warning still fails here.
+          for file in deploy/azure/main.bicep deploy/azure/examples/*.bicepparam; do
+            sarif="$RUNNER_TEMP/lint-$(basename "$file").sarif"
+            set +e
+            "$RUNNER_TEMP/bicep" lint "$file" --diagnostics-format sarif > "$sarif"
+            code=$?
+            set -e
+            python3 -I - "$file" "$sarif" "$code" <<'PY'
+          import json, sys
+          name, path, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          with open(path, encoding="utf-8") as handle:
+              runs = json.load(handle)["runs"]
+          results = [result for run in runs for result in run.get("results", [])]
+          for result in results:
+              where = result.get("locations", [{}])[0].get("physicalLocation", {})
+              line = where.get("region", {}).get("startLine", "?")
+              uri = where.get("artifactLocation", {}).get("uri", name)
+              print(f"{uri}:{line}: {result.get('level', 'warning')} {result.get('ruleId')}: {result['message']['text']}")
+          print(f"{name}: {len(results)} lint results, exit code {code}")
+          sys.exit(1 if results or code else 0)
+          PY
+          done
+
+      - name: Build the template and the examples
+        run: |
+          "$RUNNER_TEMP/bicep" build deploy/azure/main.bicep --stdout > "$RUNNER_TEMP/main.json"
+          for file in deploy/azure/examples/*.bicepparam; do
+            "$RUNNER_TEMP/bicep" build-params "$file" --stdout > "$RUNNER_TEMP/$(basename "$file" .bicepparam).params.json"
+          done
+
+      - name: Template check (DEP-2, DEP-3, DEP-4)
+        run: |
+          args=()
+          for file in "$RUNNER_TEMP"/*.params.json; do
+            args+=(--params "$file")
+          done
+          python3 -I scripts/check-azure-template.py "$RUNNER_TEMP/main.json" "${args[@]}"
 
   smb-lock:
     # T21 spike: the audit lock (AUD-13) on Linux cifs mounts of a Samba share on 127.0.0.1, against the code as it is.

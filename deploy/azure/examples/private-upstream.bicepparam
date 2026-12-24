@@ -1,0 +1,30 @@
+// An older system on a private network that the environment reaches through a peered virtual network (DEP-4), with a
+// certificate from an internal CA. From the repository root:
+//
+//   az deployment group create --resource-group <group> --parameters deploy/azure/examples/private-upstream.bicepparam
+//
+// The environment uses an existing subnet (infrastructureSubnetId): at least a /27 in a virtual network peered with
+// the older system's network, delegated to Microsoft.App/environments, with the Microsoft.Storage and
+// Microsoft.KeyVault service endpoints. The host name must resolve from that network, for example through a private
+// DNS zone linked to it. All IDs and names below are placeholders.
+using '../main.bicep'
+
+// The digest of the image you deploy; a tag alone is refused. The zeros are a placeholder.
+param image = 'myregistry.azurecr.io/gravenward:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+
+// The example policy, with its upstream_ca_file line turned on: the gateway trusts the internal CA for this route
+// (RTE-7).
+param policyYaml = replace(loadTextContent('policy.yaml'), '# upstream_ca_file:', 'upstream_ca_file:')
+param upstreamUrl = 'https://legacy-permits.internal.example:8443'
+
+// Replace the placeholder file with the CA's PEM, or point this at your own file. The placeholder holds no
+// certificate, so main.bicep refuses it.
+param upstreamCaPem = loadTextContent('upstream-ca.placeholder.pem')
+
+param infrastructureSubnetId = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-spoke/subnets/snet-gravenward'
+
+// Decision pending (README.md): set explicitly until the default is agreed.
+param enableStorageDeleteLock = false
+
+// Decision pending (README.md): set explicitly until the default is agreed. Once true, it cannot be turned off.
+param enableKeyVaultPurgeProtection = false

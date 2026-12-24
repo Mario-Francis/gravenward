@@ -1,0 +1,177 @@
+{
+  "analyzers": {
+    "core": {
+      "enabled": true,
+      "rules": {
+        "adminusername-should-not-be-literal": {
+          "level": "error"
+        },
+        "artifacts-parameters": {
+          "level": "error"
+        },
+        "decompiler-cleanup": {
+          "level": "error"
+        },
+        "explicit-values-for-loc-parameters": {
+          "level": "error"
+        },
+        "max-asserts": {
+          "level": "error"
+        },
+        "max-outputs": {
+          "level": "error"
+        },
+        "max-parameters": {
+          "level": "error"
+        },
+        "max-resources": {
+          "level": "error"
+        },
+        "max-variables": {
+          "level": "error"
+        },
+        "nested-deployment-template-scoping": {
+          "level": "error"
+        },
+        "no-conflicting-metadata": {
+          "level": "error"
+        },
+        "no-conflicting-version-constraints": {
+          "level": "error"
+        },
+        "no-deployments-resources": {
+          "level": "error"
+        },
+        "no-explicit-any": {
+          "level": "error"
+        },
+        "no-hardcoded-env-urls": {
+          "level": "error"
+        },
+        "no-hardcoded-location": {
+          "level": "error"
+        },
+        "no-hardcoded-outputs": {
+          "level": "error"
+        },
+        "no-incompatible-entrypoint-version": {
+          "level": "error"
+        },
+        "no-loc-expr-outside-parameters": {
+          "level": "error"
+        },
+        "no-module-name": {
+          "level": "error"
+        },
+        "no-redundant-null-checks": {
+          "level": "error"
+        },
+        "no-secure-values-in-insecure-inputs": {
+          "level": "error"
+        },
+        "no-unnecessary-dependson": {
+          "level": "error"
+        },
+        "no-unused-existing-resources": {
+          "level": "error"
+        },
+        "no-unused-imports": {
+          "level": "error"
+        },
+        "no-unused-params": {
+          "level": "error"
+        },
+        "no-unused-types": {
+          "level": "error"
+        },
+        "no-unused-vars": {
+          "level": "error"
+        },
+        "outputs-should-not-contain-secrets": {
+          "level": "error"
+        },
+        "prefer-interpolation": {
+          "level": "error"
+        },
+        "prefer-unquoted-property-names": {
+          "level": "error"
+        },
+        "protect-commandtoexecute-secrets": {
+          "level": "error"
+        },
+        "secure-parameter-default": {
+          "level": "error"
+        },
+        "secure-parameters-in-nested-deploy": {
+          "level": "error"
+        },
+        "secure-parameters-in-parameters-file": {
+          "level": "error"
+        },
+        "secure-secrets-in-parameters": {
+          "level": "error"
+        },
+        "simplify-interpolation": {
+          "level": "error"
+        },
+        "simplify-json-null": {
+          "level": "error"
+        },
+        "use-description-outputs": {
+          "level": "error"
+        },
+        "use-description-params": {
+          "level": "error"
+        },
+        "use-description-type-properties": {
+          "level": "error"
+        },
+        "use-description-types": {
+          "level": "error"
+        },
+        "use-description-vars": {
+          "level": "error"
+        },
+        "use-parent-property": {
+          "level": "error"
+        },
+        "use-recent-api-versions": {
+          "level": "error"
+        },
+        "use-recent-az-powershell-version": {
+          "level": "error"
+        },
+        "use-recent-module-versions": {
+          "level": "error"
+        },
+        "use-recognized-resource-type": {
+          "level": "error"
+        },
+        "use-resource-id-functions": {
+          "level": "error"
+        },
+        "use-resource-symbol-reference": {
+          "level": "error"
+        },
+        "use-safe-access": {
+          "level": "error"
+        },
+        "use-secure-value-for-secure-inputs": {
+          "level": "error"
+        },
+        "use-stable-resource-identifiers": {
+          "level": "error"
+        },
+        "use-stable-vm-image": {
+          "level": "error"
+        },
+        "use-user-defined-types": {
+          "level": "error"
+        },
+        "what-if-short-circuiting": {
+          "level": "error"
+        }
+      }
+    }
+  }
+}
