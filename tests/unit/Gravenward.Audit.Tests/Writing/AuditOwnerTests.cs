@@ -1023,6 +1023,7 @@ public sealed class AuditOwnerTests : IDisposable
                 stream.FailAfterLines(1, new IOException("Input/output error"));
             }
         }));
+        var lostInstanceId = _folder.ReadText("instance_id").TrimEnd('\n');
         try
         {
             Assert.True((await AppendAsync(writer, "before")).IsWritten);
@@ -1058,7 +1059,14 @@ public sealed class AuditOwnerTests : IDisposable
             await writer.DisposeAsync();
         }
 
-        Assert.Equal("chain_start,gateway_start,after", Types(ReadFolderChain(_folder.Root)));
+        // One valid chain in the folder, as verify reads it: the new chain's own file, of the instance its instance_id
+        // file names, and nothing of the chain that is gone.
+        var chain = ReadFolderChain(_folder.Root);
+        Assert.Equal("chain_start,gateway_start,after", Types(chain));
+        Assert.Equal("audit-000001.jsonl", Joined(LogFiles(_folder.Root).Select(path => Path.GetFileName(path))));
+        var instanceId = Text(chain[0], "instance_id");
+        Assert.Equal(keepInstanceId, instanceId == lostInstanceId);
+        Assert.Equal(instanceId + "\n", _folder.ReadText("instance_id"));
     }
 
     // Section 7.5: the audit folder itself removed, or renamed, while the writer runs. Nothing in it can be tried

@@ -432,13 +432,18 @@ public sealed class AuditSyncTests : IDisposable
         _time.Advance(_second);
         await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
 
+        // One valid chain in the folder, of the instance_id the chain that is gone had, and nothing of that chain.
         var entries = ReadFolderChain(_folder.Root);
         Assert.Equal("chain_start,gateway_start,chain_recovered", Types(entries));
         Assert.Equal("fsync_failed", Text(entries[2], "reason"));
         Assert.Equal("hash,instance_id,prev_hash,reason,seq,ts,type,v", Joined(Names(entries[2])));
+        Assert.Equal(syncedBefore.InstanceId, Text(entries[0], "instance_id"));
+        Assert.Equal(syncedBefore.InstanceId + "\n", _folder.ReadText("instance_id"));
+        Assert.Equal("audit-000001.jsonl", Joined(LogFiles(_folder.Root).Select(path => Path.GetFileName(path))));
         var synced = writer.LastSynced!;
         Assert.Equal(2L, synced.Seq);
         Assert.Equal(1L, synced.Generation);
+        Assert.Equal(syncedBefore.InstanceId, synced.InstanceId);
     }
 
     // QA (ANC-6): no sync is recorded after a failed one for the entries written before it, here a sync at a rotation:
