@@ -124,6 +124,7 @@ gateway_pids=
 probe_pids=
 smbd_started=false
 
+# shellcheck disable=SC2329 # invoked by the EXIT trap below
 cleanup() {
   local code=$? pid mount pids
   set +e
