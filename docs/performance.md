@@ -2,7 +2,7 @@
 
 This page reports the load test of T24: added latency (NFR-1), memory (NFR-3) and startup time (NFR-4) of the gateway, and the audit chain after the load (TST-4, AUD-8). Requirement IDs point to [requirements.md](requirements.md).
 
-Every result below is from one recorded run of the `Load test` workflow, [run 51642547529, attempt 1](https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1), copied from that run's job log (the `summary.md` and `results.json` that the job prints, and the output of the load test step). Nothing on this page is an estimate or a number from anywhere else (AGENTS.md, rule 4), except the added latency, which is an estimate as [Added latency](#added-latency-nfr-1) explains, and the two unit conversions marked as such.
+Every result below is from one recorded run of the `Load test` workflow, [run 51642547529, attempt 1](https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1), copied from that run's job log (the `summary.md` and `results.json` that the job prints, and the output of the load test step). Nothing on this page is an estimate or a number from anywhere else (AGENTS.md, rule 4), except the added latency, which is an estimate as [Added latency](#added-latency-nfr-1) explains, the unit conversions marked as such, and the method's settings in [Method](#method), which are those of the scripts at commit `9ef6c8e`.
 
 **These are shared-runner numbers.** The recorded run is on a GitHub-hosted runner, a virtual machine that other workloads share. Its numbers say how the gateway did on that runner on that day, not what it does on a dedicated host. [Rerunning on chosen hardware](#rerunning-on-chosen-hardware) says how to measure on a machine of your own choice.
 
@@ -10,7 +10,7 @@ Every result below is from one recorded run of the `Load test` workflow, [run 51
 
 | | |
 |---|---|
-| Run | <https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1> (started `2026-12-24T18:20:56Z`, 3 runs); the load test reported `every check passed` |
+| Run | <https://github.com/Mario-Francis/gravenward/actions/runs/51642547529/attempts/1> (load test started `2026-12-24T18:20:56Z`, from `results.json` `meta.started`; 3 runs); the load test reported `every check passed` |
 | Commit | `9ef6c8e34097c33a5e4cbb79f3b9b0dd496442a5` |
 | Gateway version (`--version`) | `gravenward 0.1.0-load.3 (commit 9ef6c8e34097, built 2026-12-24T18:19:46Z)` |
 | k6 | `grafana/k6:2.4.0`, pinned by digest (see [k6](#k6)); `k6 v2.4.0 (commit/dd9395906d, go1.27.3, linux/amd64)` |
@@ -18,7 +18,7 @@ Every result below is from one recorded run of the `Load test` workflow, [run 51
 
 ### Earlier runs
 
-These two runs of the same job came before the recorded one. Their numbers are not copied here, because they cannot be checked from their logs.
+These two runs of the same job came before the recorded one. Only the recorded run's numbers are reported on this page.
 
 - [Run 1](https://github.com/Mario-Francis/gravenward/actions/runs/51638164881): every set passed. Its numbers went only into the artifact and the job summary page, so they cannot be read from the log; the job now also prints them to the log.
 - [Run 2](https://github.com/Mario-Francis/gravenward/actions/runs/51640011320): set 3 did not count. Its gateway run had 8 dropped iterations, and reached 199.88 requests per second.
@@ -35,13 +35,13 @@ Filled from the recorded run's `hardware.json` and `limits.json`, which `scripts
 | Memory (`free -m`, in mebibytes) | Mem: total 15983, used 2223, free 9438, shared 72, buff/cache 4738, available 13759; Swap: total 3071, used 0, free 3071 |
 | Docker (`docker info`: version, CPUs, memory, cgroup version and driver) | 29.4.2, 4 CPUs, `MemTotal` 16759398400 bytes (15983.0 MiB in `summary.md`), cgroup v2, driver `systemd`; storage driver `overlayfs`, Ubuntu 26.04.1 LTS; Docker Compose 5.1.3 |
 | Kernel (`uname -srm`) | Linux 7.0.0-1024-azure x86_64 |
-| Gateway container limits (`docker inspect`: `NanoCpus`, `Memory`) | `NanoCpus` 2000000000, `Memory` 4294967296, that is 2 CPUs and 4 GiB; the script fails the run unless they are 2 CPUs and 4 GiB. NFR-1 says 4 GB: 4 GiB is 4.294967296 GB (converted, 1 GiB = 1.073741824 GB), so the limit is a little above it |
+| Gateway container limits (`docker inspect`: `NanoCpus`, `Memory`) | `NanoCpus` 2000000000, `Memory` 4294967296, that is 2 CPUs and 4 GiB (converted); the script fails the run unless they are 2 CPUs and 4 GiB. NFR-1 says 4 GB: 4 GiB is 4.294967296 GB (converted, 1 GiB = 1.073741824 GB), so the limit is a little above it |
 
 The gateway's 2 CPUs are 2 of the runner's 4 processors, which it shares with the rest of the stack and with k6 ([The stack](#the-stack)).
 
 ## Results
 
-The run did 3 runs, each a `direct` and a `gateway` k6 run. Every run counted: no errors, no dropped iterations, at least 25 memory readings in the last 30 s, and the decision entries matched (the `problems` lists in `results.json` are empty).
+The run did 3 runs, each a `direct` and a `gateway` k6 run. Every run counted: no errors, no dropped iterations, enough memory readings in the last 30 s (30 in each run), and the decision entries matched (the `problems` lists in `results.json` are empty).
 
 ### Added latency (NFR-1)
 
@@ -58,7 +58,7 @@ Measured minute at 200 requests per second, after 30 s of warm-up, as `summary.m
 | 3 | direct | 6001 + 12001 | 200.02/s | 0 | 0 | 0.23 ms | 0.27 ms | 0.31 ms |
 | 3 | gateway | 6001 + 12001 | 200.02/s | 0 | 0 | 0.63 ms | 0.76 ms | 0.96 ms |
 
-Estimate of added latency, the gateway run's percentile minus the direct run's. The two are separate k6 runs, one after the other, so the difference is an estimate, not a per-request measurement.
+Estimate of added latency, the gateway run's percentile minus the direct run's. The two are separate k6 runs, one after the other, so the difference is an estimate, not a per-request measurement. It is computed from the unrounded values in `results.json`, so a cell can differ by 0.01 ms from the rounded figures above.
 
 | Run | Counts | p50 | p95 | p99 |
 |---|---|---|---|---|
@@ -163,7 +163,7 @@ After each k6 run the script copies the audit folder and counts again: a direct 
 
 ## Rerunning on chosen hardware
 
-**On GitHub Actions.** Actions, then `Load test`, then `Run workflow`. The inputs are `runs` (1 to 10, default 3) and `runner`, the label of the runner to run on: `ubuntu-latest` for a GitHub-hosted runner, or the label of a larger runner or a self-hosted runner of your own on the hardware you want to measure. The runner must be Linux with Docker and Compose v2, `curl` and `python3`, and should have more than 2 CPUs, so that k6, LegacyRecords and Keycloak do not take the gateway's 2. The results are in the run's artifact and job summary.
+**On GitHub Actions.** Actions, then `Load test`, then `Run workflow`. The inputs are `runs` (1 to 10, default 3) and `runner`, the label of the runner to run on: `ubuntu-latest` for a GitHub-hosted runner, or the label of a larger runner or a self-hosted runner of your own on the hardware you want to measure. The runner must be Linux with Docker and Compose v2, `curl` and `python3`, and should have more than 2 CPUs, so that k6, LegacyRecords and Keycloak do not take the gateway's 2. The results are in the run's artifact, its job summary and its log.
 
 **On a host of your own.** On a Linux host with Docker and Compose v2, `curl` and `python3`, from the repository root:
 
