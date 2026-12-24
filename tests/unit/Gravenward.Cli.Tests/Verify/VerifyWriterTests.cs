@@ -111,9 +111,10 @@ public sealed class VerifyWriterTests : IDisposable
 
     // Section 7.5, VER-3: the log files of the chain the writer wrote emptied out of the folder while it runs (deleted,
     // with or without instance_id), and the next opening of the chain, after a failed write or a failed fsync, starts
-    // a new chain there. The new chain verifies on its own from chain_start: chain_start, the chain_recovered owed for
-    // a failed fsync (without last_synced_seq, as no entry of the new chain was synced before it), gateway_start, and
-    // nothing that names a seq or a hash of the chain that is gone. Anchors of that chain show the loss: as
+    // a new chain there. The new chain verifies on its own from chain_start: chain_start, gateway_start, and nothing
+    // that names a seq or a hash of the chain that is gone; a failed fsync owed to that chain is not recorded in the
+    // new one (Draft 34: no chain_recovered, so no last_synced_seq; the audit_chain_lost error line covers the loss,
+    // with the last seq the writer had forced to disk). Anchors of that chain show the loss: as
     // hash_differs and missing_from_chain when the new chain kept the instance_id, and otherwise as another instance's
     // anchors, which --all-instances on the parent folder reports as log_missing.
     [Theory]
@@ -166,8 +167,8 @@ public sealed class VerifyWriterTests : IDisposable
 
             if (owedFsyncFailure)
             {
-                // Written to the file that is gone, and its fsync fails: a failure owed to the chain the writer opens
-                // next.
+                // Written to the file that is gone, and its fsync fails: a failure owed to the chain that is gone,
+                // which the new chain does not record.
                 log!.SyncFault = new IOException("Input/output error");
                 var unsynced = await writer.AppendAsync(Decision(6), cancellationToken);
                 Assert.True(unsynced.IsWritten);
@@ -185,7 +186,7 @@ public sealed class VerifyWriterTests : IDisposable
             await WaitUntilAsync(
                 () => Volatile.Read(ref opens) >= 2 && writer.State.IsReady,
                 () => $"opens: {Volatile.Read(ref opens)}, state: {writer.State}");
-            Assert.Equal(owedFsyncFailure ? 2L : 1L, writer.GatewayStartSeq);
+            Assert.Equal(1L, writer.GatewayStartSeq);
             Assert.Equal(1L, writer.LastSynced!.Generation);
             Assert.True((await writer.AppendAsync(Decision(7), cancellationToken)).IsWritten);
             Assert.True((await writer.AppendAsync(Decision(8), cancellationToken)).IsWritten);
@@ -200,12 +201,7 @@ public sealed class VerifyWriterTests : IDisposable
             .Select(line => JsonNode.Parse(line)!.AsObject())
             .ToList();
         var types = string.Join(",", entries.Select(entry => (string?)entry["type"]));
-        var startEntries = owedFsyncFailure ? "chain_start,chain_recovered,gateway_start" : "chain_start,gateway_start";
-        Assert.Equal(startEntries + ",decision,decision,gateway_stop", types);
-        if (owedFsyncFailure)
-        {
-            Assert.Equal("fsync_failed", (string?)entries[1][AuditFields.Reason]);
-        }
+        Assert.Equal("chain_start,gateway_start,decision,decision,gateway_stop", types);
 
         var instanceId = (string)entries[0][AuditFields.InstanceId]!;
         Assert.Equal(keepInstanceId, instanceId == lostInstanceId);
@@ -214,6 +210,7 @@ public sealed class VerifyWriterTests : IDisposable
         {
             Assert.Equal(instanceId, (string?)entry[AuditFields.InstanceId]);
             Assert.False(entry.ContainsKey(AuditFields.LastSyncedSeq), entry.ToJsonString());
+            Assert.NotEqual(AuditFields.ChainRecovered, (string?)entry["type"]);
             Assert.NotEqual(AuditFields.AnchorEmitted, (string?)entry["type"]);
         });
         Assert.DoesNotContain(startAnchor.Hash, text, StringComparison.Ordinal);

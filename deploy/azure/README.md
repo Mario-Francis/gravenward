@@ -225,31 +225,42 @@ What this means for operations:
   stops.** Its liveness probe still answers 200 (it is running, only not ready), so the platform neither restarts the
   replica nor sends it traffic, and none is needed: once the other writer's record has not changed for 30 seconds
   (it was killed or lost the share) the gateway takes the folder over as after a crash, about 40 seconds, and once
-  the other writer stopped cleanly, which removes its record, at once. It then continues the chain after the other
-  writer's last entry; if the folder's log files are gone by then (moved aside or deleted), it starts a new chain
-  there as a start in an empty folder does and logs `audit_chain_lost` with the `instance_id` of the chain that is
-  gone and the last `seq` it wrote there. The same holds when a gateway recovers from a write error, and when the
-  audit folder itself was removed, renamed or replaced (`audit_folder_gone`, logged once until the chain is open
-  again: the gateway lets go of the lock and takes the lock and the owner record again, creating the folder if it is
-  not there). A folder renamed and created again (`mv audit audit.old && mkdir audit`), or replaced by a copy (found
-  where the share gives the lock file one inode number, as the gateway checks when it takes the lock), is found at the
-  next write check, within about 5 seconds, because the lock file at its path is gone or is another file. It
-  also logs `audit_chain_lost` when the log files hold another chain than the one it wrote (another gateway started
-  one there), or end before an entry it had forced to disk. Only anchors show such a loss (VER-3), and only for
-  entries that were forced to disk and anchored before the files went; the warning says what happened and which check
-  finds it. When the new chain kept the old
+  the other writer stopped cleanly, which removes its record, at once. It then reads the folder again as a starting
+  gateway does (section 7.5) and continues the chain after the other writer's last entry. The same holds when a
+  gateway recovers from a write error, and when the audit folder itself was removed, renamed or replaced
+  (`audit_folder_gone`, logged once until the chain is open again: the gateway lets go of the lock and takes the lock
+  and the owner record again, creating the folder if it is not there). A folder renamed and created again
+  (`mv audit audit.old && mkdir audit`), or replaced by a copy (found where the share gives the lock file one inode
+  number, as the gateway checks when it takes the lock), is found at the next write check, within about 5 seconds,
+  because the lock file at its path is gone or is another file. Still find the other writer and stop it (a second
+  app or revision on the share, or a replica the platform left running): while it runs, this gateway stays not
+  ready, and two copies on one share are a deployment fault that the owner record only contains. A restart is not
+  needed, but if you restart the revision, do it as `update.sh` does, not with `az containerapp revision restart`
+  (see "After changing the policy or the CA"): `az containerapp revision deactivate`, wait until
+  `az containerapp revision show` reports it inactive and `Stopped` with no replica left, then
+  `az containerapp revision activate`.
+- **What the gateway finds when it reads the folder again.** It starts a new chain only where a first start would:
+  when the folder's log files are gone or empty (moved aside or deleted, or a share that lost them), as in an empty
+  folder, or with the `instance_id` that is still there. It then first logs `audit_chain_lost`, an `error` line, with
+  the `instance_id` of the chain that is gone and the last `seq` of it the gateway had forced to disk (or that it had
+  forced none), the most that anchors can name. The new chain starts at `chain_start`, `seq` 0, and holds nothing of
+  the old one: no anchor, no `last_synced_seq`, and no `chain_recovered` for an fsync of the old chain that failed.
+  Two other finds keep the gateway not ready instead, with `audit_chain_refused` (an `error` line that gives the
+  reason) and the files left as they are: a chain with another `instance_id` than the one it had open (another
+  gateway started a chain in the folder, or another folder was put in its place), and a chain that ends before the
+  last entry it had forced to disk (cut back, or put back from an older copy). It reads the folder again every 5
+  seconds and stays not ready until someone decides what the folder should hold: to keep the gateway writing there,
+  start a new chain on purpose (see "Starting a new chain on purpose" under Operations), which it picks up at its
+  next retry without a restart. Only anchors show the loss of a chain that is gone (VER-3), and only for entries
+  that were forced to disk and anchored before the files went; `audit_chain_lost` says which check finds it. When the
+  new chain kept the old
   `instance_id` (the folder's `instance_id` file was still there),
   `gravenward verify <copy of the audit folder> --anchors anchors.jsonl` (see "Exporting anchors") reports the old
   chain's anchors as `hash_differs` or `missing_from_chain` and exits 1. When the `instance_id` file went too, the new
   chain has a new `instance_id`, and the same command lists the old chain's anchors as `other_instance_not_checked`
   and exits 0: put the copy of the audit folder in an empty parent folder and run
   `gravenward verify <parent folder> --all-instances --anchors anchors.jsonl`, which reports the old `instance_id` as
-  `log_missing` and exits 1. Still find the other writer and stop it (a second app or revision on the
-  share, or a replica the platform left running): while it runs, this gateway stays not ready, and two copies on one
-  share are a deployment fault that the owner record only contains. A restart is not needed, but if you restart the
-  revision, do it as `update.sh` does, not with `az containerapp revision restart` (see "After changing the policy or
-  the CA"): `az containerapp revision deactivate`, wait until `az containerapp revision show` reports it inactive and
-  `Stopped` with no replica left, then `az containerapp revision activate`.
+  `log_missing` and exits 1.
 
 ## OpenTelemetry route (DEP-1, ANC-3)
 
@@ -371,6 +382,31 @@ az storage account network-rule remove --resource-group <group> --account-name <
 
 `--auth-mode login` with the backup intent needs a data role on the account or share for your sign-in, such as
 Storage File Data Privileged Contributor; Owner or Contributor alone gives no data access.
+
+### Starting a new chain on purpose
+
+Section 7.5: a gateway never starts a new chain over log files that are there. To start one on purpose, for example
+after `audit_chain_refused` (the folder holds another chain than the one the gateway had open, or its chain was cut
+back), or to retire a chain, move the audit folder's contents aside. In this order:
+
+1. Stop the gateway as `update.sh` does: `az containerapp revision deactivate`, then wait until
+   `az containerapp revision show` reports the revision inactive and `Stopped` with no replica left. (A gateway that
+   is not ready with `audit_chain_refused` writes nothing, and also picks up the moved folder at its next retry,
+   within about 5 seconds, logging `audit_chain_lost` for the chain it had open; stopping it first keeps that
+   simple.)
+2. Move every file in the audit share's root into a folder of its own outside the audit folder, such as another file
+   share or a copy on a machine you control: `instance_id`, every `audit-NNNNNN.jsonl` and `.partial` file, and
+   `gravenward.owner` and `gravenward.lock`, so that the folder is empty. Moving, rather than deleting, keeps the old
+   chain: it is still the record of what the gateway decided, and `gravenward verify <moved folder> --anchors
+   anchors.jsonl` checks it where it now is (see "Exporting anchors"). Do not move the files back into a folder a
+   gateway uses.
+3. Start the gateway again with `az containerapp revision activate`. It finds the folder empty and starts a new chain
+   with a new `instance_id` (`chain_start`, then `gateway_start`). Anchors of the old chain are listed as another
+   instance's when you verify the new folder; verify the old one where you moved it.
+
+Moving only the log files and leaving `instance_id` in place also gives a new chain, with the old `instance_id`; the
+old chain's anchors then read as `hash_differs` or `missing_from_chain` against the new chain. Move the whole folder
+so that the two chains are told apart.
 
 ### Teardown
 

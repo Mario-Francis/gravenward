@@ -8,10 +8,9 @@ public sealed record AuditSyncPoint(string InstanceId, long Seq, string Hash, st
 {
     /// <summary>
     /// Which chain of the writer the entry is in: 0 for the first chain it opens, and one higher for each new chain it
-    /// writes after that, as when the log files of its chain are gone or hold another chain (section 7.5). A new chain
-    /// may keep the <c>instance_id</c> (an unfinished first start, or a chain cut back to before an entry that was
-    /// forced to disk), and its <c>seq</c> start again, so two points compare by <c>seq</c> only when
-    /// <see cref="IsSameChainAs"/>.
+    /// starts after that, when the log files of its chain are gone or empty (section 7.5). A new chain may keep the
+    /// <c>instance_id</c> (an unfinished first start, where the folder's <c>instance_id</c> file was left), and its
+    /// <c>seq</c> start again, so two points compare by <c>seq</c> only when <see cref="IsSameChainAs"/>.
     /// </summary>
     public long Generation { get; init; }
 

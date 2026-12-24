@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
+using Microsoft.Extensions.Logging;
 using static Gravenward.Audit.Tests.Support.AuditChain;
 
 namespace Gravenward.Audit.Tests.Writing;
@@ -348,13 +349,13 @@ public sealed class AuditSyncTests : IDisposable
         Assert.Equal(Number(record, "seq"), writer.LastSynced!.Seq);
     }
 
-    // Section 7.6: a young chain whose start sync failed, and whose entries the share then dropped (the failed fsync
-    // kept none of them, leaving a 0-byte audit-000001.jsonl, which finishes an unfinished first start), still has the
-    // failure recorded, in the new chain that replaces it: no entry was synced before it, so last_synced_seq is left
-    // out, which verify reads as a possible loss from the first entry on. A chain_recovered owed when log files are
-    // gone is never dropped with them.
+    // Sections 7.5 and 7.6 (Draft 34): a young chain whose start sync failed, and whose entries the share then dropped
+    // (the failed fsync kept none of them, leaving a 0-byte audit-000001.jsonl, which finishes an unfinished first
+    // start). The new chain that replaces it carries no fsync_failed record owed to the chain that is gone: the error
+    // line audit_chain_lost covers the loss, and says that no entry of that chain had been forced to disk. The new
+    // chain starts with chain_start at seq 0, and holds no entry for the loss (AUD-1).
     [Fact]
-    public async Task FsyncFailureOfAChainWhoseEntriesWereDroppedIsRecordedInTheNewChain()
+    public async Task FsyncFailureOfAChainWhoseEntriesWereDroppedIsNotCarriedIntoTheNewChain()
     {
         using var log = new TestLog();
         var opens = 0;
@@ -375,6 +376,7 @@ public sealed class AuditSyncTests : IDisposable
             AuditWriterStatus.Faulted);
         var instanceId = _folder.ReadText("instance_id");
         Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+        Assert.Null(writer.LastSynced);
         _folder.WriteBytes("audit-000001.jsonl", []);
 
         await WaitUntilWaitingAsync(_second);
@@ -382,12 +384,14 @@ public sealed class AuditSyncTests : IDisposable
         await TestWriters.WaitForAsync(() => writer.State.IsReady, () => $"{writer.State}");
 
         var entries = ReadFolderChain(_folder.Root);
-        Assert.Equal("chain_start,chain_recovered,gateway_start", Types(entries));
-        Assert.Equal("fsync_failed", Text(entries[1], "reason"));
-        Assert.Equal("hash,instance_id,prev_hash,reason,seq,ts,type,v", Joined(Names(entries[1])));
+        Assert.Equal("chain_start,gateway_start", Types(entries));
+        Assert.All(entries, entry => Assert.False(entry.ContainsKey("last_synced_seq"), entry.ToJsonString()));
         Assert.Equal(instanceId, _folder.ReadText("instance_id"));
-        Assert.Equal(2L, writer.GatewayStartSeq);
-        Assert.Contains(log.Records, record => record.EventName == "audit_chain_lost");
+        Assert.Equal(1L, writer.GatewayStartSeq);
+        var lost = Assert.Single(log.Records, record => record.EventName == "audit_chain_lost");
+        Assert.Equal(LogLevel.Error, lost.Level);
+        Assert.Contains(
+            "(section 7.5); this gateway had forced no entry of it to disk. ", lost.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(log.Records, record => record.EventName == "audit_unfinished_first_start");
     }
 

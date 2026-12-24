@@ -47,7 +47,14 @@ public enum AuditWriterStatus
     /// takes the record again before it writes: it writes the record, waits two intervals and reads it back, and
     /// recovers the folder from the last line on disk, writing <c>gateway_start</c> first when that line is not the
     /// last one it wrote (another gateway wrote meanwhile). Finding another gateway's record at a heartbeat makes it
-    /// <see cref="WaitingForOwner"/>.
+    /// <see cref="WaitingForOwner"/>. A reopening of the chain, after a fault or after the writer took the folder
+    /// again (section 7.5), applies the start rules as a fresh start does, and is here too, logging
+    /// <c>audit_chain_refused</c>, when it finds a chain that is not the one this writer had open: one with another
+    /// <c>instance_id</c> (as the Restart rule refuses a last line with another <c>instance_id</c>), or one that ends
+    /// before the last entry this writer had forced to disk (cut back, or put back from an older copy). The folder is
+    /// left as it is, no new chain is started and nothing is written, and the writer reads it again at each retry; it
+    /// is ready again once an operator has moved the folder's contents aside, when the retry finds the folder empty
+    /// and starts a new chain there (and logs <c>audit_chain_lost</c>, an error line, for the chain that is gone).
     /// </summary>
     Faulted,
 
@@ -58,8 +65,9 @@ public enum AuditWriterStatus
     /// number has been reached; nothing more is written and the writer does not try again. A lock taken stays held.
     /// Errors that can pass do not fail the writer: a lock or folder that cannot be used just now keeps it
     /// <see cref="WaitingForLock"/>, and the owner record keeps it <see cref="WaitingForOwner"/>. Log files that are
-    /// gone do not either: every reopening applies the start rules, which start a new chain in an empty folder (deleted
-    /// logs are detected by anchors, VER-3).
+    /// gone do not either: every reopening applies the start rules, which start a new chain in an empty folder or
+    /// finish an unfinished first start (deleted logs are detected by anchors, VER-3), and a reopening that finds
+    /// another chain keeps the writer <see cref="Faulted"/>, to read the folder again.
     /// </summary>
     Failed,
 
