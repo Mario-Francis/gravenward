@@ -452,6 +452,9 @@ jobs:
           test "$ready" = '{"status":"ready"} 200' || { echo "not ready within 180 s: $ready"; exit 1; }
 
       - name: Compose tests (TST-2)
+        # Without the variables every test skips, so here a skipped test fails the run (xunit's --fail-skips), and
+        # so does a run of fewer tests than the suite has (Microsoft.Testing.Platform's --minimum-expected-tests).
+        # Raise the number when tests are added.
         env:
           GRAVENWARD_COMPOSE_GATEWAY: http://127.0.0.1:8080
           GRAVENWARD_COMPOSE_HEALTH: http://127.0.0.1:8081
@@ -459,7 +462,7 @@ jobs:
           GRAVENWARD_COMPOSE_FILE: ${{ env.COMPOSE_FILE_PATH }}
         run: >-
           dotnet test --project tests/integration/Gravenward.ComposeTests/Gravenward.ComposeTests.csproj
-          --no-build --configuration Release
+          --no-build --configuration Release --fail-skips on --minimum-expected-tests 23
 
       - name: Traffic until the audit log has rotated
         # The tamper test replaces the second file and cuts 100 entries off the newest one, so the chain needs at
@@ -472,7 +475,7 @@ jobs:
           done
           copy=$RUNNER_TEMP/rotation-check
           for batch in $(seq 1 60); do
-            curl -s "${urls[@]}" > /dev/null
+            curl -s --max-time 10 "${urls[@]}" > /dev/null
             rm -rf "$copy"
             docker compose -f "$COMPOSE_FILE_PATH" cp gateway:/var/lib/gravenward/audit/. "$copy"
             files=$(find "$copy" -name 'audit-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl' | sort)
@@ -498,7 +501,11 @@ jobs:
           python3 -I - "$audit" <<'PY'
           import json, pathlib, sys
           logs = sorted(pathlib.Path(sys.argv[1]).glob("audit-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl"))
+          if not logs:
+              sys.exit("the audit copy has no log files")
           data = logs[-1].read_bytes()
+          if not data:
+              sys.exit(f"the newest log file, {logs[-1].name}, is empty")
           if not data.endswith(b"\n"):
               sys.exit("the newest log file ends in a partly written line")
           entry = json.loads(data.splitlines()[-1])

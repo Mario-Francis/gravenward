@@ -17,7 +17,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task PublicHealthNeedsNoToken()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = ComposeStack.Client(stack.Gateway);
 
@@ -33,7 +33,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task RecordWithoutATokenGivesMissingTokenWithABareChallenge()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
 
         var response = await RawHttp.SendAsync(
             stack.Gateway.Port,
@@ -46,7 +46,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task ReaderTokenReadsARecord()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.ClientTokenAsync(stack, Realm.ReaderClient, cancellationToken);
         using var client = ComposeStack.Client(stack.Gateway);
@@ -63,7 +63,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task ClientCredentialsTokenMapsToTheIdentityHeaders()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.ClientTokenAsync(stack, Realm.ReaderClient, cancellationToken);
         using var client = ComposeStack.Client(stack.Gateway);
@@ -90,7 +90,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task TokenWithoutTheGatewayAudienceGivesWrongAudience()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.ClientTokenAsync(stack, Realm.ToolClient, cancellationToken);
         Assert.DoesNotContain("permits-gateway", Audiences(token));
@@ -107,7 +107,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task SpoofedGatewayHeadersAreRemovedAndTheRequestIdIsReplaced()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.ClientTokenAsync(stack, Realm.ReaderClient, cancellationToken);
         using var client = ComposeStack.Client(stack.Gateway);
@@ -140,7 +140,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task UnknownPathGivesNoRoute()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = ComposeStack.Client(stack.Gateway);
 
@@ -153,7 +153,7 @@ public sealed class RecordsRouteTests
     [Fact]
     public async Task WebSocketUpgradeIsRefused()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
 
         var response = await RawHttp.SendAsync(
             stack.Gateway.Port,

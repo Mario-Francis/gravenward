@@ -99,5 +99,8 @@ internal static class GatewayHost
         services.AddGravenwardAudit(policy, settings);
         services.TryAddSingleton<HealthEndpoints>();
         services.TryAddSingleton<GatewayPipeline>();
+
+        // NFR-5: last, so that no registration above or before this one has brought it back.
+        services.RemoveDataProtectionHostedService();
     }
 }

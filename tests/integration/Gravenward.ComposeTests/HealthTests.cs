@@ -11,7 +11,7 @@ public sealed class HealthTests
     [Fact]
     public async Task LiveAndReadyAnswerOnTheHealthPort()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = ComposeStack.Client(stack.Health);
 
@@ -29,7 +29,7 @@ public sealed class HealthTests
     [InlineData("/healthz/ready")]
     public async Task HealthPathsAreNoRouteOnTheMainPort(string path)
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         using var client = ComposeStack.Client(stack.Gateway);
 

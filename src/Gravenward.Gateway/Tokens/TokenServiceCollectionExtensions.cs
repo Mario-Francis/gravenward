@@ -56,14 +56,13 @@ internal static class TokenServiceCollectionExtensions
     }
 
     /// <summary>
-    /// NFR-5: AddAuthentication brings in ASP.NET Data Protection, which the gateway never uses (it issues no cookies
-    /// or protected data). Its keys stay in memory, so nothing is written to disk, and its hosted service, which only
-    /// loads the file-backed key ring at startup, is removed: that load is what warns on a read-only or container file
-    /// system, even with the ephemeral provider in place.
+    /// Removes the hosted service of ASP.NET Data Protection (see <see cref="KeepDataProtectionInMemory"/>). Any later
+    /// <c>AddDataProtection()</c> adds it back, so <see cref="GatewayHost.AddGatewayServices"/> runs this again last.
     /// </summary>
-    private static void KeepDataProtectionInMemory(IServiceCollection services)
+    public static void RemoveDataProtectionHostedService(this IServiceCollection services)
     {
-        services.AddDataProtection().UseEphemeralDataProtectionProvider();
+        ArgumentNullException.ThrowIfNull(services);
+
         var dataProtectionAssembly = typeof(EphemeralDataProtectionProvider).Assembly;
         for (var index = services.Count - 1; index >= 0; index--)
         {
@@ -75,6 +74,18 @@ internal static class TokenServiceCollectionExtensions
                 services.RemoveAt(index);
             }
         }
+    }
+
+    /// <summary>
+    /// NFR-5: AddAuthentication brings in ASP.NET Data Protection, which the gateway never uses (it issues no cookies
+    /// or protected data). Its keys stay in memory, so nothing is written to disk, and its hosted service, which only
+    /// loads the file-backed key ring at startup, is removed: that load is what warns on a read-only or container file
+    /// system, even with the ephemeral provider in place.
+    /// </summary>
+    private static void KeepDataProtectionInMemory(IServiceCollection services)
+    {
+        services.AddDataProtection().UseEphemeralDataProtectionProvider();
+        services.RemoveDataProtectionHostedService();
     }
 
     // The scheme shares the issuer's key cache and parameters, so both see the same keys and refreshes.

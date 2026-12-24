@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # The gateway image (NFR-5): non-root, and it runs with a read-only root file system, the audit folder being the only
 # place it writes. The gravenward CLI is in the same image, at /app/cli. From the repository root:
 #
@@ -41,12 +40,13 @@ ARG GRAVENWARD_VERSION=
 ARG GRAVENWARD_COMMIT=
 ARG GRAVENWARD_BUILD_DATE=
 # Framework-dependent and portable (no runtime identifier, no native launcher). The property names are those of
-# src/Gravenward.Core/Gravenward.Core.csproj; one that is not given keeps that file's default.
+# src/Gravenward.Core/Gravenward.Core.csproj; a version or commit that is not given keeps that file's default. The
+# build date is always passed, taken once here when not given, so that the gateway and the CLI report the same one.
 RUN set -eu; \
-    props="-p:UseAppHost=false"; \
+    build_date="${GRAVENWARD_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"; \
+    props="-p:UseAppHost=false -p:GravenwardBuildDate=$build_date"; \
     if [ -n "$GRAVENWARD_VERSION" ]; then props="$props -p:Version=$GRAVENWARD_VERSION"; fi; \
     if [ -n "$GRAVENWARD_COMMIT" ]; then props="$props -p:GravenwardCommit=$GRAVENWARD_COMMIT"; fi; \
-    if [ -n "$GRAVENWARD_BUILD_DATE" ]; then props="$props -p:GravenwardBuildDate=$GRAVENWARD_BUILD_DATE"; fi; \
     dotnet publish src/Gravenward.Gateway/Gravenward.Gateway.csproj -c Release --no-restore -o /out/app $props; \
     dotnet publish src/Gravenward.Cli/Gravenward.Cli.csproj -c Release --no-restore -o /out/cli $props; \
     dotnet publish tests/tools/Gravenward.DemoCerts/Gravenward.DemoCerts.csproj -c Release --no-restore \

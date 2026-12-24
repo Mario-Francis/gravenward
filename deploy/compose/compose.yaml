@@ -64,6 +64,7 @@ services:
 
   keycloak:
     # Pinned by tag and digest. The project publishes the same release on quay.io and Docker Hub; this is Docker Hub's.
+    # The Keycloak suite's KeycloakFixture.cs uses the same reference; move the two together.
     image: docker.io/keycloak/keycloak:26.0.7@sha256:4388e2379b7e870a447adbe7b80bd61f5fbf04e925832b19669fda4957f05a81
     command: ["start-dev", "--import-realm"]
     environment:
@@ -73,6 +74,9 @@ services:
       # Every token's iss is http://keycloak:8080/realms/county, the authority in policy.yaml, also for tokens fetched
       # from the host on 127.0.0.1:8180 (IDN-11).
       KC_HOSTNAME: http://keycloak:8080
+      # The admin console and its sign-in on the address that the host reaches (hostname v2), not on keycloak:8080,
+      # which only the Compose network resolves.
+      KC_HOSTNAME_ADMIN: http://127.0.0.1:8180
       # /health/ready on the management port, 9000, for the healthcheck below.
       KC_HEALTH_ENABLED: "true"
     volumes:

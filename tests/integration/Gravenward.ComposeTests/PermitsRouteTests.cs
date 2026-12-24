@@ -16,7 +16,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task ContractorSubmitsAPermitAndReadsItsStatusOverHttps()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
 
@@ -29,7 +29,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task ContractorWithoutTheVendorRoleGetsNoMatchingRule()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
 
@@ -39,7 +39,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task ContractorDeletingAPermitGetsExplicitDeny()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
 
@@ -49,7 +49,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task SoapActionForAnotherOperationGetsSoapActionMismatch()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
 
@@ -61,7 +61,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task VendorReadsAPermit()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Vendor, cancellationToken);
 
@@ -73,7 +73,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task SupervisorDeletesAPermitTheContractorSubmitted()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var contractor = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
         var supervisor = await Realm.UserTokenAsync(stack, Realm.Supervisor, cancellationToken);
@@ -88,7 +88,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task SyncAppReadsAPermitByItsClientId()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.ClientTokenAsync(stack, Realm.SyncClient, cancellationToken);
 
@@ -101,7 +101,7 @@ public sealed class PermitsRouteTests
     [Fact]
     public async Task UserTokenIsRecordedWithItsClaims()
     {
-        var stack = ComposeStack.Require();
+        var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var token = await Realm.UserTokenAsync(stack, Realm.Contractor, cancellationToken);
         using var client = ComposeStack.Client(stack.Gateway);

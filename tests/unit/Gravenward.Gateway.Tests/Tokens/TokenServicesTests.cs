@@ -92,6 +92,28 @@ public sealed class TokenServicesTests
         Assert.Contains(hostedServices, service => service is IssuerKeyLoader);
     }
 
+    // NFR-5: a later AddDataProtection() adds the hosted service back, and the removal that ends
+    // GatewayHost.AddGatewayServices takes it out again, whatever the order of the registrations.
+    [Fact]
+    public async Task DataProtectionHostedServiceAddedBackLaterIsRemovedAgain()
+    {
+        var services = NewServices();
+        services.AddGravenwardTokens(PolicyLoader.Parse(_policyYaml, "test-policy.yaml"), NewSettings(120));
+        services.AddDataProtection();
+        var dataProtection = typeof(EphemeralDataProtectionProvider).Assembly;
+        Assert.Contains(services, descriptor => descriptor.ServiceType == typeof(IHostedService)
+            && !descriptor.IsKeyedService
+            && descriptor.ImplementationType?.Assembly == dataProtection);
+
+        services.RemoveDataProtectionHostedService();
+
+        await using var provider = services.BuildServiceProvider();
+        Assert.IsType<EphemeralDataProtectionProvider>(provider.GetRequiredService<IDataProtectionProvider>());
+        var hostedServices = provider.GetServices<IHostedService>().ToList();
+        Assert.DoesNotContain(hostedServices, service => service.GetType().Assembly == dataProtection);
+        Assert.Contains(hostedServices, service => service is IssuerKeyLoader);
+    }
+
     // T08: with a single scheme the framework would make it the default, and the authentication middleware that
     // WebApplication adds by itself would then run the library's handler on every request.
     [Fact]
@@ -129,12 +151,19 @@ public sealed class TokenServicesTests
     private static ServiceProvider BuildServices(int clockSkewSeconds, string policyYaml = _policyYaml)
     {
         var policy = PolicyLoader.Parse(policyYaml, "test-policy.yaml");
-        var settings = new GatewaySettings(clockSkewSeconds, allowHttpIssuers: true);
+        var services = NewServices();
+        services.AddGravenwardTokens(policy, NewSettings(clockSkewSeconds));
+        return services.BuildServiceProvider();
+    }
+
+    private static GatewaySettings NewSettings(int clockSkewSeconds) => new(clockSkewSeconds, allowHttpIssuers: true);
+
+    private static ServiceCollection NewServices()
+    {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
         services.AddSingleton<IHostApplicationLifetime>(new FakeLifetime());
-        services.AddGravenwardTokens(policy, settings);
-        return services.BuildServiceProvider();
+        return services;
     }
 }

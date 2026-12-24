@@ -22,7 +22,9 @@ public sealed class KeycloakFixture : IAsyncLifetime
     public const string UserPassword = "demo-only-contractor-password";
     public const string UserRole = "ContractorPortal";
 
-    private const string _image = "quay.io/keycloak/keycloak:26.0.7";
+    // The image of deploy/compose/compose.yaml, by tag and digest; move the two together.
+    private const string _image = "docker.io/keycloak/keycloak:26.0.7"
+        + "@sha256:4388e2379b7e870a447adbe7b80bd61f5fbf04e925832b19669fda4957f05a81";
     private const string _realm = "county";
     private const int _httpPort = 8080;
     private const string _realmFile = "county-realm.json";

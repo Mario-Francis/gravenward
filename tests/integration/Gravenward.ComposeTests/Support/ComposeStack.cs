@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 
 namespace Gravenward.ComposeTests.Support;
 
@@ -11,7 +12,7 @@ namespace Gravenward.ComposeTests.Support;
 /// <item><c>GRAVENWARD_COMPOSE_KEYCLOAK</c>: Keycloak from the host, such as <c>http://127.0.0.1:8180</c>.</item>
 /// <item><c>GRAVENWARD_COMPOSE_FILE</c>: the compose file, for <c>docker compose logs</c> and <c>cp</c>.</item>
 /// </list>
-/// A test calls <see cref="Require"/> first, which skips it when any of them is not set.
+/// A test calls <see cref="RequireAsync"/> first, which skips it when any of them is not set.
 /// </summary>
 internal sealed class ComposeStack
 {
@@ -24,7 +25,12 @@ internal sealed class ComposeStack
     public const string AuditFolder = "/var/lib/gravenward/audit";
 
     private static readonly TimeSpan _dockerTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan _readyTimeout = TimeSpan.FromSeconds(120);
     private static readonly Lazy<ComposeStack?> _current = new(Read);
+
+    // Polled once for the whole run, so that a run started right after `docker compose up` waits for the gateway
+    // instead of failing; a stack that never got ready fails every test with the same message.
+    private static readonly Lazy<Task> _ready = new(() => WaitUntilReadyAsync(_current.Value!));
 
     private ComposeStack(Uri gateway, Uri health, Uri keycloak, string composeFile)
     {
@@ -42,17 +48,21 @@ internal sealed class ComposeStack
 
     public string ComposeFile { get; }
 
-    /// <summary>The stack, or the test is skipped when the settings do not name one.</summary>
-    public static ComposeStack Require()
+    /// <summary>
+    /// The stack once its gateway is ready (<c>/healthz/ready</c> answers 200), or the test is skipped when the
+    /// settings do not name one.
+    /// </summary>
+    public static async Task<ComposeStack> RequireAsync()
     {
-        if (_current.Value is { } stack)
+        if (_current.Value is not { } stack)
         {
-            return stack;
+            Assert.Skip(
+                $"No Compose stack: set {GatewayVariable}, {HealthVariable}, {KeycloakVariable} and {FileVariable}.");
+            throw new InvalidOperationException("Assert.Skip returned.");
         }
 
-        Assert.Skip(
-            $"No Compose stack: set {GatewayVariable}, {HealthVariable}, {KeycloakVariable} and {FileVariable}.");
-        throw new InvalidOperationException("Assert.Skip returned.");
+        await _ready.Value.WaitAsync(TestContext.Current.CancellationToken);
+        return stack;
     }
 
     /// <summary>A client of <paramref name="baseAddress"/> that goes straight there, never through a proxy.</summary>
@@ -122,6 +132,47 @@ internal sealed class ComposeStack
         }
 
         return stdout;
+    }
+
+    private static async Task WaitUntilReadyAsync(ComposeStack stack)
+    {
+        var ready = new Uri(stack.Health, "/healthz/ready");
+        using var client = Client(stack.Health);
+        client.Timeout = TimeSpan.FromSeconds(5);
+        using var timeout = new CancellationTokenSource(_readyTimeout);
+        var last = "no answer";
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    using var response = await client.GetAsync(ready, timeout.Token);
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return;
+                    }
+
+                    last = string.Create(CultureInfo.InvariantCulture, $"status {(int)response.StatusCode}");
+                }
+                catch (HttpRequestException exception)
+                {
+                    last = exception.Message;
+                }
+                catch (TaskCanceledException) when (!timeout.IsCancellationRequested)
+                {
+                    last = "no answer in 5 s";
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(1), timeout.Token);
+            }
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{ready} did not answer 200 within {_readyTimeout.TotalSeconds} s; last: {last}."));
+        }
     }
 
     private static ComposeStack? Read()
