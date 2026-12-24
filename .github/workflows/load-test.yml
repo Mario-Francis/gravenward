@@ -73,6 +73,10 @@ jobs:
         run: |
           if [ -f "$RESULTS/summary.md" ]; then
             cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            # Also in the log, which can be read where the artifact and the summary page cannot.
+            cat "$RESULTS/summary.md"
+            echo '--- results.json'
+            cat "$RESULTS/results.json"
           else
             echo 'The load test wrote no summary.md; see the log of the step above.' >> "$GITHUB_STEP_SUMMARY"
           fi
