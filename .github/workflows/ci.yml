@@ -21,7 +21,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -434,7 +434,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -472,7 +472,7 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: true
       COMPOSE_FILE_PATH: ${{ github.workspace }}/deploy/compose/compose.yaml
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -740,7 +740,7 @@ jobs:
       BICEP_VERSION: 0.50.24
       BICEP_NUPKG_SHA256: 241465bd948977a5ce272127d330ced921c21a99018302440cf4d3118f8313da
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -818,7 +818,7 @@ jobs:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
