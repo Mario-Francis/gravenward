@@ -1,0 +1,168 @@
+# Performance
+
+This page reports the load test of T24: added latency (NFR-1), memory (NFR-3) and startup time (NFR-4) of the gateway, and the audit chain after the load (TST-4, AUD-8). Requirement IDs point to [requirements.md](requirements.md).
+
+> **No results yet.** Every result below is to be filled from a recorded run of the `Load test` workflow, with that run's link. Nothing on this page is an estimate or a number from anywhere else (AGENTS.md, rule 4).
+
+**These are shared-runner numbers.** The recorded run is on a GitHub-hosted runner, a virtual machine that other workloads share. Its numbers say how the gateway did on that runner on that day, not what it does on a dedicated host. [Rerunning on chosen hardware](#rerunning-on-chosen-hardware) says how to measure on a machine of your own choice.
+
+## Recorded run
+
+| | |
+|---|---|
+| Run | _to be filled from run \<link\>_ |
+| Commit | _to be filled from run \<link\>_ |
+| Gateway version (`--version`) | _to be filled from run \<link\>_ |
+| k6 | `grafana/k6:2.4.0`, pinned by digest (see [k6](#k6)) |
+| Artifact | `load-test-results-<run id>-<attempt>` of that run: `results.json`, `summary.md`, the k6 summaries, the `docker stats` samples, the start times and `gravenward verify`'s output |
+
+## Hardware
+
+Filled from the recorded run's `hardware.json` and `limits.json`, which `scripts/load-test.sh` writes from `/proc/cpuinfo`, `nproc`, `free -m`, `docker info` and `docker inspect` on the runner itself.
+
+| | |
+|---|---|
+| Runner | _to be filled from run \<link\>_ (GitHub-hosted, `ImageOS` and `ImageVersion`) |
+| CPU model (`/proc/cpuinfo`) | _to be filled from run \<link\>_ |
+| Processors (`/proc/cpuinfo`, `nproc`) | _to be filled from run \<link\>_ |
+| Memory (`free -m`) | _to be filled from run \<link\>_ |
+| Docker (`docker info`: version, CPUs, memory, cgroup version and driver) | _to be filled from run \<link\>_ |
+| Kernel (`uname -srm`) | _to be filled from run \<link\>_ |
+| Gateway container limits (`docker inspect`: `NanoCpus`, `Memory`) | _to be filled from run \<link\>_; the script fails the run unless they are 2 CPUs and 4 GiB |
+
+## Results
+
+### Added latency (NFR-1)
+
+Target: 95th percentile under 10 ms. Every run is listed, not the best one. A run with errors or dropped iterations does not count, and the job fails.
+
+| Run | Target | Sent (warm-up + measured) | Rate reached | Errors | Dropped iterations | p50 | p95 | p99 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | direct | _to be filled from run \<link\>_ | | | | | | |
+| 1 | gateway | _to be filled from run \<link\>_ | | | | | | |
+| 2 | direct | _to be filled from run \<link\>_ | | | | | | |
+| 2 | gateway | _to be filled from run \<link\>_ | | | | | | |
+| 3 | direct | _to be filled from run \<link\>_ | | | | | | |
+| 3 | gateway | _to be filled from run \<link\>_ | | | | | | |
+
+Estimate of added latency, the gateway run's percentile minus the direct run's. The two are separate k6 runs, one after the other, so the difference is an estimate, not a per-request measurement.
+
+| Run | p50 | p95 | p99 |
+|---|---|---|---|
+| 1 | _to be filled from run \<link\>_ | | |
+| 2 | _to be filled from run \<link\>_ | | |
+| 3 | _to be filled from run \<link\>_ | | |
+
+### Memory (NFR-3)
+
+Target: under 256 MB. The gateway container during each gateway run.
+
+| Run | Peak (warm-up and measured minute) | Mean over the last 30 s of the measured minute | Readings in those 30 s |
+|---|---|---|---|
+| 1 | _to be filled from run \<link\>_ | | |
+| 2 | _to be filled from run \<link\>_ | | |
+| 3 | _to be filled from run \<link\>_ | | |
+
+### Startup (NFR-4)
+
+Target: under 5 s with reachable issuers.
+
+| | |
+|---|---|
+| Median of 10 starts | _to be filled from run \<link\>_ |
+| Slowest start | _to be filled from run \<link\>_ |
+| All 10 starts | _to be filled from run \<link\>_ |
+| Longest gap between two readiness polls | _to be filled from run \<link\>_ |
+
+### Audit chain after the load (TST-4, AUD-8)
+
+| | |
+|---|---|
+| Requests k6 sent through the gateway, all runs, warm-up included | _to be filled from run \<link\>_ |
+| Decision entries in the chain | _to be filled from run \<link\>_ |
+| `gravenward verify` | _to be filled from run \<link\>_ |
+
+## Method
+
+The workflow `.github/workflows/load-test.yml` runs `scripts/load-test.sh` in one job. The script sets up the stack once, measures startup, then does every run, one after the other, and writes `results.json` and `summary.md`; the job prints `summary.md` to its job summary and uploads everything as an artifact. `scripts/load-test.py` does the sampling, the start timing and the arithmetic; `tests/load/records.js` is the k6 script.
+
+### The stack
+
+The Compose stack of `deploy/compose` (the gateway image built from the root `Dockerfile`, LegacyRecords as the upstream, Keycloak with the demo realm, the OpenTelemetry Collector, and LegacyPermits, which the load does not use), as the Compose project `gravenward-load`, with the changes of `tests/load/compose.load.yaml`:
+
+- The gateway container is limited to 2 CPUs and 4 GiB, as `docker run --cpus=2 --memory=4g` (NFR-1's 2 vCPU / 4 GB). The script reads the limits back with `docker inspect` and fails the run if they are not applied.
+- `GRAVENWARD_AUDIT_ROTATE_MB` and `GRAVENWARD_ANCHOR_INTERVAL_S` are section 8's defaults (AUD-7, ANC-1) instead of the demo's small values, and `OTEL_METRIC_EXPORT_INTERVAL` is the OpenTelemetry SDK's default.
+- The collector's debug exporter prints at verbosity `basic` instead of `detailed`. The gateway still exports every span, metric, log record and anchor over OTLP.
+
+k6 and LegacyRecords run in containers of their own, with no limits, on the same host and the same Compose network as the gateway.
+
+### The request
+
+`GET /api/records/R-2001` with `Authorization: Bearer <token>`, where the token is a client-credentials token of the demo realm's `records-reader` client (scope `records.read`, audience `permits-gateway`). Through the gateway it is an allowed, authenticated request that takes every step: the token checks, the policy decision (route `records-rest`, rule `read-records`), the decision entry written before the request is forwarded, the forward to LegacyRecords and the completion entry. A request counts as an error unless the answer is a 200 whose body holds record `R-2001`; a timeout (10 s) or a refused connection is an error too.
+
+A new token is fetched from Keycloak, the way `scripts/demo.sh` and CI fetch theirs, before each k6 run and reused for the whole run. The script checks the token's client, scope and audience, and that it has at least 150 s left (warm-up, measured minute, k6's graceful stop and a margin). The token is never printed or put on a command line: k6 reads it from a file in a private temporary folder, mounted read-only, and it is not in the artifact.
+
+### Direct and through the gateway
+
+Each run is two k6 runs of the same script with the same settings, first `direct`, then `gateway`. Only the target differs:
+
+- `direct`: `http://legacy-records:8080/api/records/R-2001`, straight at the upstream, from the k6 container on the Compose network.
+- `gateway`: `http://gateway:8080/api/records/R-2001`, through the gateway on the same network, which forwards to the same LegacyRecords container.
+
+So the two runs differ by the gateway alone: the same client, the same upstream, the same network path to it. The added latency is the gateway run's percentile minus the direct run's, for p50, p95 and p99 of the measured minute. Because the two runs are separate, it is called an estimate.
+
+### k6 settings
+
+- Executor `constant-arrival-rate` at 200 requests per second, as two scenarios one after the other: `warmup` for 30 s, then `measured` for 60 s. Only the measured scenario's requests give the percentiles and the rate reached.
+- Rate reached: the measured scenario's request count divided by 60 s.
+- Errors: requests of either scenario that were not a 200 with the record. Dropped iterations: k6's `dropped_iterations` of either scenario, the requests it could not start on time.
+- A run, direct or gateway, with any error or dropped iteration does not count, and the job fails; it is still listed.
+- Percentiles are k6's `http_req_duration` (sending, waiting and receiving; connection setup is not part of it, and k6 keeps connections open between requests).
+
+### Memory
+
+During every k6 run, a `docker stats --no-stream` reading of the gateway container is started once a second, on a fixed schedule however long each takes. A reading is placed in time by when it came back, against the wall-clock time at which k6's scenarios started (k6's `setup()`). The memory is `docker stats`' memory usage, which leaves out the inactive file cache.
+
+- Peak: the highest reading of the gateway run, warm-up and measured minute together.
+- Mean: the mean of the readings in the last 30 s of the measured minute. The run does not count if fewer than 25 readings fall in those 30 s.
+
+Readings during the direct runs, when the gateway is idle, are in the artifact too.
+
+### Startup
+
+After the stack has started, with every image built or pulled and the gateway ready once, so that Keycloak is up and its keys load: 10 times, the gateway container is stopped with `docker stop` (SIGTERM, a clean stop that ends the chain with `gateway_stop` and releases the owner record), Keycloak's healthcheck is checked, and then `docker start` is timed from just before it is called until the first 200 from `http://127.0.0.1:8081/healthz/ready`. A readiness poll is started every 50 ms, each in a thread of its own so that a slow answer never holds up the next one; the time is when the first 200 came back. The longest gap between the start of two polls is recorded, and the measurement does not count if it is over 100 ms. The median and the slowest of the 10 are reported, with all 10.
+
+### Audit chain
+
+The gateway writes one decision entry for each request on its main port, and during the load test only k6 calls the main port (readiness polls go to the health port and tokens come from Keycloak directly). What is counted:
+
+- Requests sent: k6's `http_reqs` of both scenarios, warm-up included, of every gateway run.
+- Decision entries: the lines of type `decision` in the audit folder, whole lines only.
+
+After each k6 run the script copies the audit folder and counts again: a direct run must add no decision entry and a gateway run exactly as many as k6 sent. At the end the gateway is stopped, the chain must hold exactly as many decision entries as k6 sent through the gateway in all runs, each of them the allowed request (allow, `records-rest`, `read-records`, `GET /api/records/R-2001`), and `gravenward verify --json`, the CLI in the gateway image, must exit 0 with result `ok` on the audit volume. Otherwise the job fails.
+
+## Rerunning on chosen hardware
+
+**On GitHub Actions.** Actions, then `Load test`, then `Run workflow`. The inputs are `runs` (1 to 10, default 3) and `runner`, the label of the runner to run on: `ubuntu-latest` for a GitHub-hosted runner, or the label of a larger runner or a self-hosted runner of your own on the hardware you want to measure. The runner must be Linux with Docker and Compose v2, `curl` and `python3`, and should have more than 2 CPUs, so that k6, LegacyRecords and Keycloak do not take the gateway's 2. The results are in the run's artifact and job summary.
+
+**On a host of your own.** On a Linux host with Docker and Compose v2, `curl` and `python3`, from the repository root:
+
+```sh
+bash scripts/load-test.sh --out load-results
+```
+
+`scripts/load-test.sh --help` lists the options (`--runs`, `--no-build`, `--reset`, `--keep`). It uses the host ports 8080, 8081 and 8180 on 127.0.0.1, and removes its stack and volumes at the end.
+
+Results from other hardware go on this page only with their method, their hardware and where they were recorded.
+
+## k6
+
+The load is generated with [k6](https://github.com/grafana/k6), which is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. It is used only as an outside tool: it runs from its own container image, as a separate program, against the gateway over HTTP. No k6 code is part of Gravenward, linked into it or shipped in its image, and Gravenward's own code stays under its license (Apache 2.0). The k6 script `tests/load/records.js` is Gravenward's own.
+
+The image is pinned by tag and digest in `scripts/load-test.sh`:
+
+```
+docker.io/grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+```
+
+The digest is that of the tag's multi-platform index as Docker Hub's API lists it for `grafana/k6:2.4.0`: <https://hub.docker.com/v2/repositories/grafana/k6/tags/2.4.0> (looked up 2026-12-24). To move to another k6 release, take the new tag's digest from the same API and change it in the script.
