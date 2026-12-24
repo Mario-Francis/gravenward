@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 29, December 2026 |
+| Status | Draft 30, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -211,7 +211,7 @@ An anchor is a short checkpoint (`seq` and `hash`) sent to a separate system. To
 | ID | Requirement | Test |
 |---|---|---|
 | DEP-1 | Bicep template deploying into one resource group: Container Apps environment and gateway app; user-assigned managed identity; Key Vault (for future use, accessed by managed identity); Log Analytics workspace with a workspace-based Application Insights resource, and the OpenTelemetry route to it (the Container Apps managed OpenTelemetry agent or the in-app Azure Monitor exporter; pick one and document which signals reach Log Analytics); Azure Files share mounted as the audit folder, with mount options that let the non-root user write. | Deploys to a clean subscription. |
-| DEP-2 | Single revision mode, minimum and maximum replicas 1, termination grace period 60 s. The docs explain why (AUD-6, AUD-13). | Template check. |
+| DEP-2 | Single revision mode, minimum and maximum replicas 1, termination grace period 60 s. The docs explain why (AUD-6, AUD-13). Because a new revision cannot take the audit lock while the old one holds it, updates stop the running revision first and then start the new one (`deploy/azure/update.sh`): each update has a short outage, and two writers never share one chain. The docs say never to update through the portal or `az containerapp update` alone. | Template check. `update.sh` deactivates the active revision before deploying. |
 | DEP-3 | Secure defaults: HTTPS ingress only, TLS 1.2 minimum, diagnostic logs on, `GRAVENWARD_TRUSTED_PROXIES` set to the environment's ingress range. Documented exceptions: the file share mount uses a storage account key; private endpoints are not included in v1. The template never sets `GRAVENWARD_ALLOW_HTTP_ISSUERS`. | `bicep lint` plus a written checklist. |
 | DEP-4 | A parameter for the older system's URL, including one on a private network. | Example given. |
 | DEP-5 | `controls.json` listing each NIST SP 800-53 Rev. 5 control the gateway helps with: ID, name, `status` (`supports` or `partial`), a plain statement of how, the requirement IDs that implement it, and evidence an auditor can check. List: AC-3 Access Enforcement (supports); AC-6 Least Privilege (supports); AU-2 Event Logging (supports); AU-3 Content of Audit Records (supports); AU-5 Response to Audit Logging Process Failures (supports, AUD-9); AU-8 Time Stamps (partial, host clock); AU-9 Protection of Audit Information (partial); AU-9(3) Cryptographic Protection (partial, unkeyed hash chain); AU-12 Audit Record Generation (supports); IA-2 Identification and Authentication (partial: the identity provider authenticates, the gateway verifies); IA-9 Service Identification and Authentication (partial); SC-7 Boundary Protection (partial); SC-8 Transmission Confidentiality and Integrity (partial: platform TLS; upstream may be plain HTTP); SC-13 Cryptographic Protection (partial; no FIPS 140 validation claimed); SI-4 System Monitoring (partial: supplies data only); SI-10 Information Input Validation (partial, POL-6 and POL-7). | Validates against `schema/controls.schema.json`; every requirement ID exists. |
