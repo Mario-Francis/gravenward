@@ -2,7 +2,7 @@
 
 This page covers the gateway's container image, the local Compose demo, the Azure template, and the jobs that stay with the operator once the gateway runs. Requirement IDs point to [requirements.md](requirements.md), the source of truth.
 
-No image is published yet: signed images in GitHub Container Registry are planned for the release (REL-2). Until then, build the image yourself from the repository.
+Release images are published to GitHub Container Registry, signed, with an attested SBOM (REL-2, REL-3); see [Releases](#releases). You can also build the image yourself from the repository.
 
 ## The container image
 
@@ -71,6 +71,40 @@ All settings are environment variables (OPS-1, section 8). A value that does not
 | `OTEL_SDK_DISABLED` | `false` | `true` turns all export and anchoring off |
 
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT` work as the OpenTelemetry SDK defines them. The per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` and `*_PROTOCOL` variables are not supported. The gateway removes `OTEL_LOG_LEVEL` and the `OTEL_DOTNET_SELF_DIAGNOSTICS_*` variables at startup, with a warning that names them.
+
+## Releases
+
+A tag `vX.Y.Z`, or `vX.Y.Z-<pre-release>` for a pre-release such as a release candidate (`v0.1.0-rc.1`), on a commit of `main` runs `.github/workflows/release.yml`. It publishes `ghcr.io/mario-francis/gravenward:X.Y.Z` for linux/amd64 and linux/arm64 and a GitHub release (a pre-release for a pre-release suffix). `latest`, on the image and on the GitHub release, moves only to a version without a pre-release suffix that is the highest SemVer version among the repository's `v*.*.*` tags without one, so a fix to an older line leaves it where it is. The release notes carry the version's section of `CHANGELOG.md`, headed `## [X.Y.Z] - YYYY-MM-DD` (or `## [X.Y.Z-<pre-release>] - YYYY-MM-DD`), the image digests, the verify commands below and a Repository checks line. The image's build date (OPS-5) is the commit's time, so that a re-run builds the same commit the same way.
+
+Before anything is pushed it requires:
+
+- that section of `CHANGELOG.md`;
+- no open CodeQL alert of `main` whose security severity is high or critical, or whose severity is error for a query with no security severity, and a CodeQL analysis of `main` of the tagged commit, or of a later commit of `main`, for each CodeQL category; when CodeQL has not analysed that commit yet, re-run the release after `codeql.yml` finishes on `main`. Only CodeQL alerts count: the open OpenSSF Scorecard alerts, which are about the repository's settings and practices, are listed by rule in the release notes' Repository checks line and never block a release;
+- Trivy's image scan of each platform as in CI, with a freshly downloaded vulnerability database;
+- an SBOM of each platform that lists the image's Ubuntu packages and the gateway's NuGet packages.
+
+Run by hand from the Actions tab, the workflow is a dry run of those steps that publishes nothing. A dry run can run on any branch: off `main`, and where CodeQL has not analysed the commit, it only warns.
+
+The image index and each platform image are signed with Sigstore cosign keyless signing by that workflow, and each platform's CycloneDX SBOM is attested to its image and attached to the release. To verify, with cosign v3 or later, take the digests and the commit from the release notes, and pin the identity to the release's tag and the signing run to that commit (its full SHA):
+
+```sh
+cosign verify \
+  --certificate-identity https://github.com/Mario-Francis/gravenward/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-sha <full commit SHA> \
+  ghcr.io/mario-francis/gravenward@sha256:<image index digest>
+cosign verify-attestation --type cyclonedx \
+  --certificate-identity https://github.com/Mario-Francis/gravenward/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-sha <full commit SHA> \
+  ghcr.io/mario-francis/gravenward@sha256:<platform image digest>
+```
+
+Deploy the image by digest, as the Azure template requires. The package may be private when first published; the repository owner checks its visibility in the package's settings, and the workflow does not change it. While the package is private, pulling and verifying need a `docker login ghcr.io` with read access to it.
+
+**A release that fails halfway.** The workflow pushes the version tag `:X.Y.Z` before it signs the image. If signing, attesting or verifying fails, `:X.Y.Z` may be in the registry unsigned, with no GitHub release. Such an image must not be used. Re-run the failed jobs: the push finds the same digest under `:X.Y.Z` and goes on, while a different digest under a published version fails, since a version is never overwritten. Or delete that package version in GitHub Container Registry.
+
+**Tags are a repository setting.** The checks above, the one that the tagged commit is on `main` included, run from the workflow file of the tagged commit itself, so they hold only while only maintainers can create, move or delete `v*` tags. The repository owner sets that with a tag ruleset for `refs/tags/v*` that restricts creations, updates and deletions to maintainers (Settings, Rules, Rulesets, New tag ruleset; see GitHub's [Creating rulesets for a repository](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)), and can turn on immutable releases (Settings, Releases, Enable release immutability), which lock a release's tag and assets once it is published ([Immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)).
 
 ## The Compose demo
 

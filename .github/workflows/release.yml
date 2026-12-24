@@ -1,0 +1,608 @@
+name: Release
+
+# T26, REL-2, REL-3, REL-6: a tag vX.Y.Z or vX.Y.Z-<pre-release> on main publishes the gateway image to GitHub
+# Container Registry for linux/amd64 and linux/arm64, signed with cosign keyless signing, with each platform's
+# CycloneDX SBOM attested to it, and creates the GitHub release from the version's CHANGELOG.md section.
+#
+# Run by hand (workflow_dispatch), it is a dry run: it runs every gate and builds, scans and checks the image and its
+# SBOMs exactly as a release does, then stops. Only the publish and release jobs push, sign, attest or release, only
+# they have write permissions, and they run only on a tag push to this repository, so no input or step of a dry run
+# can reach them. A dry run rehearses the newest release section of CHANGELOG.md, or the version given.
+#
+# Jobs, in order, each needing the one before: gates (main ancestry, CHANGELOG section, CodeQL alerts), image
+# (build once to an OCI layout, Trivy on each platform, SBOMs checked), publish (push of that same layout by digest,
+# SBOMs from the registry, sign, attest, verify) and release. A failed gate or check pushes nothing.
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry run: the version to rehearse, without the v (default: the newest section of CHANGELOG.md)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per tag; a release is never cancelled halfway.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # -o pipefail as well as -e.
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/mario-francis/gravenward
+  # A signature's certificate names the workflow file and the tag (@refs/tags/<tag>) of the run that signed it.
+  WORKFLOW_URL: https://github.com/Mario-Francis/gravenward/.github/workflows/release.yml
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  gates:
+    name: Release gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      latest: ${{ steps.version.outputs.latest }}
+      repository-checks: ${{ steps.code-scanning.outputs.repository-checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Every branch, for the main ancestry check.
+          fetch-depth: 0
+
+      - name: Version and its CHANGELOG.md section (REL-6)
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            tag=${GITHUB_REF#refs/tags/}
+            test "refs/tags/$tag" = "$GITHUB_REF" || { echo "::error::$GITHUB_REF is not a tag"; exit 1; }
+            version=${tag#v}
+            commit=$(git rev-parse "refs/tags/$tag^{commit}")
+            test "$commit" = "$GITHUB_SHA" || { echo "::error::$tag is $commit now, not $GITHUB_SHA"; exit 1; }
+          else
+            version=$INPUT_VERSION
+            if [ -z "$version" ]; then
+              version=$(python3 -I scripts/release-notes.py --newest)
+            fi
+            tag=v$version
+          fi
+          # Fails on a version that is not SemVer without build metadata, or that has no section of its own.
+          python3 -I scripts/release-notes.py --version "$version" --output "$RUNNER_TEMP/changes.md"
+          case $version in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          # `latest` moves only forward: a release of an older line (a 1.4.1 after 2.0.0) leaves it where it is.
+          latest=false
+          if [ "$EVENT" = push ] && [ "$prerelease" = false ]; then
+            latest=$(git tag --list 'v*.*.*' | python3 -I scripts/release-notes.py --is-highest "$version")
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release $tag (pre-release: $prerelease, latest: $latest, $EVENT)"
+            cat "$RUNNER_TEMP/changes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The commit is on main
+        # A tag off main fails. A dry run off main only warns, so a branch can rehearse the workflow before it merges.
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            if [ "$EVENT" = push ]; then
+              echo "::error::$GITHUB_SHA is not on main"
+              exit 1
+            fi
+            echo "::warning::Dry run of $GITHUB_SHA, which is not on main; a tag of it would fail here"
+          fi
+
+      - name: No open high or critical code scanning alerts
+        # The open CodeQL alerts of the default branch, all pages. An alert blocks when its security severity is high
+        # or critical; an alert of a query with no security severity (not a security query) blocks when its severity
+        # is error. A security alert's severity says nothing of its security severity, so a medium one never blocks.
+        # Scorecard's alerts (scorecard.yml) are about the repository's practices, such as branch protection or code
+        # review, not about the code, so they are listed in the release notes but never block.
+        # No analysis yet (404) or code scanning that cannot be read fails too: CodeQL (codeql.yml) must have run.
+        id: code-scanning
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Scorecard's alerts alone would hide a CodeQL that never ran, so its analyses of main are checked first.
+          # The alerts are those of main's newest analyses, so each category's newest analysis must be of the tagged
+          # commit or a later commit of main; otherwise a new alert in the tagged code is not counted yet.
+          analyses=$RUNNER_TEMP/codeql-analyses.json
+          gh api -X GET "repos/$GITHUB_REPOSITORY/code-scanning/analyses" -f tool_name=CodeQL \
+            -f ref=refs/heads/main -F per_page=100 > "$analyses" \
+            || { echo '::error::The code scanning analyses could not be read'; exit 1; }
+          test "$(jq length "$analyses")" -gt 0 \
+            || { echo '::error::No CodeQL analysis of main: CodeQL must have run on main'; exit 1; }
+          jq -r 'group_by(.category)[] | max_by(.created_at) | [.commit_sha, .created_at, (.category // "")] | @tsv' \
+            "$analyses" > "$RUNNER_TEMP/codeql-newest.tsv"
+          # A dry run (any branch, or a pull request's merge commit) only warns.
+          level=error
+          test "$EVENT" = push || level=warning
+          problem=false
+          while IFS=$'\t' read -r sha created category; do
+            category=${category:-no category}
+            if ! [[ $sha =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$sha^{commit}" 2> /dev/null; then
+              echo "::$level::CodeQL's newest analysis of main ($category, $created) is of $sha, not in this checkout"
+              problem=true
+            elif git merge-base --is-ancestor "$GITHUB_SHA" "$sha"; then
+              echo "CodeQL $category: newest analysis of main is of $sha ($created), which has $GITHUB_SHA"
+            else
+              echo "::$level::CodeQL has not analysed this commit yet; re-run the release after codeql.yml finishes" \
+                "on main ($category: newest analysis of main is of $sha, $created)"
+              problem=true
+            fi
+          done < "$RUNNER_TEMP/codeql-newest.tsv"
+          if [ "$problem" = true ] && [ "$EVENT" = push ]; then
+            exit 1
+          fi
+          alerts=$RUNNER_TEMP/code-scanning-alerts.json
+          echo '[]' > "$alerts"
+          page=1
+          while :; do
+            if ! gh api -X GET "repos/$GITHUB_REPOSITORY/code-scanning/alerts" -f state=open -F per_page=100 \
+              -F page="$page" > "$RUNNER_TEMP/page.json" 2> "$RUNNER_TEMP/page-error.txt"; then
+              cat "$RUNNER_TEMP/page-error.txt"
+              if grep -qF 'HTTP 404' "$RUNNER_TEMP/page-error.txt"; then
+                echo '::error::No code scanning analysis found for the default branch: CodeQL must have run on main'
+              else
+                echo '::error::The code scanning alerts could not be read'
+              fi
+              exit 1
+            fi
+            jq -s 'add' "$alerts" "$RUNNER_TEMP/page.json" > "$alerts.new"
+            mv "$alerts.new" "$alerts"
+            test "$(jq length "$RUNNER_TEMP/page.json")" -eq 100 || break
+            page=$((page + 1))
+          done
+          jq '[.[] | select(.tool.name == "CodeQL") | select((.rule.security_severity_level // "") as $s
+                | $s == "high" or $s == "critical" or ($s == "" and .rule.severity == "error"))]' \
+            "$alerts" > "$RUNNER_TEMP/blocking.json"
+          echo "open alerts: $(jq length "$alerts"), blocking (CodeQL): $(jq length "$RUNNER_TEMP/blocking.json")"
+          jq -r 'group_by(.tool.name)[] | "  \(.[0].tool.name): \(length) open"' "$alerts"
+          # The release notes' line on Scorecard, one line of rule IDs alone: any other rule ID is left out.
+          checks=$(jq -r '[.[] | select(.tool.name == "Scorecard")] as $open
+            | ([$open[] | .rule.id | strings | select(test("\\A[A-Za-z0-9_.-]+\\z"))] | group_by(.)
+              | map(if length > 1 then "\(.[0]) (\(length))" else .[0] end) | join(", ")) as $rules
+            | ($open | length) as $count
+            | if $count == 0 then "Repository checks: no open OpenSSF Scorecard alerts."
+              else "Repository checks: \($count) open OpenSSF Scorecard "
+                + (if $count == 1 then "alert, which does" else "alerts, which do" end) + " not block a release"
+                + (if $rules == "" then "." else ": \($rules)." end) end' "$alerts")
+          echo "$checks"
+          echo "repository-checks=$checks" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "#\(.number) \(.rule.id) (\(.rule.security_severity_level // .rule.severity)) "
+            + "\(.most_recent_instance.location.path // "-"): \(.html_url)"' "$RUNNER_TEMP/blocking.json"
+          test "$(jq length "$RUNNER_TEMP/blocking.json")" -eq 0 \
+            || { echo '::error::Open high or critical code scanning alerts'; exit 1; }
+
+  image:
+    name: Image, scan and SBOM
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.gates.outputs.version }}
+      TAG: ${{ needs.gates.outputs.tag }}
+      REPOSITORY_CHECKS: ${{ needs.gates.outputs.repository-checks }}
+      # Keep in step with ci.yml's image-scan job: aquasec/trivy 0.77.0 on Docker Hub, by the digest of its
+      # multi-platform index.
+      TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+      # anchore/syft v1.58.0 (Apache-2.0) on Docker Hub, by the digest of its multi-platform index.
+      SYFT_IMAGE: anchore/syft:v1.58.0@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+      # The Dockerfile's description label.
+      DESCRIPTION: A gateway with per-operation access rules and a hash-linked audit log
+    outputs:
+      digest: ${{ steps.layouts.outputs.index }}
+      digest-amd64: ${{ steps.layouts.outputs.linux-amd64 }}
+      digest-arm64: ${{ steps.layouts.outputs.linux-arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy ignore entries are valid and within their review-by date
+        run: python3 -I scripts/check-trivyignore.py .trivyignore
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # BuildKit v0.35.2 by the digest of its multi-platform index, not the builder's moving default.
+          driver-opts: |
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Build metadata
+        # OPS-5: the build date that --version and gateway_start report is the commit's time, not the clock's, so that
+        # a re-run builds the same commit the same way. SOURCE_DATE_EPOCH, the same time, sets BuildKit's image
+        # timestamps (https://docs.docker.com/build/ci/github-actions/reproducible-builds/).
+        run: |
+          epoch=$(git log -1 --format=%ct "$GITHUB_SHA")
+          {
+            echo "SOURCE_DATE_EPOCH=$epoch"
+            echo "BUILD_DATE=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        # Built once, to an OCI layout: this job scans it and the publish job pushes the same bytes. The Dockerfile's
+        # build stage runs on the builder's platform and its runtime stages have no RUN, so no emulation is needed.
+        # No provenance or SBOM attestations in the index: the SBOMs are Syft's, attested with cosign. GitHub shows
+        # a multi-platform image's description from the annotations of its index.
+        id: build
+        env:
+          SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            GRAVENWARD_VERSION=${{ env.VERSION }}
+            GRAVENWARD_COMMIT=${{ github.sha }}
+            GRAVENWARD_BUILD_DATE=${{ env.BUILD_DATE }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/Mario-Francis/gravenward
+            index:org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            index:org.opencontainers.image.licenses=Apache-2.0
+            index:org.opencontainers.image.version=${{ env.VERSION }}
+            index:org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          sbom: false
+          outputs: type=oci,dest=${{ runner.temp }}/gateway-image.tar
+
+      - name: One OCI layout per platform
+        id: layouts
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir "$RUNNER_TEMP/oci"
+          tar -xf "$RUNNER_TEMP/gateway-image.tar" -C "$RUNNER_TEMP/oci"
+          python3 -I scripts/oci-platforms.py --digest "$DIGEST" --platform linux/amd64 --platform linux/arm64 \
+            --label org.opencontainers.image.source=https://github.com/Mario-Francis/gravenward \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            "$RUNNER_TEMP/oci" "$RUNNER_TEMP/platforms" > "$RUNNER_TEMP/digests.txt"
+          cat "$RUNNER_TEMP/digests.txt"
+          cat "$RUNNER_TEMP/digests.txt" >> "$GITHUB_OUTPUT"
+
+      # From here to the scan, the steps of ci.yml's image-scan job, which they must stay in step with, except that a
+      # release never restores or saves the vulnerability database cache; the scan runs once for each platform's image.
+      - name: Pull Trivy
+        run: docker pull "$TRIVY_IMAGE"
+
+      - name: Download a fresh vulnerability database
+        # No cache, so that a release is scanned with the newest database and nothing another run saved.
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/trivy-cache:/cache" "$TRIVY_IMAGE" \
+            image --download-db-only --cache-dir /cache --no-progress --disable-telemetry --skip-version-check
+
+      - name: Scan each platform's image (HIGH and CRITICAL fail, fixed or not)
+        run: |
+          code=0
+          for platform in linux/amd64 linux/arm64; do
+            name=${platform//\//-}
+            set +e
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/trivy-cache:/cache" \
+              -v "$RUNNER_TEMP/platforms/$name:/input/image:ro" \
+              -v "$GITHUB_WORKSPACE/.trivyignore:/input/.trivyignore:ro" \
+              "$TRIVY_IMAGE" image --input /input/image --cache-dir /cache --cache-backend memory \
+              --skip-db-update --scanners vuln --severity HIGH,CRITICAL --ignorefile /input/.trivyignore --exit-code 1 \
+              --no-progress --disable-telemetry --skip-version-check > "$RUNNER_TEMP/trivy-$name.txt"
+            platform_code=$?
+            set -e
+            cat "$RUNNER_TEMP/trivy-$name.txt"
+            {
+              echo "### Image scan, $platform (Trivy, HIGH and CRITICAL; T25, NFR-6)"
+              echo '```'
+              cat "$RUNNER_TEMP/trivy-$name.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$platform_code" -ne 0 ]; then
+              code=$platform_code
+            fi
+          done
+          exit "$code"
+
+      - name: SBOM of each platform's image, checked (REL-3)
+        # Syft's CycloneDX JSON of the local layout. The publish job makes the attested SBOMs again from the pushed
+        # image, and checks them the same way.
+        run: |
+          docker pull "$SYFT_IMAGE"
+          mkdir -p "$RUNNER_TEMP/sbom/tmp"
+          for platform in linux/amd64 linux/arm64; do
+            name=${platform//\//-}
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work -e TMPDIR=/work/tmp \
+              -e SYFT_CHECK_FOR_APP_UPDATE=false -v "$RUNNER_TEMP/platforms/$name:/input/image:ro" \
+              -v "$RUNNER_TEMP/sbom:/work" "$SYFT_IMAGE" scan oci-dir:/input/image \
+              --source-name "$IMAGE" --source-version "$VERSION" \
+              -o "cyclonedx-json=/work/gravenward-$VERSION-$name.cdx.json"
+            python3 -I scripts/check-sbom.py --arch "${platform#*/}" \
+              "$RUNNER_TEMP/sbom/gravenward-$VERSION-$name.cdx.json"
+          done
+
+      - name: Release notes
+        env:
+          DIGEST: ${{ steps.layouts.outputs.index }}
+          DIGEST_AMD64: ${{ steps.layouts.outputs.linux-amd64 }}
+          DIGEST_ARM64: ${{ steps.layouts.outputs.linux-arm64 }}
+        run: |
+          case $REPOSITORY_CHECKS in
+            'Repository checks: '*) ;;
+            *) echo '::error::The gates job gave no Repository checks line'; exit 1 ;;
+          esac
+          mkdir "$RUNNER_TEMP/release"
+          notes=$RUNNER_TEMP/release/notes.md
+          identity=$WORKFLOW_URL@refs/tags/$TAG
+          python3 -I scripts/release-notes.py --version "$VERSION" --output "$notes"
+          {
+            echo
+            echo '## Container image'
+            echo
+            echo "\`$IMAGE:$VERSION\`, for linux/amd64 and linux/arm64:"
+            echo
+            echo '| Platform | Image |'
+            echo '|---|---|'
+            echo "| Both (image index) | \`$IMAGE@$DIGEST\` |"
+            echo "| linux/amd64 | \`$IMAGE@$DIGEST_AMD64\` |"
+            echo "| linux/arm64 | \`$IMAGE@$DIGEST_ARM64\` |"
+            echo
+            echo "Each platform's CycloneDX SBOM is attached (\`gravenward-$VERSION-linux-amd64.cdx.json\` and"
+            echo "\`gravenward-$VERSION-linux-arm64.cdx.json\`) and attested to that platform's image."
+            echo
+            echo '## Verify'
+            echo
+            echo 'The image index and each platform image are signed with Sigstore cosign keyless signing by the'
+            echo "release workflow at $TAG, run on commit $GITHUB_SHA. With cosign v3 or later:"
+            echo
+            echo '```sh'
+            echo "cosign verify \\"
+            echo "  --certificate-identity $identity \\"
+            echo "  --certificate-oidc-issuer $ISSUER \\"
+            echo "  --certificate-github-workflow-sha $GITHUB_SHA \\"
+            echo "  $IMAGE@$DIGEST"
+            for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
+              echo "cosign verify-attestation --type cyclonedx \\"
+              echo "  --certificate-identity $identity \\"
+              echo "  --certificate-oidc-issuer $ISSUER \\"
+              echo "  --certificate-github-workflow-sha $GITHUB_SHA \\"
+              echo "  $IMAGE@$digest"
+            done
+            echo '```'
+            echo
+            echo "$REPOSITORY_CHECKS"
+          } >> "$notes"
+          {
+            echo '### Release notes'
+            cat "$notes"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gateway-image
+          path: ${{ runner.temp }}/gateway-image.tar
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # For a look at a dry run's SBOMs; a release attaches the ones made from the pushed image.
+        with:
+          name: sbom-local
+          path: ${{ runner.temp }}/sbom/*.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Dry run ends here
+        if: github.event_name != 'push'
+        run: |
+          echo '**Dry run**: every gate passed; nothing was pushed, signed, attested or released.' \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Push, sign and attest
+    needs: [gates, image]
+    # Never in a dry run.
+    if: github.event_name == 'push' && github.repository == 'Mario-Francis/gravenward'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signing
+    env:
+      VERSION: ${{ needs.gates.outputs.version }}
+      TAG: ${{ needs.gates.outputs.tag }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      DIGEST_AMD64: ${{ needs.image.outputs.digest-amd64 }}
+      DIGEST_ARM64: ${{ needs.image.outputs.digest-arm64 }}
+      SYFT_IMAGE: anchore/syft:v1.58.0@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+    steps:
+      - name: The certificate will name this workflow at this tag
+        # The identity that verification pins exactly, and the release notes give.
+        run: |
+          identity=$WORKFLOW_URL@refs/tags/$TAG
+          test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity" \
+            || { echo "::error::this run is $GITHUB_WORKFLOW_REF, not $identity"; exit 1; }
+          echo "IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gateway-image
+          path: ${{ runner.temp }}/artifact
+
+      - name: The layout is the one the image job scanned
+        run: |
+          mkdir "$RUNNER_TEMP/oci"
+          tar -xf "$RUNNER_TEMP/artifact/gateway-image.tar" -C "$RUNNER_TEMP/oci"
+          python3 -I scripts/oci-platforms.py --digest "$DIGEST" --platform linux/amd64 --platform linux/arm64 \
+            "$RUNNER_TEMP/oci" "$RUNNER_TEMP/platforms" > "$RUNNER_TEMP/digests.txt"
+          printf '%s\n' "index=$DIGEST" "linux-amd64=$DIGEST_AMD64" "linux-arm64=$DIGEST_ARM64" \
+            | diff - "$RUNNER_TEMP/digests.txt"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the image, by the version tag
+        # skopeo (on the runner image) pushes the layout's own manifests and index unchanged, so the pushed digest is
+        # the scanned one; the push fails rather than convert them.
+        # The version tag is pushed before the image is signed: if a later step fails, :$VERSION is in the registry
+        # unsigned, with no GitHub release, and must not be used (docs/deploy.md, Releases). Re-running the failed
+        # jobs finds the same digest here and goes on.
+        run: |
+          if skopeo inspect --raw "docker://$IMAGE:$VERSION" > "$RUNNER_TEMP/existing.json" \
+            2> "$RUNNER_TEMP/existing-error.txt"; then
+            existing=sha256:$(sha256sum < "$RUNNER_TEMP/existing.json" | cut -d ' ' -f 1)
+            test "$existing" = "$DIGEST" \
+              || { echo "::error::$VERSION is already published as $existing; a version is never overwritten"; exit 1; }
+            echo "$IMAGE:$VERSION is already $DIGEST: a re-run, the push below changes nothing"
+          elif grep -qiF 'manifest unknown' "$RUNNER_TEMP/existing-error.txt"; then
+            echo "$IMAGE:$VERSION is not published yet"
+          else
+            # Denied, unauthorized or unreachable: not a sign that the version is free.
+            cat "$RUNNER_TEMP/existing-error.txt"
+            echo "::error::Whether $IMAGE:$VERSION is already published could not be read"
+            exit 1
+          fi
+          skopeo copy --all --preserve-digests --retry-times 3 "oci:$RUNNER_TEMP/oci" "docker://$IMAGE:$VERSION"
+          for reference in "$IMAGE@$DIGEST" "$IMAGE:$VERSION"; do
+            pushed=sha256:$(skopeo inspect --raw "docker://$reference" | sha256sum | cut -d ' ' -f 1)
+            test "$pushed" = "$DIGEST" || { echo "::error::$reference is $pushed, not $DIGEST"; exit 1; }
+          done
+
+      - name: SBOM of each platform's pushed image, checked (REL-3)
+        env:
+          SYFT_REGISTRY_AUTH_AUTHORITY: ghcr.io
+          SYFT_REGISTRY_AUTH_USERNAME: ${{ github.actor }}
+          SYFT_REGISTRY_AUTH_PASSWORD: ${{ github.token }}
+        run: |
+          docker pull "$SYFT_IMAGE"
+          mkdir -p "$RUNNER_TEMP/sbom/tmp"
+          for arch in amd64 arm64; do
+            digest_name=DIGEST_${arch^^}
+            # The credentials go to the container by name, from this step's environment.
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work -e TMPDIR=/work/tmp \
+              -e SYFT_CHECK_FOR_APP_UPDATE=false -e SYFT_REGISTRY_AUTH_AUTHORITY -e SYFT_REGISTRY_AUTH_USERNAME \
+              -e SYFT_REGISTRY_AUTH_PASSWORD -v "$RUNNER_TEMP/sbom:/work" "$SYFT_IMAGE" \
+              scan "registry:$IMAGE@${!digest_name}" --source-version "$VERSION" \
+              -o "cyclonedx-json=/work/gravenward-$VERSION-linux-$arch.cdx.json"
+            python3 -I scripts/check-sbom.py --arch "$arch" "$RUNNER_TEMP/sbom/gravenward-$VERSION-linux-$arch.cdx.json"
+          done
+
+      # cosign-installer v4.1.4 installs cosign v3.1.5, its default.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image index and each platform image (REL-2)
+        run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
+
+      - name: Attest each platform's SBOM (REL-3)
+        run: |
+          sbom=$RUNNER_TEMP/sbom/gravenward-$VERSION
+          cosign attest --yes --type cyclonedx --predicate "$sbom-linux-amd64.cdx.json" "$IMAGE@$DIGEST_AMD64"
+          cosign attest --yes --type cyclonedx --predicate "$sbom-linux-arm64.cdx.json" "$IMAGE@$DIGEST_ARM64"
+
+      - name: Verify the signatures and attestations as a user would
+        # Also bound to this run's commit and trigger, so that a signature made by another run at this tag (of
+        # another commit, had the tag moved) does not pass.
+        run: |
+          for digest in "$DIGEST" "$DIGEST_AMD64" "$DIGEST_ARM64"; do
+            cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+              --certificate-github-workflow-sha "$GITHUB_SHA" --certificate-github-workflow-trigger push \
+              "$IMAGE@$digest" > /dev/null
+            echo "signature verified: $IMAGE@$digest"
+          done
+          for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
+            # The output holds the whole SBOM.
+            cosign verify-attestation --type cyclonedx --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer "$ISSUER" --certificate-github-workflow-sha "$GITHUB_SHA" \
+              --certificate-github-workflow-trigger push "$IMAGE@$digest" > /dev/null
+            echo "SBOM attestation verified: $IMAGE@$digest"
+          done
+
+      - name: Tag latest (the highest version without a pre-release suffix)
+        if: needs.gates.outputs.latest == 'true'
+        run: |
+          skopeo copy --all --preserve-digests --retry-times 3 "docker://$IMAGE@$DIGEST" "docker://$IMAGE:latest"
+          pushed=sha256:$(skopeo inspect --raw "docker://$IMAGE:latest" | sha256sum | cut -d ' ' -f 1)
+          test "$pushed" = "$DIGEST" || { echo "::error::$IMAGE:latest is $pushed, not $DIGEST"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom/*.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: [gates, publish]
+    # Never in a dry run.
+    if: github.event_name == 'push' && github.repository == 'Mario-Francis/gravenward'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/release
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gates.outputs.version }}
+          TAG: ${{ needs.gates.outputs.tag }}
+          PRERELEASE: ${{ needs.gates.outputs.prerelease }}
+          LATEST: ${{ needs.gates.outputs.latest }}
+        run: |
+          if [ "$PRERELEASE" = true ]; then
+            flags=(--prerelease --latest=false)
+          elif [ "$LATEST" = true ]; then
+            flags=(--latest)
+          else
+            flags=(--latest=false)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Gravenward $VERSION" \
+            --notes-file "$RUNNER_TEMP/release/notes.md" "${flags[@]}" \
+            "$RUNNER_TEMP/release/gravenward-$VERSION-linux-amd64.cdx.json" \
+            "$RUNNER_TEMP/release/gravenward-$VERSION-linux-arm64.cdx.json"

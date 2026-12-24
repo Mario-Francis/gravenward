@@ -204,6 +204,8 @@ Every pull request runs `.github/workflows/ci.yml` (the build with warnings as e
 
 The [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/Mario-Francis/gravenward) workflow runs on `main` and weekly (REL-5), and Dependabot (`.github/dependabot.yml`) opens monthly update pull requests for NuGet packages, the Dockerfiles' and Compose file's images, GitHub Actions and the pinned Python packages (REL-7).
 
+A tag `vX.Y.Z` (or `vX.Y.Z-<pre-release>`, such as `v0.1.0-rc.1`) on `main` runs `.github/workflows/release.yml`, which publishes the signed gateway image with attested SBOMs to GitHub Container Registry and creates the GitHub release (REL-2, REL-3, REL-6); [docs/deploy.md](docs/deploy.md#releases) shows how to verify it.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

@@ -367,6 +367,7 @@ jobs:
     # scripts/check-trivyignore.py fails it first on an entry that is malformed or has reached its review-by date. The
     # vulnerability database comes from Trivy's default registries (mirror.gcr.io, then ghcr.io) and is cached for
     # the day, so that most runs download it once at most. The actions of this job are pinned by commit.
+    # release.yml's image job runs the same steps on each platform of a release image (T26): keep the two in step.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
