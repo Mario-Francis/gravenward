@@ -65,7 +65,7 @@ services:
   keycloak:
     # Pinned by tag and digest. The project publishes the same release on quay.io and Docker Hub; this is Docker Hub's.
     # The Keycloak suite's KeycloakFixture.cs uses the same reference; move the two together.
-    image: docker.io/keycloak/keycloak:26.0.7@sha256:4388e2379b7e870a447adbe7b80bd61f5fbf04e925832b19669fda4957f05a81
+    image: docker.io/keycloak/keycloak:26.8.4-0@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     command: ["start-dev", "--import-realm"]
     environment:
       # Demo-only admin login for http://127.0.0.1:8180/admin.
