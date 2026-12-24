@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 23, December 2026 |
+| Status | Draft 24, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -449,6 +449,10 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 | Health listen address | `GRAVENWARD_HEALTH_LISTEN` | `0.0.0.0:8081` |
 | Allow `http://` issuers (demo and tests only) | `GRAVENWARD_ALLOW_HTTP_ISSUERS` | `false` |
 | OTLP endpoint | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (export off) |
+| OTLP protocol | `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` or `http/protobuf`) | `grpc` |
+| Turn all telemetry off | `OTEL_SDK_DISABLED` | `false` |
+
+**Telemetry export (TEL-1 to TEL-4).** One endpoint and protocol carry anchors, traces, metrics and logs. With no `OTEL_EXPORTER_OTLP_ENDPOINT`, or with `OTEL_SDK_DISABLED=true`, nothing is exported: no traces, metrics or logs over OTLP, and no anchors and no `anchor_emitted` entries, with the warning that anchoring is off (section 7.9). There are no per-signal switches in v1, and the per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` and `*_PROTOCOL` variables are not supported; `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT` work as the OpenTelemetry SDK defines them. Operating logs always go to the console as one JSON object per line (TEL-3), and also over OTLP when export is on. Telemetry never holds a request path, query value, token or body (AUD-11): spans and metrics name the route ID, rule ID and SOAP operation only. The audit log's `trace_id` comes only from a valid incoming `traceparent` (section 7.7), so the log is the same whether export is on or off; when the gateway starts the trace itself, the span carries `gravenward.request_id` for matching.
 
 Incoming TLS is handled by the platform ingress in v1.
 
