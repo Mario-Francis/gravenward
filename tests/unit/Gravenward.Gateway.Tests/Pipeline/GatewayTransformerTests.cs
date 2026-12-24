@@ -228,8 +228,8 @@ public sealed class GatewayTransformerTests
         Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
     }
 
-    // RTE-3 (Draft 28): a server may serve the path or method these name instead of the one the gateway checked. The '_'
-    // spellings go too, as IIS maps both to the same server variable.
+    // RTE-3 (Draft 28): a server may serve the path or method these name instead of the one the gateway checked. The
+    // '_' spellings go too, as IIS maps both to the same server variable.
     [Theory]
     [InlineData("X-Original-URL")]
     [InlineData("x-original-url")]
@@ -255,8 +255,8 @@ public sealed class GatewayTransformerTests
         Assert.Equal("kept", Value(proxyRequest, "X-Custom"));
     }
 
-    // RTE-6 (Draft 28): the gateway is the trust boundary for the client IP. X_Forwarded_For is not X-Forwarded-For, so it
-    // is removed rather than read.
+    // RTE-6 (Draft 28): the gateway is the trust boundary for the client IP. X_Forwarded_For is not X-Forwarded-For, so
+    // it is removed rather than read.
     [Theory]
     [InlineData("Forwarded")]
     [InlineData("X-Real-IP")]
@@ -286,7 +286,7 @@ public sealed class GatewayTransformerTests
         Assert.Equal("portal.example.test", Value(proxyRequest, "X-Forwarded-Host"));
     }
 
-    // RTE-6, RTE-19: a trusted peer's X-Forwarded-For is appended to; its X_Forwarded_For is neither read nor passed on.
+    // RTE-6, RTE-19: a trusted peer's X-Forwarded-For is appended to; its X_Forwarded_For is not read or passed on.
     [Fact]
     public async Task UnderscoreForwardedForFromATrustedPeerIsRemovedNotAppended()
     {
@@ -318,7 +318,8 @@ public sealed class GatewayTransformerTests
     public async Task UnderscoreSpellingsOfGravenwardHeadersAreRemoved(string path, string? subject)
     {
         var context = await AllowedContextAsync(path, Signed("user-1", "client-1"));
-        string[] forged = ["X_Gravenward_Subject", "x_gravenward_client", "X-Gravenward_Role", "X_GRAVENWARD-Request-Id"];
+        string[] forged =
+            ["X_Gravenward_Subject", "x_gravenward_client", "X-Gravenward_Role", "X_GRAVENWARD-Request-Id"];
         foreach (var name in forged)
         {
             context.Request.Headers[name] = "admin";
@@ -367,6 +368,38 @@ public sealed class GatewayTransformerTests
         Assert.Equal("caller-chosen", Value(proxyRequest, "X-Request-Id"));
         Assert.Equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Value(proxyRequest, "traceparent"));
         Assert.Equal("application/json", Value(proxyRequest, "Accept"));
+    }
+
+    // RTE-3: System.Uri's canonicalization would decode the escaped unreserved characters.
+    [Theory]
+    [InlineData("/plain/x", "?a=%2e%2e&b=%7E%41%2d%5F%30", "/plain/x?a=%2e%2e&b=%7E%41%2d%5F%30")]
+    [InlineData("/plain/x", "?path=/../admin&q=%2F%3F%26&r=%zz", "/plain/x?path=/../admin&q=%2F%3F%26&r=%zz")]
+    [InlineData("/plain/a b/\u00FC", "?x=1", "/plain/a%20b/%C3%BC?x=1")]
+    [InlineData("/plain/x", "", "/plain/x")]
+    public async Task TheQueryIsForwardedAsSent(string path, string query, string pathAndQuery)
+    {
+        var context = await AllowedContextAsync(path, Signed("user-1", "client-1"));
+        context.Request.QueryString = new QueryString(query);
+
+        var address = (await TransformAsync(context)).RequestUri!;
+
+        Assert.Equal(pathAndQuery, address.PathAndQuery);
+        Assert.Equal("http://upstream.internal:8080" + pathAndQuery, address.AbsoluteUri);
+    }
+
+    // Only what a request line cannot carry is escaped.
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("", "")]
+    [InlineData("?", "?")]
+    [InlineData("?a=b c", "?a=b%20c")]
+    [InlineData("?a=\t\u0001\u007F", "?a=%09%01%7F")]
+    [InlineData("?a=\u00FC\u65E5", "?a=%C3%BC%E6%97%A5")]
+    [InlineData("?a#b", "?a%23b")]
+    [InlineData("?a=\"<>\\^`{|}[]", "?a=\"<>\\^`{|}[]")]
+    public void OnlyWhatARequestLineCannotCarryIsEscaped(string? query, string forwarded)
+    {
+        Assert.Equal(forwarded, GatewayTransformer.ForwardedQuery(query));
     }
 
     [Fact]

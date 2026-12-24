@@ -239,6 +239,7 @@ public sealed class PathBypassTests(SecurityGateway gateway) : IClassFixture<Sec
         Assert.Equal(query, forwarded.Echo.QueryString);
         var rawPath = forwarded.Echo.RawTarget.Split('?')[0];
         Assert.Equal(matchedPath, Uri.UnescapeDataString(rawPath));
+        Assert.Equal(query, forwarded.Echo.RawTarget[rawPath.Length..]);
     }
 
     // The path is matched as decoded once, and case-insensitively (POL-8), so these reach the deny on /admin.

@@ -8,15 +8,21 @@ namespace Gravenward.SecurityTests.Fuzzing;
 /// Seeded fuzzing with no package (TST-6, Should). Each iteration draws from a <see cref="Random"/> seeded from the
 /// run's seed, the property's name and the iteration's number, so one failing input can be made again on its own. The
 /// seed is <see cref="DefaultSeed"/> unless <c>GRAVENWARD_FUZZ_SEED</c> sets another, and
-/// <c>GRAVENWARD_FUZZ_ITERATIONS</c> sets the iterations of every property. A failure names the property, the seed, the
-/// iteration and the input with every character outside printable ASCII escaped, after trying smaller inputs that still
-/// fail when the property offers a way to make them.
+/// <c>GRAVENWARD_FUZZ_ITERATIONS</c> sets the iterations of every property but the one over the wire, whose requests
+/// <c>GRAVENWARD_FUZZ_WIRE_REQUESTS</c> sets, up to <see cref="MaxWireRequests"/>. A failure names the property, the
+/// seed, the iteration and the input with every character outside printable ASCII escaped, after trying smaller inputs
+/// that still fail when the property offers a way to make them.
 /// </summary>
 internal static class Fuzz
 {
     public const int DefaultSeed = 20_261_224;
     public const string SeedVariable = "GRAVENWARD_FUZZ_SEED";
     public const string IterationsVariable = "GRAVENWARD_FUZZ_ITERATIONS";
+    public const string WireRequestsVariable = "GRAVENWARD_FUZZ_WIRE_REQUESTS";
+
+    // Each request is a socket and a decision entry, so a large GRAVENWARD_FUZZ_ITERATIONS for the in-memory
+    // properties does not also mean that many requests through the gateway.
+    public const int MaxWireRequests = 2_000;
 
     private const int _maxShrinkSteps = 500;
 
@@ -24,6 +30,16 @@ internal static class Fuzz
 
     public static int Iterations(int defaultIterations) =>
         ReadPositive(IterationsVariable, allowZero: false) ?? defaultIterations;
+
+    /// <summary>The requests of the property over the wire.</summary>
+    public static int WireRequests(int defaultRequests)
+    {
+        var requests = ReadPositive(WireRequestsVariable, allowZero: false) ?? defaultRequests;
+        return requests <= MaxWireRequests
+            ? requests
+            : throw new InvalidOperationException(
+                $"{WireRequestsVariable} is {requests}; at most {MaxWireRequests} requests are sent.");
+    }
 
     public static Task CheckAsync<T>(
         string property,

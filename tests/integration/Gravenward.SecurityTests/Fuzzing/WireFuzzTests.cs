@@ -8,7 +8,8 @@ namespace Gravenward.SecurityTests.Fuzzing;
 
 // TST-6 (Should): a few hundred random raw targets through the real gateway on Kestrel. No answer is a 5xx; every
 // request the older system received has a path that passes POL-7 and equals the path the decision entry recorded as
-// matched (RTE-3); and only an answer of the gateway's own carries a request ID, Kestrel's bare 400 none.
+// matched, and the query as sent (RTE-3); and only an answer of the gateway's own carries a request ID, Kestrel's bare
+// 400 none.
 public sealed class WireFuzzTests(SecurityGateway gateway) : IClassFixture<SecurityGateway>
 {
     private const string _property = "wire-targets";
@@ -23,7 +24,7 @@ public sealed class WireFuzzTests(SecurityGateway gateway) : IClassFixture<Secur
     {
         var token = gateway.Token();
         var sent = new List<(int Iteration, byte[] Target, string? RequestId, int Status)>();
-        for (var iteration = 0; iteration < Fuzz.Iterations(300); iteration++)
+        for (var iteration = 0; iteration < Fuzz.WireRequests(300); iteration++)
         {
             var random = Fuzz.RandomFor(_property, iteration);
             var target = PathInputs.RawPath(random, random.Next(4) == 0 ? "/api/short" : "/api/records");
@@ -83,6 +84,7 @@ public sealed class WireFuzzTests(SecurityGateway gateway) : IClassFixture<Secur
                     var shortNames = Text(decision, "route_id") == "short-names";
                     Assert.True(PathCheck.IsAllowed(upstream!.Path, shortNames), "the forwarded path fails POL-7");
                     Assert.Equal(Text(decision, "path"), upstream.Path);
+                    Assert.Equal(Query(Encoding.Latin1.GetString(request.Target)), Query(upstream.RawTarget));
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -90,6 +92,14 @@ public sealed class WireFuzzTests(SecurityGateway gateway) : IClassFixture<Secur
                 throw Fuzz.Failure(_property, request.Iteration, Describe(request.Target), smallestInput: null, ex);
             }
         }
+    }
+
+    // The query with its '?', or empty. A forwarded target holds only printable ASCII, which the gateway passes on as
+    // it is.
+    private static string Query(string target)
+    {
+        var start = target.IndexOf('?', StringComparison.Ordinal);
+        return start < 0 ? string.Empty : target[start..];
     }
 
     // Each byte as a Latin-1 character, so a raw byte above 0x7F shows as \u00XX.

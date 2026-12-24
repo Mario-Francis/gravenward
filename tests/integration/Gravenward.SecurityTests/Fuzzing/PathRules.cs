@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -68,6 +69,89 @@ internal static partial class PathRules
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// RawTargetCheck's rule written again: the path of the target (origin form, or what follows the authority in
+    /// absolute form) up to the first <c>?</c> or <c>#</c>, split at <c>/</c>; rejected when a segment, decoded once as
+    /// strict UTF-8, fails to decode or is <c>.</c> or <c>..</c>, and when there is no path to check.
+    /// </summary>
+    public static bool IsRawTargetRejected(string target)
+    {
+        if (target.Length == 0)
+        {
+            return false;
+        }
+
+        string path;
+        if (target[0] == '/')
+        {
+            path = target;
+        }
+        else if (target.IndexOf("://", StringComparison.Ordinal) is var schemeEnd and > 0)
+        {
+            var afterScheme = target[(schemeEnd + 3)..];
+            var authority = afterScheme.TakeWhile(c => c is not ('/' or '?' or '#')).Count();
+            path = authority < afterScheme.Length && afterScheme[authority] == '/'
+                ? afterScheme[authority..]
+                : string.Empty;
+        }
+        else
+        {
+            return true;
+        }
+
+        path = path.Split('?', '#')[0];
+        return path.Split('/').Any(segment => DecodeOnce(segment) is null or "." or "..");
+    }
+
+    // Each %XX becomes its byte and every other character its UTF-8 bytes; null when an escape is short or not hex, a
+    // character is a lone surrogate, or the bytes are not UTF-8. A segment with no '%' is taken as it is.
+    private static string? DecodeOnce(string segment)
+    {
+        if (!segment.Contains('%', StringComparison.Ordinal))
+        {
+            return segment;
+        }
+
+        var bytes = new List<byte>();
+        var buffer = new byte[4];
+        for (var i = 0; i < segment.Length;)
+        {
+            if (segment[i] == '%')
+            {
+                if (i + 3 > segment.Length
+                    || !byte.TryParse(
+                        segment.AsSpan(i + 1, 2),
+                        NumberStyles.AllowHexSpecifier,
+                        CultureInfo.InvariantCulture,
+                        out var value))
+                {
+                    return null;
+                }
+
+                bytes.Add(value);
+                i += 3;
+                continue;
+            }
+
+            if (Rune.DecodeFromUtf16(segment.AsSpan(i), out var rune, out var used) != OperationStatus.Done)
+            {
+                return null;
+            }
+
+            bytes.AddRange(buffer.AsSpan(0, rune.EncodeToUtf8(buffer)));
+            i += used;
+        }
+
+        try
+        {
+            return _strictUtf8.GetString(bytes.ToArray());
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
     [GeneratedRegex("~[0-9]", RegexOptions.CultureInvariant)]

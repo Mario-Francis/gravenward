@@ -28,11 +28,20 @@ internal static class RawHttp
 {
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(15);
 
-    /// <summary>Sends <paramref name="request"/> as is and reads one response with a <c>Content-Length</c> body.</summary>
-    public static Task<RawResponse> SendAsync(int port, string request, CancellationToken cancellationToken) =>
-        SendAsync(port, Encoding.ASCII.GetBytes(request), cancellationToken);
+    // Encoding.ASCII would send '?' for any other character; a request that is not ASCII goes as bytes.
+    private static readonly Encoding _ascii =
+        Encoding.GetEncoding("us-ascii", EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
 
-    /// <summary>As above, for a request with bytes that are not ASCII, such as a raw UTF-8 or control byte in the target.</summary>
+    /// <summary>
+    /// Sends <paramref name="request"/> as is and reads one response with a <c>Content-Length</c> body. Throws
+    /// <see cref="EncoderFallbackException"/> when the request is not ASCII.
+    /// </summary>
+    public static Task<RawResponse> SendAsync(int port, string request, CancellationToken cancellationToken) =>
+        SendAsync(port, _ascii.GetBytes(request), cancellationToken);
+
+    /// <summary>
+    /// As above, for a request with bytes that are not ASCII, such as a raw UTF-8 or control byte in the target.
+    /// </summary>
     public static async Task<RawResponse> SendAsync(int port, byte[] request, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

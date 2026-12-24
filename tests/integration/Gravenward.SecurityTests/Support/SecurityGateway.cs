@@ -209,21 +209,23 @@ public abstract class SecurityGatewayBase : IAsyncLifetime
 
     /// <summary>
     /// <paramref name="request"/> is refused by Kestrel itself, before the gateway sees it: a bare 400 with no request
-    /// ID and no RTE-11 body, and no decision entry, as AUD-1 counts decisions only and there was none. A deny made
-    /// after it shows that: the one writer keeps entries in order, so once that deny's entry is in, any entry of this
-    /// request would be too. Nothing reaches the older system.
+    /// ID and no RTE-11 body, and no decision entry, as AUD-1 counts decisions only and there was none. A control deny
+    /// is sent, and its entry awaited, before and after it: the one writer keeps entries in order, so once the first is
+    /// in, so is every earlier request's, and once the second is in, any entry of this request would be too. The only
+    /// decision entry added in between is the second control's. Nothing reaches the older system.
     /// </summary>
     internal async Task KestrelRefusedAsync(byte[] request)
     {
+        await DeniedAsync(RawRequest.Get("/api/records/admin", Token()), 403, "explicit_deny");
         var upstreamBefore = Upstream.Requests;
-        var decisionsBefore = DecisionCount();
+        var decisionsBefore = DecisionRequestIds();
         var response = await SendAsync(request);
 
         Assert.Equal(400, response.StatusCode);
         Assert.Null(response.Header("X-Request-Id"));
         Assert.Empty(response.Body);
-        await DeniedAsync(RawRequest.Get("/api/records/admin", Token()), 403, "explicit_deny");
-        Assert.Equal(decisionsBefore + 1, DecisionCount());
+        var control = await DeniedAsync(RawRequest.Get("/api/records/admin", Token()), 403, "explicit_deny");
+        Assert.Equal(control, Assert.Single(DecisionRequestIds().Except(decisionsBefore, StringComparer.Ordinal)));
         Assert.Equal(upstreamBefore, Upstream.Requests);
     }
 
@@ -243,7 +245,10 @@ public abstract class SecurityGatewayBase : IAsyncLifetime
         return entry;
     }
 
-    private int DecisionCount() => AuditLog.Read(Gateway.AuditDirectory).Count(AuditLog.IsDecision);
+    private string[] DecisionRequestIds() =>
+        [.. AuditLog.Read(Gateway.AuditDirectory).Where(AuditLog.IsDecision).Select(RequestId)];
+
+    private static string RequestId(JsonObject entry) => Text(entry, "request_id");
 
     private async Task AssertNotForwardedAsync(string requestId, string reason, int upstreamRequestsBefore)
     {

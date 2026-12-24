@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Net.Http.Headers;
+using System.Text;
 using Gravenward.Core.Decisions;
 using Gravenward.Gateway.Pipeline;
 using Microsoft.Net.Http.Headers;
@@ -55,6 +57,13 @@ internal sealed class GatewayTransformer : HttpTransformer
             .. ForwardedHeaders.ClientIpHeaders,
         ]);
 
+    // RTE-3: what a query can carry on the request line as it is: printable ASCII but '#', which starts a fragment.
+    private static readonly SearchValues<char> _querySendable = SearchValues.Create(
+        Enumerable.Range('!', '~' - '!' + 1).Select(code => (char)code).Where(c => c != '#').ToArray());
+
+    // The address is used as given: the query is not decoded, and the path is the one YARP encoded.
+    private static readonly UriCreationOptions _asGiven = new() { DangerousDisablePathAndQueryCanonicalization = true };
+
     // Headers that HttpClient keeps on the content rather than on the request.
     private static readonly FrozenSet<string> _contentHeaders = FrozenSet.Create<string>(
         StringComparer.OrdinalIgnoreCase,
@@ -91,6 +100,7 @@ internal sealed class GatewayTransformer : HttpTransformer
             throw new InvalidOperationException("Only allowed requests are forwarded.");
         }
 
+        proxyRequest.RequestUri = DestinationAddress(destinationPrefix, httpContext.Request);
         Apply(httpContext.Request, proxyRequest, gatewayRequest, route.ForwardToken, caller);
         proxyRequest.Options.Set(GatewayRequest.OptionsKey, gatewayRequest);
     }
@@ -136,8 +146,8 @@ internal sealed class GatewayTransformer : HttpTransformer
             headers.Authorization = null;
         }
 
-        // RTE-3, RTE-5, RTE-6, RTE-19. X-Forwarded-For, -Proto and -Host go too, and are set again below; only their hyphen
-        // spellings are read from a trusted peer, so X_Forwarded_For and the like are removed and never passed on.
+        // RTE-3, RTE-5, RTE-6, RTE-19. X-Forwarded-For, -Proto and -Host go too, and are set again below; only their
+        // hyphen spellings are read from a trusted peer, so X_Forwarded_For and the like are removed, not passed on.
         foreach (var name in AlwaysRemovedNames(proxyRequest))
         {
             Remove(proxyRequest, name);
@@ -159,6 +169,55 @@ internal sealed class GatewayTransformer : HttpTransformer
         AddIfPresent(headers, ForwardedHeaders.ForHeader, forwarded.For);
         AddIfPresent(headers, ForwardedHeaders.ProtoHeader, forwarded.Proto);
         AddIfPresent(headers, ForwardedHeaders.HostHeader, forwarded.Host);
+    }
+
+    /// <summary>
+    /// RTE-3: the older system's address for <paramref name="request"/>, with the path that was matched and the query
+    /// as the caller sent it. YARP's own address is a <see cref="Uri"/> built with canonicalization, which decodes
+    /// escaped unreserved characters (<c>%2E</c>, <c>%41</c>, <c>%7E</c> and the like) in the query, so
+    /// <c>?a=%2e%2e</c> would arrive as <c>?a=..</c>. The path is still YARP's encoding of the decoded path; POL-7 has
+    /// rejected every dot segment, so canonicalization never changes it.
+    /// </summary>
+    internal static Uri DestinationAddress(string destinationPrefix, HttpRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var pathOnly = RequestUtilities.MakeDestinationAddress(destinationPrefix, request.Path, QueryString.Empty);
+        var query = ForwardedQuery(request.QueryString.Value);
+        return query.Length == 0 ? pathOnly : new Uri(pathOnly.AbsoluteUri + query, in _asGiven);
+    }
+
+    /// <summary>
+    /// The query as the caller sent it, <c>?</c> included. Only what a request line cannot carry is escaped, as UTF-8:
+    /// control characters, space, non-ASCII and <c>#</c>. A <c>%</c> is never decoded or escaped.
+    /// </summary>
+    internal static string ForwardedQuery(string? query)
+    {
+        if (string.IsNullOrEmpty(query) || !query.AsSpan().ContainsAnyExcept(_querySendable))
+        {
+            return query ?? string.Empty;
+        }
+
+        var builder = new StringBuilder(query.Length + 16);
+        var rest = query.AsSpan();
+        while (!rest.IsEmpty)
+        {
+            var unsendable = rest.IndexOfAnyExcept(_querySendable);
+            if (unsendable < 0)
+            {
+                builder.Append(rest);
+                break;
+            }
+
+            builder.Append(rest[..unsendable]);
+            rest = rest[unsendable..];
+            var sendable = rest.IndexOfAny(_querySendable);
+            var run = sendable < 0 ? rest : rest[..sendable];
+            builder.Append(Uri.EscapeDataString(run));
+            rest = rest[run.Length..];
+        }
+
+        return builder.ToString();
     }
 
     private static List<string> AlwaysRemovedNames(HttpRequestMessage proxyRequest)

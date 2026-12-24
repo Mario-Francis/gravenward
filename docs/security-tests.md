@@ -4,7 +4,9 @@ Every TST-6 case has a stable ID, listed below with the tests that cover it. The
 column, then the other cases of its text; cases added later (Draft 28's underscore, override, client IP and lookalike
 cases) get the next free number, so no ID ever changes meaning. The catalogue in code is
 `tests/integration/Gravenward.SecurityTests/SecurityCases.cs`; `CatalogueTests` fails when a case has no test, a test
-names an unknown ID, or a case or one of its tests is missing from this page.
+names an unknown ID, a case or one of its tests is missing from this page, a row's requirement or case differs from the
+catalogue, a row lists a test that is not tagged with its ID, or the Compose smoke table below differs from the tags in
+`SecuritySmokeTests.cs`.
 
 ## How the tests work
 
@@ -84,7 +86,7 @@ The requirement's paths `/a/...` and `/admin...` are sent under the route's pref
 | P7-19 | POL-7 | A bare : | `PathBypassTests.BareColonIsRejected` |
 | P7-20 | POL-7 | The % left by an encoded slash (%2F) | `PathBypassTests.PercentLeftByAnEncodedSlashIsRejected` |
 | P7-21 | POL-7, RTE-3 | The path forwarded is the path that was matched | `PathBypassTests.ForwardedPathIsTheMatchedPath`<br>`PathBypassTests.EncodedOrRecasedPlainPathIsTheDeniedPath` |
-| P7-22 | POL-7 (Draft 28) | Lookalikes `/a／..／admin` and `/admin．`, and `＼` and `∕` (U+FF0F, U+FF0E, U+FF3C, U+2215) | `PathBypassTests.LookalikeCharacterIsRejected`<br>`RawTargetTests.RawLookalikeIsRefusedByKestrel` |
+| P7-22 | POL-7 (Draft 28) | Lookalikes `/a／..／admin`, `/admin．`, `＼` and `∕` (U+FF0F, U+FF0E, U+FF3C, U+2215) | `PathBypassTests.LookalikeCharacterIsRejected`<br>`RawTargetTests.RawLookalikeIsRefusedByKestrel` |
 | P6-01 | POL-6 | SOAPAction GetPermit, Body DeletePermit (SOAP 1.1): soap_action_mismatch | `SoapBypassTests.SoapActionNamingAnotherOperationIsMismatch` |
 | P6-02 | POL-6 | Content-Type action GetPermit, Body DeletePermit (SOAP 1.2): soap_action_mismatch | `SoapBypassTests.ContentTypeActionNamingAnotherOperationIsMismatch` |
 | P6-03 | POL-6 | SOAPAction and Content-Type action both present, one wrong: soap_action_mismatch | `SoapBypassTests.SoapActionAndContentTypeActionMustBothMatch` |
@@ -138,7 +140,9 @@ used as DER SubjectPublicKeyInfo. The tests carry the same `SecurityCase` traits
 The fuzz tests are in `tests/integration/Gravenward.SecurityTests/Fuzzing`, with no fuzzing package: seeded generators
 in plain xunit tests, with iteration counts chosen to keep them within a budget of about 20 seconds in CI. Each iteration's input comes from a `Random` seeded from the
 run's seed, the property's name and the iteration's number. The seed is fixed (20261224) unless
-`GRAVENWARD_FUZZ_SEED` sets another; `GRAVENWARD_FUZZ_ITERATIONS` sets the iterations of every property. A failure
+`GRAVENWARD_FUZZ_SEED` sets another; `GRAVENWARD_FUZZ_ITERATIONS` sets the iterations of every property but
+`WireFuzzTests`, whose requests through the gateway `GRAVENWARD_FUZZ_WIRE_REQUESTS` sets (300 by default, at most
+2000). A failure
 names the property, the seed and the iteration, and shows the input with every character outside printable ASCII
 escaped; for `PathCheck` and `RawTargetCheck` it also shows the smallest failing input it found by removing
 characters.
@@ -146,9 +150,9 @@ characters.
 | Test | Invariants |
 |---|---|
 | `PathFuzzTests.PathCheckAgreesWithTheRequirement` | `PathCheck` never throws and answers the same twice; it agrees with `PathRules`, POL-7 written again from the requirement (Draft 28's lookalikes included), with and without `allow_tilde_digit`; with it the allowed paths are a superset that differs only by 8.3 short names. |
-| `PathFuzzTests.RawTargetCheckFindsEveryDotSegment` | `RawTargetCheck` never throws and answers the same twice; a target without `%` is rejected exactly when a segment of its path is `.` or `..`. |
+| `PathFuzzTests.RawTargetCheckFindsEveryDotSegment` | `RawTargetCheck` never throws and answers the same twice; a target without `%` is rejected exactly when a segment of its path is `.` or `..`; every target agrees with `PathRules.IsRawTargetRejected`, which decodes each segment that holds a `%` once as strict UTF-8 and rejects exactly when a decode fails, a decoded segment is `.` or `..`, or there is no path to check. |
 | `PathFuzzTests.DecisionEngineRejectsAtThePathStepExactlyWhenTheCheckDoes` | The decision engine gives `path_rejected` exactly when a route matched and the path check (with that route's `allow_tilde_digit`) or the raw target check rejected the path; never `internal_error`; the same decision twice. |
-| `WireFuzzTests.ForwardedPathsPassThePathCheckAndAreTheMatchedPaths` | A few hundred random raw targets through the gateway: no 5xx; every request the upstream got has a path that passes POL-7 and equals the path its decision entry recorded; only the gateway's own answers carry a request ID. |
+| `WireFuzzTests.ForwardedPathsPassThePathCheckAndAreTheMatchedPaths` | A few hundred random raw targets through the gateway: no 5xx; every request the upstream got has a path that passes POL-7 and equals the path its decision entry recorded, and the query as sent; only the gateway's own answers carry a request ID. |
 | `SoapFuzzTests.ReaderKeepsItsInvariantsOnNearlyValidRequests` | No exception but cancellation; at most limit + 1 bytes read (a counting stream); the same answer twice; Ok only with a non-empty NCName operation, the Body's one child, that every non-empty action (`SOAPAction`, Content-Type `action`, `wsa:Action`) agrees with, and a body within the limit. |
 | `SoapFuzzTests.StyleDoesNotChangeTheResult` | Other prefixes, default namespaces, whitespace and comments between elements change neither the outcome nor the operation. |
 | `SoapFuzzTests.AnyDoctypeIsInvalidXml` | Once the checks before the body pass, any DOCTYPE gives `invalid_xml`, or `body_too_large` over the limit. |

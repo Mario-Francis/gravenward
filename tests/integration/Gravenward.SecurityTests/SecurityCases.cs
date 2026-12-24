@@ -60,7 +60,10 @@ public static class SecurityCases
         new("P7-19", "POL-7", "A bare :"),
         new("P7-20", "POL-7", "The % left by an encoded slash (%2F)"),
         new("P7-21", "POL-7, RTE-3", "The path forwarded is the path that was matched"),
-        new("P7-22", "POL-7 (Draft 28)", "Lookalikes /a\uFF0F..\uFF0Fadmin, /admin\uFF0E, \uFF3C and \u2215"),
+        new(
+            "P7-22",
+            "POL-7 (Draft 28)",
+            "Lookalikes /a\uFF0F..\uFF0Fadmin, /admin\uFF0E, \uFF3C and \u2215 (U+FF0F, U+FF0E, U+FF3C, U+2215)"),
 
         // SOAP: POL-6's test column, with the other cases of its text where they belong.
         new("P6-01", "POL-6", "SOAPAction GetPermit, Body DeletePermit (SOAP 1.1): soap_action_mismatch"),

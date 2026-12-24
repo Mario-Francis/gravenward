@@ -32,7 +32,8 @@ public sealed class SecuritySmokeTests
         await AssertAllowedAsync(stack, real);
     }
 
-    // The attacker's HMAC secret is the realm's own published signing key, as DER SubjectPublicKeyInfo.
+    // The attacker's HMAC secret is the realm's own published key that signed the real token, as DER
+    // SubjectPublicKeyInfo.
     [Fact]
     [SecurityCase("TOK-2")]
     public async Task RealTokenSignedHs256WithTheJwksKeyIsUnsupportedAlgorithm()
@@ -40,7 +41,8 @@ public sealed class SecuritySmokeTests
         var stack = await ComposeStack.RequireAsync();
         var cancellationToken = TestContext.Current.CancellationToken;
         var real = await Realm.ClientTokenAsync(stack, Realm.ReaderClient, cancellationToken);
-        var (kid, publicKey) = await SigningKeyAsync(stack, cancellationToken);
+        var kid = KeyId(real);
+        var publicKey = await SigningKeyAsync(stack, kid, cancellationToken);
         var signingInput = Encode($$"""{"alg":"HS256","typ":"JWT","kid":"{{kid}}"}""") + "." + real.Split('.')[1];
         var signature = HMACSHA256.HashData(publicKey, Encoding.ASCII.GetBytes(signingInput));
         var forged = signingInput + "." + Base64Url(signature);
@@ -162,9 +164,18 @@ public sealed class SecuritySmokeTests
         await GatewayErrors.AssertAsync(response, status, reason, cancellationToken);
     }
 
-    // The realm's RS256 signing key from its JWKS, as Keycloak publishes it to anyone.
-    private static async Task<(string Kid, byte[] SubjectPublicKeyInfo)> SigningKeyAsync(
-        ComposeStack stack, CancellationToken cancellationToken)
+    // The kid in the header of a token the realm signed.
+    private static string KeyId(string token)
+    {
+        using var header = JsonDocument.Parse(FromBase64Url(token.Split('.')[0]));
+        return header.RootElement.GetProperty("kid").GetString()
+            ?? throw new InvalidOperationException("The realm's token has no kid.");
+    }
+
+    // The realm's RSA key with that kid from its JWKS, as Keycloak publishes it to anyone; the realm may publish
+    // others (an encryption key, a key being rotated in or out).
+    private static async Task<byte[]> SigningKeyAsync(
+        ComposeStack stack, string kid, CancellationToken cancellationToken)
     {
         using var client = ComposeStack.Client(stack.Keycloak);
         await using var stream = await client.GetStreamAsync(
@@ -173,7 +184,8 @@ public sealed class SecuritySmokeTests
         foreach (var key in jwks.RootElement.GetProperty("keys").EnumerateArray())
         {
             if (key.GetProperty("kty").GetString() != "RSA"
-                || (key.TryGetProperty("use", out var use) && use.GetString() != "sig"))
+                || !key.TryGetProperty("kid", out var keyId)
+                || keyId.GetString() != kid)
             {
                 continue;
             }
@@ -183,10 +195,10 @@ public sealed class SecuritySmokeTests
                 Modulus = FromBase64Url(key.GetProperty("n").GetString()!),
                 Exponent = FromBase64Url(key.GetProperty("e").GetString()!),
             });
-            return (key.GetProperty("kid").GetString()!, rsa.ExportSubjectPublicKeyInfo());
+            return rsa.ExportSubjectPublicKeyInfo();
         }
 
-        throw new InvalidOperationException("The realm's JWKS has no RSA signing key.");
+        throw new InvalidOperationException($"The realm's JWKS has no RSA key with the token's kid '{kid}'.");
     }
 
     private static string Encode(string json) => Base64Url(Encoding.UTF8.GetBytes(json));

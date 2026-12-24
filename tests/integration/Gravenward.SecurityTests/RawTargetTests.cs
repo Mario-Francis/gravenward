@@ -37,7 +37,8 @@ public sealed class RawTargetTests(SecurityGateway gateway) : IClassFixture<Secu
         await gateway.AliasRejectedAsync(_admin + encoded, _admin);
     }
 
-    // Kestrel ends the request line at a NUL byte and refuses %00 when it decodes the path.
+    // Kestrel refuses a NUL in either form itself: the raw target becomes a string that may hold no NUL, and so does
+    // the path after %00 is decoded.
     [Fact]
     [SecurityCase("P7-15")]
     public async Task RawNullIsRefusedByKestrel()

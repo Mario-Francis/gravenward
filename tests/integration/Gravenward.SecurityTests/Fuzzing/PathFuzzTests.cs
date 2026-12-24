@@ -63,8 +63,8 @@ public sealed class PathFuzzTests
             Fuzz.ShrinkText);
     }
 
-    // Nothing throws, the answer is the same twice, and a target with no '%' is rejected exactly when a segment of
-    // its path is '.' or '..'.
+    // Nothing throws, the answer is the same twice, a target with no '%' is rejected exactly when a segment of its path
+    // is '.' or '..', and every target agrees with PathRules' restatement of the rule, which decodes each segment once.
     [Fact]
     public async Task RawTargetCheckFindsEveryDotSegment()
     {
@@ -87,6 +87,8 @@ public sealed class PathFuzzTests
                     var path = target.Split('?', '#')[0];
                     Assert.Equal(path.Split('/').Any(segment => segment is "." or ".."), rejected);
                 }
+
+                Assert.Equal(PathRules.IsRawTargetRejected(target), rejected);
             },
             Fuzz.ShrinkText);
     }

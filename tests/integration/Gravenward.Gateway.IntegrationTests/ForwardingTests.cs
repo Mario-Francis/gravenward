@@ -84,6 +84,27 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         }
     }
 
+    // RTE-3: the same query string. Sent raw, because HttpClient decodes %2E, %41 and the other escaped unreserved
+    // characters in a query, as YARP's own address for the older system did before T20.
+    [Fact]
+    public async Task QueryReachesTheOlderSystemAsSent()
+    {
+        const string query = "?path=/../admin&a=%2e%2e&b=%7E%41%2d%5F%30&c=%2F%3F%26%23&d=%zz&e=a+b";
+        var request =
+            $"GET /api/records/echo/q{query} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("/api/records/echo/q", echo.Path);
+        Assert.Equal(query, echo.QueryString);
+        Assert.Equal("/api/records/echo/q" + query, echo.RawTarget);
+    }
+
     // RTE-3 (Draft 10): each listed header the caller sends is absent at the echo. Sent raw, because HttpClient will not
     // send several of them. Upgrade is left out, as RTE-16 refuses it before forwarding; so is Transfer-Encoding, as a
     // chunked caller body goes on chunked by the gateway's own hop. The unit tests remove both from a forwarded request.
@@ -258,7 +279,8 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             + "X-Custom: kept\r\n"
             + "Connection: close\r\n\r\n";
 
-        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
         var echo = Echo.Parse(response);
 
         Assert.Equal("kept", echo.Header("X-Custom"));
@@ -291,14 +313,16 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
             + "X-Custom: kept\r\n"
             + "Connection: close\r\n\r\n";
 
-        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
         var echo = Echo.Parse(response);
 
         Assert.Equal("kept", echo.Header("X-Custom"));
         foreach (var name in _overrideHeaders)
         {
             Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system");
-            Assert.False(echo.Headers.ContainsKey(name.Replace('-', '_')), name.Replace('-', '_') + " reached the older system");
+            var underscored = name.Replace('-', '_');
+            Assert.False(echo.Headers.ContainsKey(underscored), underscored + " reached the older system");
         }
     }
 

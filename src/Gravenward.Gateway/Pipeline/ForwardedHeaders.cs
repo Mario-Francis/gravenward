@@ -15,7 +15,9 @@ internal static class ForwardedHeaders
     public const string ProtoHeader = "X-Forwarded-Proto";
     public const string HostHeader = "X-Forwarded-Host";
 
-    /// <summary>Every name starting with this, with <c>_</c> read as <c>-</c>, is removed before the three are set.</summary>
+    /// <summary>
+    /// Every name starting with this, with <c>_</c> read as <c>-</c>, is removed before the three are set.
+    /// </summary>
     public const string Prefix = "X-Forwarded-";
 
     /// <summary>RFC 7239. Always removed, never sent.</summary>
