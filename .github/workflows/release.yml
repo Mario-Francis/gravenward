@@ -112,13 +112,21 @@ jobs:
           fi
 
       - name: No open high or critical code scanning alerts
-        # The open alerts of the default branch, all pages. An alert blocks when its security severity is high or
-        # critical; an alert of a query with no security severity (not a security query) blocks when its severity is
-        # error. A security alert's severity says nothing of its security severity, so a medium one never blocks.
+        # The open CodeQL alerts of the default branch, all pages. An alert blocks when its security severity is high
+        # or critical; an alert of a query with no security severity (not a security query) blocks when its severity
+        # is error. A security alert's severity says nothing of its security severity, so a medium one never blocks.
+        # Scorecard's alerts (scorecard.yml) are about the repository's practices, such as branch protection or code
+        # review, not about the code, so they are listed but never block.
         # No analysis yet (404) or code scanning that cannot be read fails too: CodeQL (codeql.yml) must have run.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Scorecard's alerts alone would hide a CodeQL that never ran, so its analyses of main are checked first.
+          analyses=$(gh api -X GET "repos/$GITHUB_REPOSITORY/code-scanning/analyses" -f tool_name=CodeQL \
+            -f ref=refs/heads/main -F per_page=1 --jq length) \
+            || { echo '::error::The code scanning analyses could not be read'; exit 1; }
+          test "$analyses" -gt 0 \
+            || { echo '::error::No CodeQL analysis of main: CodeQL must have run on main'; exit 1; }
           alerts=$RUNNER_TEMP/code-scanning-alerts.json
           echo '[]' > "$alerts"
           page=1
@@ -138,10 +146,11 @@ jobs:
             test "$(jq length "$RUNNER_TEMP/page.json")" -eq 100 || break
             page=$((page + 1))
           done
-          jq '[.[] | select((.rule.security_severity_level // "") as $s
+          jq '[.[] | select(.tool.name == "CodeQL") | select((.rule.security_severity_level // "") as $s
                 | $s == "high" or $s == "critical" or ($s == "" and .rule.severity == "error"))]' \
             "$alerts" > "$RUNNER_TEMP/blocking.json"
-          echo "open alerts: $(jq length "$alerts"), blocking: $(jq length "$RUNNER_TEMP/blocking.json")"
+          echo "open alerts: $(jq length "$alerts"), blocking (CodeQL): $(jq length "$RUNNER_TEMP/blocking.json")"
+          jq -r 'group_by(.tool.name)[] | "  \(.[0].tool.name): \(length) open"' "$alerts"
           jq -r '.[] | "#\(.number) \(.rule.id) (\(.rule.security_severity_level // .rule.severity)) "
             + "\(.most_recent_instance.location.path // "-"): \(.html_url)"' "$RUNNER_TEMP/blocking.json"
           test "$(jq length "$RUNNER_TEMP/blocking.json")" -eq 0 \
