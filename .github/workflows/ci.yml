@@ -55,7 +55,7 @@ jobs:
             --require-hashes --only-binary :all: -r scripts/requirements-controls.txt
           "$venv/bin/python" -I scripts/check-controls-schema.py
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -611,7 +611,7 @@ jobs:
         # Waits for the certs service to finish and Keycloak to be healthy before it starts the gateway.
         run: docker compose -f "$COMPOSE_FILE_PATH" up -d --build
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -822,7 +822,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
