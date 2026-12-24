@@ -16,6 +16,19 @@
     <None Include="..\..\..\schema\policy.v1.json" Link="TestData/policy.v1.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
+    <!--
+      T22: ControlsMappingTests checks the control mapping against the requirements and the README, and the schema's
+      $schema, $id and closed objects; CI validates the mapping against the schema with Python jsonschema. The files
+      its evidence names are read from the repository itself, found by Gravenward.slnx above the output folder.
+    -->
+    <None Include="..\..\..\controls\controls.json" Link="TestData/controls.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\controls\README.md" Link="TestData/controls-README.md" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\schema\controls.schema.json"
+          Link="TestData/controls.schema.json"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\docs\requirements.md" Link="TestData/requirements.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

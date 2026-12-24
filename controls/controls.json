@@ -1,0 +1,318 @@
+{
+  "schema_version": 1,
+  "framework": "NIST SP 800-53 Rev. 5",
+  "statement": "This mapping is meant to help an institution with its own assessment. Using Gravenward does not by itself make a system compliant with NIST SP 800-53 or any other framework.",
+  "controls": [
+    {
+      "id": "AC-3",
+      "name": "Access Enforcement",
+      "status": "supports",
+      "how": "Every request is checked against the policy file's per-operation rules before it reaches the older system: anything no rule allows is denied, a matching deny rule always wins, and an internal error in the decision ends in a deny.",
+      "requirements": [
+        "POL-1",
+        "POL-2",
+        "POL-3",
+        "POL-4",
+        "POL-5",
+        "POL-9",
+        "RTE-2",
+        "IDN-1",
+        "NFR-2"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Core.Tests/Decisions/RuleEvaluationTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Decisions/ExamplePolicyTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Decisions/FaultInjectionTests.cs",
+        "gravenward policy test --policy samples/policies/example.yaml --host permits.example.local --method POST --path /PermitService.asmx --soap-operation DeletePermit --issuer keycloak --role VendorSupport --expect deny",
+        ".github/workflows/ci.yml (step \"Policy test on the sample policy\")"
+      ]
+    },
+    {
+      "id": "AC-6",
+      "name": "Least Privilege",
+      "status": "supports",
+      "how": "Rules grant operations one at a time (a method and path, or a SOAP operation) to the roles, scopes, client IDs or issuers they name, and everything else is denied, so each caller can be given only the operations it needs. The caller's token is not passed to the older system unless a route sets `forward_token: true`, and never on a public rule. Choosing those grants is up to the institution.",
+      "requirements": [
+        "POL-2",
+        "POL-4",
+        "POL-5",
+        "POL-6",
+        "RTE-4"
+      ],
+      "evidence": [
+        "samples/policies/example.yaml",
+        "tests/unit/Gravenward.Core.Tests/Decisions/RuleEvaluationTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Decisions/ExamplePolicyTests.cs",
+        "tests/integration/Gravenward.Gateway.IntegrationTests/ForwardingTests.cs",
+        "gravenward policy test --policy samples/policies/example.yaml --host permits.example.local --method POST --path /PermitService.asmx --soap-operation DeletePermit --issuer keycloak --role VendorSupport --expect deny"
+      ]
+    },
+    {
+      "id": "AU-2",
+      "name": "Event Logging",
+      "status": "supports",
+      "how": "The gateway logs one entry for every access decision, allowed or denied, one for every forwarded request when it completes, and its own events (chain start, start, stop, recovery, file rotation, anchors emitted, denies dropped); denies dropped under load are counted in an entry, not lost silently. Bodies, query string values, tokens, cookies and passwords are never logged.",
+      "requirements": [
+        "AUD-1",
+        "AUD-5",
+        "AUD-11",
+        "IDN-8"
+      ],
+      "evidence": [
+        "tests/integration/Gravenward.Gateway.IntegrationTests/RequestAuditTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Auditing/PipelineAuditTests.cs",
+        "tests/unit/Gravenward.Audit.Tests/Writing/AuditDenyDropTests.cs",
+        "docs/audit-format.md"
+      ]
+    },
+    {
+      "id": "AU-3",
+      "name": "Content of Audit Records",
+      "status": "supports",
+      "how": "Each entry records what was asked (route, method, path without the query string, operation), when (a UTC timestamp), where (the gateway instance and route), the source IP address, the caller (issuer, subject, client, roles and scopes), the outcome with its reason and deciding rule, the gateway's own request ID and the hash of the policy file in force.",
+      "requirements": [
+        "AUD-1",
+        "AUD-6",
+        "AUD-11",
+        "AUD-14",
+        "RTE-6",
+        "RTE-10"
+      ],
+      "evidence": [
+        "docs/requirements.md#72-fields",
+        "tests/unit/Gravenward.Gateway.Tests/Auditing/AuditEntriesTests.cs",
+        "tests/integration/Gravenward.Gateway.IntegrationTests/RequestAuditTests.cs"
+      ]
+    },
+    {
+      "id": "AU-5",
+      "name": "Response to Audit Logging Process Failures",
+      "status": "supports",
+      "how": "The gateway fails closed: when the audit writer cannot write (disk full, permission error, full queue), allowed requests get 503 audit_unavailable and are not forwarded, the gateway reports not ready, and a metric counts the write failures. There is no setting to fail open.",
+      "requirements": [
+        "AUD-9",
+        "OPS-2",
+        "NFR-2",
+        "TEL-2"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Audit.Tests/Writing/AuditFaultTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Auditing/PipelineAuditTests.cs",
+        "tests/integration/Gravenward.Gateway.IntegrationTests/ErrorShapeTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Telemetry/AuditTelemetryTests.cs",
+        ".github/workflows/ci.yml (step \"Image runs read-only as the app user (NFR-5)\")"
+      ]
+    },
+    {
+      "id": "AU-8",
+      "name": "Time Stamps",
+      "status": "partial",
+      "how": "Every entry has a UTC timestamp in milliseconds from the host clock. The gateway does not sync or check that clock, so the institution must keep host time synced; the verify tool only warns when timestamps go backwards.",
+      "requirements": [
+        "AUD-14"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Audit.Tests/Writing/AuditWriterStartTests.cs",
+        "tests/unit/Gravenward.Cli.Tests/Verify/VerifyWarningTests.cs"
+      ]
+    },
+    {
+      "id": "AU-9",
+      "name": "Protection of Audit Information",
+      "status": "partial",
+      "how": "The log is append-only, hash-linked JSON Lines that only one gateway at a time may write, the verify tool checks it without changing it, and anchors in a separate monitoring system reveal a log that was cut short, replaced or rewritten up to the last anchor. Missing: who may read or change the audit folder, and how long files are kept, are up to the operator, and someone who can write the log can edit entries written after the last anchor without detection.",
+      "requirements": [
+        "AUD-2",
+        "AUD-3",
+        "AUD-13",
+        "VER-1",
+        "VER-2",
+        "VER-3",
+        "VER-5",
+        "ANC-1",
+        "ANC-7"
+      ],
+      "evidence": [
+        "gravenward verify <audit-folder> --anchors anchors.jsonl",
+        "deploy/azure/README.md#exporting-anchors-for-gravenward-verify-ver-3",
+        "scripts/tamper-test.sh",
+        ".github/workflows/ci.yml (step \"Tamper test (TST-5)\")",
+        "tests/unit/Gravenward.Cli.Tests/Verify/VerifyChainTests.cs",
+        "tests/unit/Gravenward.Cli.Tests/Verify/VerifyAnchorTests.cs",
+        "tests/unit/Gravenward.Audit.Tests/Writing/AuditLockTests.cs",
+        "docs/requirements.md#102-what-it-does-not-protect-against-stated-plainly-in-the-docs"
+      ]
+    },
+    {
+      "id": "AU-9(3)",
+      "name": "Cryptographic Protection",
+      "status": "partial",
+      "how": "Each entry's SHA-256 hash covers the hash of the entry before it, so a changed, deleted or reordered entry breaks the chain. The chain is unkeyed: anyone who can write the log can recompute every later hash, which only anchors catch, and only up to the last anchor; anchors are not signed either.",
+      "requirements": [
+        "AUD-3",
+        "AUD-4",
+        "VER-2",
+        "VER-3",
+        "ANC-6",
+        "ANC-7"
+      ],
+      "evidence": [
+        "docs/audit-format.md#hash-chain",
+        "tests/unit/Gravenward.Audit.Tests/EntryHashTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Anchoring/AnchorVerifyTests.cs",
+        "scripts/tamper-test.sh"
+      ]
+    },
+    {
+      "id": "AU-12",
+      "name": "Audit Record Generation",
+      "status": "supports",
+      "how": "The gateway itself writes the audit records for every request on its main port and for its own events, through one writer fed by a queue, so entries are never interleaved or out of order.",
+      "requirements": [
+        "AUD-1",
+        "AUD-2",
+        "AUD-8"
+      ],
+      "evidence": [
+        "tests/integration/Gravenward.Gateway.IntegrationTests/RequestAuditTests.cs",
+        "tests/unit/Gravenward.Audit.Tests/Writing/AuditWriterAppendTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Auditing/PipelineAuditTests.cs"
+      ]
+    },
+    {
+      "id": "IA-2",
+      "name": "Identification and Authentication",
+      "status": "partial",
+      "how": "The identity provider authenticates users and apps; the gateway verifies the bearer token on every request not covered by a public rule (signature against the issuer's published keys, issuer, audience, expiry and algorithm) and reads the caller's identity from its claims. How people sign in, including any multifactor authentication, is set in the identity provider, and requests allowed by a public rule carry no identity and are logged as anonymous.",
+      "requirements": [
+        "IDN-1",
+        "IDN-2",
+        "IDN-3",
+        "IDN-4",
+        "IDN-5",
+        "IDN-6",
+        "IDN-7",
+        "IDN-10",
+        "IDN-11"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Gateway.Tests/Tokens/TokenValidationOrderTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Tokens/ClaimMappingTests.cs",
+        "tests/integration/Gravenward.SecurityTests/TokenAttackTests.cs",
+        "tests/integration/Gravenward.Gateway.KeycloakTests/KeycloakTokenTests.cs",
+        "docs/security-tests.md#cases"
+      ]
+    },
+    {
+      "id": "IA-9",
+      "name": "Service Identification and Authentication",
+      "status": "partial",
+      "how": "Apps that call with client-credentials tokens are identified by their client ID, which a rule can require, issuer authorities must use HTTPS (except in demos and tests), and the gateway checks the older system's HTTPS certificate, against a route's own CA file when one is set. Missing: there is no mutual TLS, the gateway presents no credential of its own to the older system, and a route may reach the older system over plain HTTP.",
+      "requirements": [
+        "IDN-6",
+        "IDN-12",
+        "POL-5",
+        "RTE-7"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Gateway.Tests/Tokens/ClaimMappingTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Tokens/HttpIssuerTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Decisions/RuleEvaluationTests.cs",
+        "tests/integration/Gravenward.Gateway.IntegrationTests/UpstreamTlsTests.cs"
+      ]
+    },
+    {
+      "id": "SC-7",
+      "name": "Boundary Protection",
+      "status": "partial",
+      "how": "The gateway is a checked entry point in front of the older system: requests that match no route, upgrades and CONNECT are refused, identity and forwarding headers sent by callers are removed or replaced, and the health endpoints are on a separate port that routes cannot reach. Missing: the network rules that make the gateway the only way to the older system are the institution's, incoming TLS is the platform's, and the gateway has no rate limiting of its own and does not protect against denial-of-service attacks (section 10.2).",
+      "requirements": [
+        "RTE-1",
+        "RTE-2",
+        "RTE-3",
+        "RTE-5",
+        "RTE-6",
+        "RTE-16",
+        "OPS-2",
+        "DEP-3"
+      ],
+      "evidence": [
+        "tests/integration/Gravenward.SecurityTests/HeaderSpoofingTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Pipeline/UpgradeRequestsTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Health/HealthPortTests.cs",
+        "docs/azure-secure-defaults.md",
+        "docs/requirements.md#102-what-it-does-not-protect-against-stated-plainly-in-the-docs"
+      ]
+    },
+    {
+      "id": "SC-8",
+      "name": "Transmission Confidentiality and Integrity",
+      "status": "partial",
+      "how": "Incoming TLS is the platform's: the gateway does not terminate TLS itself in v1, and the Azure template allows HTTPS ingress only, where the platform's minimum is TLS 1.2. To the older system the gateway uses HTTPS with certificate checks that cannot be turned off, but a route may use plain HTTP instead.",
+      "requirements": [
+        "RTE-7",
+        "DEP-3"
+      ],
+      "evidence": [
+        "tests/integration/Gravenward.Gateway.IntegrationTests/UpstreamTlsTests.cs",
+        "docs/azure-secure-defaults.md#gateway-app-gatewaybicep-microsoftappcontainerapps",
+        "deploy/azure/modules/gateway.bicep"
+      ]
+    },
+    {
+      "id": "SC-13",
+      "name": "Cryptographic Protection",
+      "status": "partial",
+      "how": "The audit chain uses SHA-256, and tokens are accepted only with asymmetric signatures (RS256, RS384, RS512, PS256, ES256, ES384), never none or HMAC. The cryptography comes from the .NET runtime and the operating system, and no FIPS 140 validation is claimed.",
+      "requirements": [
+        "AUD-3",
+        "IDN-4",
+        "RTE-7"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Audit.Tests/EntryHashTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Tokens/TokenValidationOrderTests.cs",
+        "src/Gravenward.Gateway/Tokens/TokenAlgorithms.cs"
+      ]
+    },
+    {
+      "id": "SI-4",
+      "name": "System Monitoring",
+      "status": "partial",
+      "how": "The gateway supplies data for monitoring: OpenTelemetry traces, metrics (requests by route, decision and reason, audit write failures, audit queue length, free disk space, anchor export and key refresh failures) and logs over OTLP, JSON console logs, the audit log and its anchors. It does not analyse that data or raise alerts; the institution's monitoring system must.",
+      "requirements": [
+        "TEL-1",
+        "TEL-2",
+        "TEL-3",
+        "ANC-3",
+        "AUD-1"
+      ],
+      "evidence": [
+        "tests/unit/Gravenward.Gateway.Tests/Telemetry/PipelineTelemetryTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Telemetry/AuditTelemetryTests.cs",
+        "tests/unit/Gravenward.Gateway.Tests/Logging/JsonLogLineTests.cs",
+        "tests/integration/Gravenward.Gateway.CollectorTests/CollectorExportTests.cs",
+        "deploy/azure/README.md#opentelemetry-route-dep-1-anc-3"
+      ]
+    },
+    {
+      "id": "SI-10",
+      "name": "Information Input Validation",
+      "status": "partial",
+      "how": "Before any rule applies, the gateway rejects paths with traversal, encoding tricks or Windows aliases (POL-7) and, on SOAP routes, checks the envelope with a safe XML reader and requires the operation named in the headers to match the one in the body (POL-6); it also limits body size. It checks no other content: bodies are passed on as sent, so the older system must still validate its own input.",
+      "requirements": [
+        "POL-6",
+        "POL-7",
+        "RTE-9"
+      ],
+      "evidence": [
+        "tests/integration/Gravenward.SecurityTests/PathBypassTests.cs",
+        "tests/integration/Gravenward.SecurityTests/SoapBypassTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Paths/PathCheckTests.cs",
+        "tests/unit/Gravenward.Core.Tests/Soap/SoapXmlLimitsTests.cs",
+        "tests/integration/Gravenward.Gateway.IntegrationTests/BodyLimitTests.cs",
+        "docs/security-tests.md#cases"
+      ]
+    }
+  ]
+}

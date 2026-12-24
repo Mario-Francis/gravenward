@@ -34,6 +34,26 @@ jobs:
         # "${array[@]}" under set -u, for one, it cannot see either.
         run: python3 -I scripts/check-bash32.py scripts/*.sh deploy/azure/*.sh
 
+      - uses: actions/setup-python@v7
+        # T22: a Python of its own for the control mapping's schema check, left off PATH so that the other steps keep
+        # the runner's python3.
+        id: controls-python
+        with:
+          python-version: '3.13'
+          update-environment: false
+
+      - name: Control mapping matches its schema
+        # T22: Python jsonschema in Draft 2020-12 mode, pinned with hashes, checks controls/controls.json against
+        # schema/controls.schema.json; the C# tests check what a schema cannot.
+        env:
+          CONTROLS_PYTHON: ${{ steps.controls-python.outputs.python-path }}
+        run: |
+          venv=$RUNNER_TEMP/controls-venv
+          "$CONTROLS_PYTHON" -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: -r scripts/requirements-controls.txt
+          "$venv/bin/python" -I scripts/check-controls-schema.py
+
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'

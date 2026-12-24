@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Mario-Francis/gravenward/schema/controls.schema.json",
+  "title": "Gravenward NIST SP 800-53 control mapping, schema version 1",
+  "description": "The shape of controls/controls.json (docs/requirements.md DEP-5 and DEP-6). CI validates the file against this schema with Python jsonschema (scripts/check-controls-schema.py). The tests in Gravenward.Core.Tests check what a schema cannot: that the controls are exactly DEP-5's list in its order, that every requirement ID is a row of docs/requirements.md, that every file named in evidence exists and every test file named holds tests, and the DEP-6 wording of the statement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "framework",
+    "statement",
+    "controls"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Version of this file's format. Must be 1."
+    },
+    "framework": {
+      "type": "string",
+      "const": "NIST SP 800-53 Rev. 5",
+      "description": "The control catalogue the mapping refers to."
+    },
+    "statement": {
+      "type": "string",
+      "minLength": 1,
+      "description": "DEP-6: the mapping helps an institution with its own assessment, and using the gateway does not by itself make a system compliant."
+    },
+    "controls": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Each control the gateway helps with, in the order DEP-5 lists them.",
+      "items": {
+        "$ref": "#/$defs/control"
+      }
+    }
+  },
+  "$defs": {
+    "control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "status",
+        "how",
+        "requirements",
+        "evidence"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}-[0-9]+(\\([0-9]+\\))?$",
+          "description": "The control ID, for example AC-3, or a control enhancement such as AU-9(3)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The control's name, as DEP-5 gives it."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "supports",
+            "partial"
+          ],
+          "description": "supports: the gateway does what the control asks of it. partial: it does part, and how says what is missing."
+        },
+        "how": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A plain statement of how the gateway helps with the control and, when partial, what it leaves out."
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "IDs of the docs/requirements.md rows that implement the control.",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z]+-[0-9]+$"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "What an auditor can check: a file in this repository (a test, script or document, with an optional #heading, or for a test file #<method> to name one test), a gravenward command, or a CI step written as .github/workflows/ci.yml (step \"<name>\").",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
