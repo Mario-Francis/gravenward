@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text;
+using Gravenward.Audit.Writing;
+using Gravenward.Gateway.Anchoring;
 using Gravenward.Gateway.Telemetry;
 using Gravenward.Gateway.Tests.Support;
 using Microsoft.Extensions.Logging;
@@ -42,13 +44,13 @@ public sealed class TelemetryExportTests
     }
 
     [Theory]
-    [InlineData(OtlpSignal.Traces, "http://collector:4318/v1/traces")]
-    [InlineData(OtlpSignal.Metrics, "http://collector:4318/v1/metrics")]
-    [InlineData(OtlpSignal.Logs, "http://collector:4318/v1/logs")]
-    public void HttpProtobufAddsEachSignalsPath(OtlpSignal signal, string expected)
+    [InlineData(nameof(OtlpSignal.Traces), "http://collector:4318/v1/traces")]
+    [InlineData(nameof(OtlpSignal.Metrics), "http://collector:4318/v1/metrics")]
+    [InlineData(nameof(OtlpSignal.Logs), "http://collector:4318/v1/logs")]
+    public void HttpProtobufAddsEachSignalsPath(string signal, string expected)
     {
         var options = OtlpEndpoints.Options(
-            new Uri("http://collector:4318"), OtlpExportProtocol.HttpProtobuf, signal);
+            new Uri("http://collector:4318"), OtlpExportProtocol.HttpProtobuf, Enum.Parse<OtlpSignal>(signal));
 
         Assert.Equal(OtlpExportProtocol.HttpProtobuf, options.Protocol);
         Assert.Equal(new Uri(expected), options.Endpoint);
@@ -56,12 +58,13 @@ public sealed class TelemetryExportTests
 
     // Section 8: the default protocol is gRPC, set explicitly, with the endpoint as it is.
     [Theory]
-    [InlineData(OtlpSignal.Traces)]
-    [InlineData(OtlpSignal.Metrics)]
-    [InlineData(OtlpSignal.Logs)]
-    public void GrpcIsTheDefaultAndTakesTheEndpointAsItIs(OtlpSignal signal)
+    [InlineData(nameof(OtlpSignal.Traces))]
+    [InlineData(nameof(OtlpSignal.Metrics))]
+    [InlineData(nameof(OtlpSignal.Logs))]
+    public void GrpcIsTheDefaultAndTakesTheEndpointAsItIs(string signal)
     {
-        var options = OtlpEndpoints.Options(new Uri("http://collector:4317"), protocol: null, signal);
+        var options = OtlpEndpoints.Options(
+            new Uri("http://collector:4317"), protocol: null, Enum.Parse<OtlpSignal>(signal));
 
         Assert.Equal(OtlpExportProtocol.Grpc, options.Protocol);
         Assert.Equal(new Uri("http://collector:4317"), options.Endpoint);
@@ -109,6 +112,50 @@ public sealed class TelemetryExportTests
         Assert.All(received, request => Assert.Equal("POST", request.Method));
     }
 
+    // The traces, metrics, operating logs and anchors of one process name the same service instance.
+    [Fact]
+    public async Task EverySignalAndTheAnchorsCarryTheSameServiceInstanceId()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var collector = await FakeOtlpCollector.StartAsync(cancellationToken);
+        using var anchorMeter = new Meter(AnchorMetrics.MeterName);
+        var export = TelemetryExport.Create(Settings(collector.Endpoint, protocol: OtlpExportProtocol.HttpProtobuf));
+        var anchors = AnchorExport.CreateOtlp(
+            collector.Endpoint, OtlpExportProtocol.HttpProtobuf, new AnchorMetrics(anchorMeter));
+        try
+        {
+            using (GatewayTelemetry.ActivitySource.StartActivity("GET api", ActivityKind.Server))
+            {
+            }
+
+            using var meter = new Meter(GatewayTelemetry.Name);
+            new GatewayMetrics(meter).RecordRequest("api", "allow", "allowed", TimeSpan.FromMilliseconds(3));
+            export.LoggerProvider!.CreateLogger("Gravenward.Gateway.Tests").Log(
+                LogLevel.Information, new EventId(1, "test_record"), "a test record", null, static (state, _) => state);
+            Assert.True(anchors.Emit(new AuditSyncPoint("instance-1", 1, new string('a', 64), "2026-12-24T00:00:00Z")));
+
+            Assert.True(anchors.Shutdown(TimeSpan.FromSeconds(5)), "the anchors' flush did not end in time");
+            Assert.True(await export.ShutdownAsync(TimeSpan.FromSeconds(5)), "the flush did not end in time");
+        }
+        finally
+        {
+            anchors.Dispose();
+            export.Dispose();
+        }
+
+        var received = collector.Received;
+        var id = Encoding.UTF8.GetBytes(TelemetryExport.ServiceInstanceId);
+        Assert.Contains(received, request => request.Path == "/v1/traces");
+        Assert.Contains(received, request => request.Path == "/v1/metrics");
+        Assert.Contains(received, request => request.Path == "/v1/logs" && Holds(request, "test_record"));
+        Assert.Contains(received, request => request.Path == "/v1/logs" && Holds(request, AnchorExport.EventName));
+        Assert.All(received, request =>
+        {
+            Assert.True(Holds(request, "service.instance.id"), $"{request.Path} has no service.instance.id");
+            Assert.True(request.Body.Span.IndexOf(id) >= 0, $"{request.Path} names another service instance");
+        });
+    }
+
     [Fact]
     public void ExceptionKeepsOnlyItsType()
     {
@@ -127,6 +174,9 @@ public sealed class TelemetryExportTests
         Assert.Null(exception);
         Assert.Equal("System.IO.IOException", type);
     }
+
+    private static bool Holds(OtlpRequest request, string text) =>
+        request.Body.Span.IndexOf(Encoding.UTF8.GetBytes(text)) >= 0;
 
     private static string? TypeOf(LogRecord record) =>
         record.Attributes?

@@ -7,7 +7,9 @@ namespace Gravenward.Gateway.Telemetry;
 /// TEL-2 metrics observed from the audit writer: the queue length, the dropped deny entries (section 7.7) and the free
 /// disk space of the audit folder. The free space is read every <see cref="DiskInterval"/> on a timer of its own, off
 /// the request path, once the writer's start has ended, and the last value is what the metric reports. While it cannot
-/// be read the metric has no value, and the first failure of a streak is logged as a warning.
+/// be read the metric has no value, and the first failure of a streak is logged as a warning. The read is a system call
+/// that can hang, on a network file system that stops answering for instance, so it runs on a thread of its own and is
+/// given up after <see cref="DefaultDiskReadTimeout"/>: neither the loop nor the host's stop ever waits for it (DEP-2).
 /// </summary>
 internal sealed partial class AuditTelemetry : BackgroundService
 {
@@ -16,6 +18,8 @@ internal sealed partial class AuditTelemetry : BackgroundService
     public const string DeniesDroppedName = "gravenward.audit.denies_dropped";
 
     public static readonly TimeSpan DiskInterval = TimeSpan.FromSeconds(30);
+
+    public static readonly TimeSpan DefaultDiskReadTimeout = TimeSpan.FromSeconds(5);
 
     // _diskAvailable when no value has been read, or the last read failed.
     private const long _unknown = -1;
@@ -26,6 +30,10 @@ internal sealed partial class AuditTelemetry : BackgroundService
     private readonly Func<string, long> _readAvailable;
     private long _diskAvailable = _unknown;
     private bool _failureLogged;
+
+    // A read that has not ended. The next refresh waits for it again rather than starting another, so a hung file
+    // system holds one thread at most.
+    private Task<long>? _pendingRead;
 
     public AuditTelemetry(GatewayMetrics metrics, AuditWriter writer, TimeProvider time, ILogger<AuditTelemetry> logger)
         : this(metrics, writer, time, logger, AvailableFreeSpace)
@@ -70,16 +78,33 @@ internal sealed partial class AuditTelemetry : BackgroundService
             description: "Deny decision entries dropped while the audit queue was at least 90% full (section 7.7).");
     }
 
+    /// <summary><see cref="DefaultDiskReadTimeout"/>; a test can make it shorter.</summary>
+    internal TimeSpan DiskReadTimeout { get; init; } = DefaultDiskReadTimeout;
+
     /// <summary>The last value read, or null when none has been read or the last read failed.</summary>
     internal long? DiskAvailable => Interlocked.Read(ref _diskAvailable) is var bytes and >= 0 ? bytes : null;
 
-    /// <summary>Reads the free space once and keeps it for the metric.</summary>
-    internal void RefreshDiskAvailable()
+    /// <summary>
+    /// Reads the free space once and keeps it for the metric. A read that has not ended within
+    /// <see cref="DiskReadTimeout"/> counts as failed; only <paramref name="cancellationToken"/> makes this throw.
+    /// </summary>
+    internal async Task RefreshDiskAvailableAsync(CancellationToken cancellationToken)
     {
+        var folder = _writer.Folder;
+        var read = _pendingRead is { IsCompleted: false } pending
+            ? pending
+            : Task.Run(() => _readAvailable(folder), CancellationToken.None);
+        _pendingRead = read;
+
         try
         {
-            Interlocked.Exchange(ref _diskAvailable, Math.Max(_readAvailable(_writer.Folder), 0));
+            var bytes = await read.WaitAsync(DiskReadTimeout, _time, cancellationToken);
+            Interlocked.Exchange(ref _diskAvailable, Math.Max(bytes, 0));
             _failureLogged = false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -87,7 +112,7 @@ internal sealed partial class AuditTelemetry : BackgroundService
             if (!_failureLogged)
             {
                 _failureLogged = true;
-                LogDiskUnreadable(_logger, _writer.Folder, ex.GetType().Name);
+                WarnDiskUnreadable(_logger, folder, ex);
             }
         }
     }
@@ -101,13 +126,13 @@ internal sealed partial class AuditTelemetry : BackgroundService
             using var timer = new PeriodicTimer(DiskInterval, _time);
             do
             {
-                RefreshDiskAvailable();
+                await RefreshDiskAvailableAsync(stoppingToken);
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            // The host is stopping.
+            // The host is stopping; a read still under way is left to end on its own.
         }
     }
 
@@ -117,6 +142,15 @@ internal sealed partial class AuditTelemetry : BackgroundService
 
     private IEnumerable<Measurement<long>> ObserveDiskAvailable() =>
         DiskAvailable is { } bytes ? [new Measurement<long>(bytes)] : [];
+
+    // CA1873: the exception's type name is taken only when the warning is written.
+    private static void WarnDiskUnreadable(ILogger logger, string folder, Exception exception)
+    {
+        if (logger.IsEnabled(LogLevel.Warning))
+        {
+            LogDiskUnreadable(logger, folder, exception.GetType().Name);
+        }
+    }
 
     [LoggerMessage(EventId = 1, EventName = "audit_disk_space_unreadable", Level = LogLevel.Warning,
         Message = "the free disk space of the audit folder {Folder} cannot be read ({Problem}); the metric has no "

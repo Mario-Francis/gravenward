@@ -44,7 +44,8 @@ internal sealed class RequestOutcome
     public string? Issuer { get; init; }
 
     /// <summary>
-    /// The status code sent to the caller; null when no response was sent, as the connection was closed.
+    /// The status code sent to the caller; null when no response was sent, as the connection was closed, or when the
+    /// gateway aborted a response that had started, as the older system's status was then not the answer.
     /// </summary>
     public int? ResponseStatus { get; init; }
 

@@ -29,7 +29,8 @@ services:
       dockerfile: samples/LegacyRecords/Dockerfile
 
   gateway:
-    image: mcr.microsoft.com/dotnet/aspnet:10.0
+    # Pinned to an exact version: the runtime of the SDK that global.json names (10.0.100). Move the two together.
+    image: mcr.microsoft.com/dotnet/aspnet:10.0.0
     # The image's non-root user, app (NFR-5).
     user: "1654"
     working_dir: /app

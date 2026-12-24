@@ -119,6 +119,49 @@ internal sealed class GatewayProcess : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Runs the gateway with <paramref name="policyYaml"/> until it exits by itself, as when its startup fails, and
+    /// returns its exit code and what it wrote to stdout and stderr. A process that has not exited within the exit
+    /// timeout is killed, and the test fails.
+    /// </summary>
+    /// <param name="environment">More gateway settings; one of the listen addresses can be given here too.</param>
+    public static async Task<(int ExitCode, string Output)> RunUntilExitAsync(
+        string policyYaml,
+        string auditDirectory,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var policyFolder = Directory.CreateTempSubdirectory("gravenward-policy-").FullName;
+        try
+        {
+            var policyPath = Path.Combine(policyFolder, "policy.yaml");
+            await File.WriteAllTextAsync(policyPath, policyYaml, cancellationToken);
+            var (mainPort, healthPort) = LoopbackPorts.Pair();
+            var output = new StringBuilder();
+            using var process = Start(policyPath, auditDirectory, mainPort, healthPort, output, environment);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(_exitTimeout);
+            try
+            {
+                // Also waits for the end of its output.
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                process.Kill(entireProcessTree: true);
+                throw new TimeoutException(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the gateway process did not exit within {_exitTimeout.TotalSeconds} s:\n{Text(output)}"));
+            }
+
+            return (process.ExitCode, Text(output));
+        }
+        finally
+        {
+            DeleteFolder(policyFolder);
+        }
+    }
+
     /// <summary>Kills the process, so that it ends without stopping (no graceful shutdown), and waits for it.</summary>
     public async Task KillAsync(CancellationToken cancellationToken)
     {
@@ -245,6 +288,14 @@ internal sealed class GatewayProcess : IAsyncDisposable
         catch (UnauthorizedAccessException)
         {
             // Best effort, as above.
+        }
+    }
+
+    private static string Text(StringBuilder output)
+    {
+        lock (output)
+        {
+            return output.ToString();
         }
     }
 

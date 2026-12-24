@@ -474,6 +474,50 @@ public sealed class GatewaySettingsTests
         Assert.Equal($"OTEL_SDK_DISABLED must be true or false (got '{value}')", ex.Message);
     }
 
+    // The SDK reads OTEL_SDK_DISABLED whatever its case, so the gateway does too: its export is off exactly when the
+    // SDK's is.
+    [Theory]
+    [InlineData("otel_sdk_disabled", "true", true)]
+    [InlineData("Otel_Sdk_Disabled", "TRUE", true)]
+    [InlineData("otel_sdk_disabled", "false", false)]
+    public void SdkDisabledIsReadWhateverTheCaseOfItsName(string name, string value, bool expected)
+    {
+        var settings = GatewaySettings.Read(Only(name, value), [name, "PATH"]);
+
+        Assert.Equal(expected, settings.SdkDisabled);
+    }
+
+    [Fact]
+    public void SdkDisabledSpellingsThatAgreeAreRead()
+    {
+        var settings = GatewaySettings.Read(
+            Vars((GatewaySettings.SdkDisabledVariable, "true"), ("otel_sdk_disabled", "TRUE")),
+            [GatewaySettings.SdkDisabledVariable, "otel_sdk_disabled"]);
+
+        Assert.True(settings.SdkDisabled);
+    }
+
+    [Fact]
+    public void SdkDisabledSpellingsThatDisagreeStopStartup()
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(() => GatewaySettings.Read(
+            Vars((GatewaySettings.SdkDisabledVariable, "false"), ("otel_sdk_disabled", "true")),
+            [GatewaySettings.SdkDisabledVariable, "otel_sdk_disabled"]));
+
+        Assert.Equal(
+            "OTEL_SDK_DISABLED is set more than once, in names that differ only in case, to different values",
+            ex.Message);
+    }
+
+    [Fact]
+    public void OtherSdkDisabledValueIsNamedAsSpelt()
+    {
+        var ex = Assert.Throws<GatewaySettingsException>(
+            () => GatewaySettings.Read(Only("otel_sdk_disabled", "yes"), ["otel_sdk_disabled"]));
+
+        Assert.Equal("otel_sdk_disabled must be true or false (got 'yes')", ex.Message);
+    }
+
     // TEL-4, section 8: no endpoint, or the SDK disabled, is export off, and the cause never names the endpoint.
     [Theory]
     [InlineData(null, null, null, "OTEL_EXPORTER_OTLP_ENDPOINT is not set")]

@@ -144,8 +144,13 @@ internal sealed class GatewaySettings
         ? $"{SdkDisabledVariable} is true"
         : OtlpEndpoint is null ? $"{OtlpEndpointVariable} is not set" : null;
 
+    /// <param name="getVariable">A variable's value by its exact name.</param>
+    /// <param name="variableNames">
+    /// The names of every variable that is set, so that <c>OTEL_SDK_DISABLED</c> is found whatever its case, as the
+    /// OpenTelemetry SDK finds it; null to look it up by its exact name only.
+    /// </param>
     /// <exception cref="GatewaySettingsException">A variable holds a value that is not allowed.</exception>
-    public static GatewaySettings Read(Func<string, string?> getVariable)
+    public static GatewaySettings Read(Func<string, string?> getVariable, IEnumerable<string>? variableNames = null)
     {
         ArgumentNullException.ThrowIfNull(getVariable);
 
@@ -169,7 +174,7 @@ internal sealed class GatewaySettings
             ReadAnchorInterval(getVariable(AnchorIntervalVariable)),
             ReadOtlpEndpoint(getVariable(OtlpEndpointVariable)),
             ReadOtlpProtocol(getVariable(OtlpProtocolVariable)),
-            ReadSdkDisabled(getVariable(SdkDisabledVariable)));
+            ReadSdkDisabled(getVariable, variableNames));
     }
 
     /// <summary>RTE-6. An IPv4-mapped IPv6 peer counts as its IPv4 address.</summary>
@@ -244,13 +249,46 @@ internal sealed class GatewaySettings
         return address.Equals(network.BaseAddress);
     }
 
+    // The SDK reads OTEL_SDK_DISABLED through its configuration, whose keys ignore case, so a variable of that name in
+    // any case counts here too: the gateway's export is off exactly when the SDK's is. Spellings that disagree stop
+    // startup, rather than leave export on or off by whichever one the SDK happens to read last.
+    private static bool ReadSdkDisabled(Func<string, string?> getVariable, IEnumerable<string>? variableNames)
+    {
+        var names = new SortedSet<string>(StringComparer.Ordinal) { SdkDisabledVariable };
+        if (variableNames is not null)
+        {
+            names.UnionWith(variableNames.Where(
+                name => string.Equals(name, SdkDisabledVariable, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        bool? disabled = null;
+        foreach (var name in names)
+        {
+            if (ParseSdkDisabled(name, getVariable(name)) is not { } value)
+            {
+                continue;
+            }
+
+            if (disabled is { } other && other != value)
+            {
+                throw new GatewaySettingsException(
+                    $"{SdkDisabledVariable} is set more than once, in names that differ only in case, to different "
+                    + "values");
+            }
+
+            disabled = value;
+        }
+
+        return disabled ?? false;
+    }
+
     // As GRAVENWARD_ALLOW_HTTP_ISSUERS: unset is false, and a value that is neither true nor false stops startup rather
-    // than leaving export on or off by a guess.
-    private static bool ReadSdkDisabled(string? value)
+    // than leaving export on or off by a guess. Null when unset.
+    private static bool? ParseSdkDisabled(string name, string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
-            return false;
+            return null;
         }
 
         if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
@@ -263,7 +301,7 @@ internal sealed class GatewaySettings
             return false;
         }
 
-        throw new GatewaySettingsException($"{SdkDisabledVariable} must be true or false (got '{value}')");
+        throw new GatewaySettingsException($"{name} must be true or false (got '{value}')");
     }
 
     private static int ReadClockSkew(string? value)

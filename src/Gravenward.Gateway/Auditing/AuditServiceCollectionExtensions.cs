@@ -57,6 +57,14 @@ internal static class AuditServiceCollectionExtensions
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<AnchorService>>(),
             settings.ExportOffCause ?? AnchorService.DefaultOffCause));
+        // Before AuditStartup, so that the host stops it after the audit stop: the free disk space is still read while
+        // requests drain, and its stop, which never waits for a read (AuditTelemetry), takes nothing from the audit
+        // stop's time.
+        services.AddHostedService(provider => new AuditTelemetry(
+            provider.GetRequiredService<GatewayMetrics>(),
+            provider.GetRequiredService<AuditWriter>(),
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<AuditTelemetry>>()));
         services.AddHostedService(provider => new AuditStartup(
             provider.GetRequiredService<AuditWriter>(),
             provider.GetRequiredService<InFlightRequests>(),
@@ -66,11 +74,6 @@ internal static class AuditServiceCollectionExtensions
 
         // After AuditStartup, so it starts once the writer has been started and stops before the writer's stop begins.
         services.AddHostedService(provider => provider.GetRequiredService<AnchorService>());
-        services.AddHostedService(provider => new AuditTelemetry(
-            provider.GetRequiredService<GatewayMetrics>(),
-            provider.GetRequiredService<AuditWriter>(),
-            provider.GetRequiredService<TimeProvider>(),
-            provider.GetRequiredService<ILogger<AuditTelemetry>>()));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IReadinessCheck, AuditReadinessCheck>());
         return services;
     }

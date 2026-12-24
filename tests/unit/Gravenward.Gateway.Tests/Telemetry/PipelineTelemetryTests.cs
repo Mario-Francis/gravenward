@@ -259,6 +259,30 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
         Assert.Equal("deny", span.GetTagItem(GatewayTelemetry.DecisionAttribute));
     }
 
+    // RTE-17: the older system's body failed after its headers, and the gateway closed the connection. The span is an
+    // error, and the older system's 200 that had started is not recorded as the request's status.
+    [Fact]
+    public async Task BodyFailingAfterTheHeadersIsAnErrorWithoutTheOlderSystemsStatus()
+    {
+        var context = NewContext("GET", "/api/items");
+        var response = new StartableResponseFeature();
+        context.Features.Set<IHttpResponseFeature>(response);
+        _forwarder.Error = ForwarderError.ResponseBodyDestination;
+        _forwarder.During = () =>
+        {
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            context.Features.Get<GatewayRequest>()!.MarkUpstreamHeadersReceived();
+            response.Started = true;
+        };
+
+        var span = await HandleAsync(context);
+
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Equal("upstream_error", span.GetTagItem(GatewayTelemetry.ReasonAttribute));
+        Assert.Equal("allow", span.GetTagItem(GatewayTelemetry.DecisionAttribute));
+        Assert.Null(span.GetTagItem(GatewayTelemetry.HttpResponseStatusCodeAttribute));
+    }
+
     // The older system's own 5xx is passed on: recorded, and not an error of the gateway's.
     [Fact]
     public async Task OlderSystemsFiveHundredPassedOnIsNotAnError()
@@ -332,6 +356,31 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
         Assert.Equal("client_aborted", span.GetTagItem(GatewayTelemetry.ReasonAttribute));
     }
 
+    // OPS-3: the stop records the request while its allow waits for the writer, and the allow is then not written. The
+    // decision entry is not an allow, so the request counts as a deny.
+    [Fact]
+    public async Task AllowNotWrittenAfterTheStopRecordedTheRequestIsADeny()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var pending = new TaskCompletionSource<DecisionEntryResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _recorder.Pending = pending.Task;
+        var inFlight = _services.GetRequiredService<InFlightRequests>();
+
+        var handling = _pipeline.HandleAsync(NewContext("GET", "/api/items"));
+
+        // Recorded only once the allow is queued and the request waits for its result.
+        await Eventually.TrueAsync(
+            () => inFlight.RecordRemainingAsShutdownAborted() == 1, () => "the stop did not record the request");
+        pending.SetResult(DecisionEntryResult.NotWritten);
+        await handling.WaitAsync(Eventually.Timeout, cancellationToken);
+
+        var counted = Assert.Single(_instruments.Of(GatewayMetrics.RequestsName));
+        Assert.Equal(
+            "gravenward.decision=deny,gravenward.reason=shutdown_aborted,gravenward.route_id=api", counted.TagText);
+        var span = Assert.Single(_spans.Ended, span => span.Kind == ActivityKind.Server);
+        Assert.Equal("deny", span.GetTagItem(GatewayTelemetry.DecisionAttribute));
+    }
+
     // The issuer is the policy's name for it, as the audit caller has it.
     [Fact]
     public void SpanCarriesTheIssuersPolicyName()
@@ -368,7 +417,10 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
     private string Tags(string instrument) =>
         string.Join('|', _instruments.Of(instrument).Select(measurement => measurement.TagText));
 
-    private static string RequestId(HttpContext context) => context.Response.Headers["X-Request-Id"].ToString();
+    // X-Request-Id is set when the response starts, which a DefaultHttpContext never does, so the ID is the request's
+    // own.
+    private static string RequestId(HttpContext context) =>
+        context.Features.Get<GatewayRequest>()?.RequestId ?? context.Response.Headers["X-Request-Id"].ToString();
 
     private static string TagText(Activity span) => string.Join(
         ',',
@@ -400,6 +452,9 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
 
         public bool Refuse { get; set; }
 
+        /// <summary>When set, an allow is queued and its result is this task.</summary>
+        public Task<DecisionEntryResult>? Pending { get; set; }
+
         public IReadOnlyList<DecisionRecord> Decisions
         {
             get
@@ -414,6 +469,11 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
         public AllowHandOver RecordAllow(DecisionRecord decision)
         {
             Add(decision);
+            if (Pending is { } pending)
+            {
+                return new AllowHandOver(queued: true, pending);
+            }
+
             return Refuse ? AllowHandOver.Refused(DecisionEntryResult.NotWritten) : AllowHandOver.Written();
         }
 
@@ -430,6 +490,14 @@ public sealed class PipelineTelemetryTests : IAsyncDisposable
                 _decisions.Add(decision);
             }
         }
+    }
+
+    // A response that has started once Started is set, as one does when the older system's headers are passed on.
+    private sealed class StartableResponseFeature : HttpResponseFeature
+    {
+        public bool Started { get; set; }
+
+        public override bool HasStarted => Started;
     }
 
     // Answers with a status, as an older system would, or fails as told. The overload with a token calls this one.

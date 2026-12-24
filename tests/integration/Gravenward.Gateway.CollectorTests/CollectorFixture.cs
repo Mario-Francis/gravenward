@@ -34,11 +34,16 @@ public sealed class CollectorFixture : IAsyncLifetime
         _container = new ContainerBuilder(Image)
             .WithResourceMapping(
                 File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, _configFile)),
-                "/etc/otelcol-contrib/config.yaml",
-                0,
-                0,
-                Unix.FileMode644)
-            .WithResourceMapping(Array.Empty<byte>(), OutputPath, _collectorUser, _collectorUser, Unix.FileMode644)
+                FilePath.Of("/etc/otelcol-contrib/config.yaml"),
+                uid: 0,
+                gid: 0,
+                fileMode: Unix.FileMode644)
+            .WithResourceMapping(
+                Array.Empty<byte>(),
+                FilePath.Of(OutputPath),
+                uid: _collectorUser,
+                gid: _collectorUser,
+                fileMode: Unix.FileMode644)
             .WithPortBinding(_grpcPort, assignRandomHostPort: true)
             .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged(
                 "Everything is ready", wait => wait.WithTimeout(_startTimeout)))

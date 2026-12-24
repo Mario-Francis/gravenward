@@ -161,7 +161,10 @@ internal sealed partial class AnchorService : BackgroundService
                     if (!_tickFailureLogged)
                     {
                         _tickFailureLogged = true;
-                        LogTickFailed(_logger, ex.GetType().Name);
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            LogTickFailed(_logger, ex.GetType().Name);
+                        }
                     }
                 }
             }

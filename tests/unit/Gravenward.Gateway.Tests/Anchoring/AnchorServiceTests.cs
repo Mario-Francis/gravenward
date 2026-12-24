@@ -93,6 +93,7 @@ public sealed class AnchorServiceTests
         Assert.Equal(BuildInfo.Version, record.Attributes["gateway_version"]);
         Assert.Equal("gravenward", record.Resource["service.name"]);
         Assert.Equal(BuildInfo.Version, record.Resource["service.version"]);
+        Assert.Equal(TelemetryExport.ServiceInstanceId, record.Resource["service.instance.id"]);
     }
 
     // ANC-1, through the service's own timer.
@@ -478,6 +479,7 @@ public sealed class AnchorServiceTests
     }
 
     // The anchor service starts after the audit start, which starts the writer, and so stops before the audit stop.
+    // The audit telemetry comes first, so that it stops after the audit stop.
     [Fact]
     public async Task AnchorServiceIsTheHostedServiceAfterTheAuditStart()
     {
@@ -498,9 +500,9 @@ public sealed class AnchorServiceTests
         var hosted = provider.GetServices<IHostedService>().ToList();
 
         Assert.Equal(3, hosted.Count);
-        Assert.IsType<AuditStartup>(hosted[0]);
-        Assert.Same(provider.GetRequiredService<AnchorService>(), hosted[1]);
-        Assert.IsType<AuditTelemetry>(hosted[2]);
+        Assert.IsType<AuditTelemetry>(hosted[0]);
+        Assert.IsType<AuditStartup>(hosted[1]);
+        Assert.Same(provider.GetRequiredService<AnchorService>(), hosted[2]);
         Assert.Equal(TimeSpan.FromSeconds(300), provider.GetRequiredService<AnchorService>().Interval);
     }
 

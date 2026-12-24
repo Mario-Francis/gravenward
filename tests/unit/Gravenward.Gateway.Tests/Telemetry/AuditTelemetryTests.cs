@@ -117,7 +117,7 @@ public sealed class AuditTelemetryTests : IAsyncDisposable
 
         _instruments.Observe();
         Assert.Empty(_instruments.Of(AuditTelemetry.DiskAvailableName));
-        telemetry.RefreshDiskAvailable();
+        await telemetry.RefreshDiskAvailableAsync(TestContext.Current.CancellationToken);
         _instruments.Observe();
 
         Assert.Equal(12_345d, Assert.Single(_instruments.Of(AuditTelemetry.DiskAvailableName)).Value);
@@ -132,8 +132,8 @@ public sealed class AuditTelemetryTests : IAsyncDisposable
         var fail = true;
         using var telemetry = Observer(writer, _ => fail ? throw new IOException("Input/output error") : 7);
 
-        telemetry.RefreshDiskAvailable();
-        telemetry.RefreshDiskAvailable();
+        await telemetry.RefreshDiskAvailableAsync(TestContext.Current.CancellationToken);
+        await telemetry.RefreshDiskAvailableAsync(TestContext.Current.CancellationToken);
         _instruments.Observe();
         Assert.Empty(_instruments.Of(AuditTelemetry.DiskAvailableName));
         var warning = Assert.Single(_log.Records);
@@ -142,9 +142,66 @@ public sealed class AuditTelemetryTests : IAsyncDisposable
         Assert.Contains("(IOException)", warning.Message, StringComparison.Ordinal);
 
         fail = false;
-        telemetry.RefreshDiskAvailable();
+        await telemetry.RefreshDiskAvailableAsync(TestContext.Current.CancellationToken);
         _instruments.Observe();
         Assert.Equal(7d, Assert.Single(_instruments.Of(AuditTelemetry.DiskAvailableName)).Value);
+    }
+
+    // A read that hangs, as statvfs can on a file system that stops answering, is given up: no value, one warning,
+    // and no second read started while the first has not ended.
+    [Fact]
+    public async Task FreeDiskSpaceReadThatHangsIsGivenUp()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var writer = await StartWriterAsync();
+        using var release = new ManualResetEventSlim();
+        var reads = 0;
+        using var telemetry = new AuditTelemetry(_metrics, writer, TimeProvider.System, _log, _ =>
+        {
+            Interlocked.Increment(ref reads);
+            release.Wait(_timeout, cancellationToken);
+            return 9;
+        })
+        {
+            DiskReadTimeout = TimeSpan.FromMilliseconds(100),
+        };
+
+        await telemetry.RefreshDiskAvailableAsync(cancellationToken);
+        await telemetry.RefreshDiskAvailableAsync(cancellationToken);
+
+        Assert.Null(telemetry.DiskAvailable);
+        var warning = Assert.Single(_log.Records);
+        Assert.Contains("(TimeoutException)", warning.Message, StringComparison.Ordinal);
+        Assert.Equal(1, Volatile.Read(ref reads));
+
+        release.Set();
+        await telemetry.RefreshDiskAvailableAsync(cancellationToken);
+        Assert.Equal((long?)9, telemetry.DiskAvailable);
+    }
+
+    // DEP-2: the host's stop never waits for a read that hangs.
+    [Fact]
+    public async Task StopDoesNotWaitForAReadThatHangs()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var writer = await StartWriterAsync();
+        using var release = new ManualResetEventSlim();
+        using var reading = new ManualResetEventSlim();
+        using var telemetry = Observer(writer, _ =>
+        {
+            reading.Set();
+            release.Wait(_timeout, cancellationToken);
+            return 9;
+        });
+
+        await telemetry.StartAsync(cancellationToken);
+        Assert.True(reading.Wait(_timeout, cancellationToken), "the first read did not start");
+        var stop = System.Diagnostics.Stopwatch.StartNew();
+        await telemetry.StopAsync(cancellationToken).WaitAsync(_timeout, cancellationToken);
+        var stopped = stop.Elapsed;
+        release.Set();
+
+        Assert.True(stopped < TimeSpan.FromSeconds(2), $"the stop took {stopped.TotalMilliseconds} ms");
     }
 
     // DriveInfo on a folder that is not a mount point: the file system it is on.
@@ -154,7 +211,7 @@ public sealed class AuditTelemetryTests : IAsyncDisposable
         var writer = await StartWriterAsync();
         using var telemetry = new AuditTelemetry(_metrics, writer, TimeProvider.System, new LoggerFor(_log));
 
-        telemetry.RefreshDiskAvailable();
+        await telemetry.RefreshDiskAvailableAsync(TestContext.Current.CancellationToken);
 
         Assert.True(telemetry.DiskAvailable > 0, $"{telemetry.DiskAvailable} bytes free");
         Assert.Empty(_log.Records);

@@ -70,7 +70,7 @@ internal sealed class TelemetryExport : IDisposable
             {
                 options.IncludeFormattedMessage = true;
                 options.IncludeScopes = false;
-                options.SetResourceBuilder(Resource());
+                options.SetResourceBuilder(resource);
                 options.AddProcessor(new ExceptionTypeOnlyProcessor());
                 options.AddProcessor(logExport);
             });
@@ -95,10 +95,21 @@ internal sealed class TelemetryExport : IDisposable
     }
 
     /// <summary>
-    /// The resource of every export, anchors included: <c>service.name</c> <c>gravenward</c> and the gateway's version.
+    /// The <c>service.instance.id</c> of every export from this process. The SDK would make a new one at each
+    /// <c>AddService</c>, which would give the traces, metrics, logs and anchors of one gateway different instances.
+    /// </summary>
+    internal static string ServiceInstanceId { get; } = Guid.NewGuid().ToString();
+
+    /// <summary>
+    /// The resource of every export, anchors included: <c>service.name</c> <c>gravenward</c>, the gateway's version
+    /// and the process's one <see cref="ServiceInstanceId"/>.
     /// </summary>
     public static ResourceBuilder Resource() =>
-        ResourceBuilder.CreateDefault().AddService(AnchorExport.ServiceName, serviceVersion: BuildInfo.Version);
+        ResourceBuilder.CreateDefault().AddService(
+            AnchorExport.ServiceName,
+            serviceVersion: BuildInfo.Version,
+            autoGenerateServiceInstanceId: false,
+            serviceInstanceId: ServiceInstanceId);
 
     /// <summary>
     /// OPS-3: exports what is left of the traces, the metrics' last values and the logs, the three at once, and stops

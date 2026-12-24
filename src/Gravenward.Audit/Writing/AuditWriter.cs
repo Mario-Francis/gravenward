@@ -1338,7 +1338,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            LogSyncBeforeCloseFailed(_logger, _logPath, Describe(ex));
+            if (_logger.IsEnabled(LogLevel.Error))
+            {
+                LogSyncBeforeCloseFailed(_logger, _logPath, Describe(ex));
+            }
         }
     }
 
@@ -1526,7 +1529,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                LogCloseFailed(_logger, _logPath, Describe(ex));
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    LogCloseFailed(_logger, _logPath, Describe(ex));
+                }
             }
         }
     }
@@ -1590,7 +1596,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
             + "interrupted, with the same instance_id (section 7.5)")]
     private static partial void LogUnfinishedFirstStart(ILogger logger, string instancePath);
 
-    [LoggerMessage(EventId = 4, EventName = "audit_rotation_completed", Level = LogLevel.Warning,
+    [LoggerMessage(EventId = 4, EventName = "audit_chain_continued", Level = LogLevel.Warning,
         Message = "{LogPath} holds no complete line: continuing the chain from the last entry of {PreviousFile} "
             + "(AUD-7, AUD-12)")]
     private static partial void LogContinuedFromPrevious(ILogger logger, string logPath, string previousFile);

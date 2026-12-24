@@ -128,7 +128,10 @@ internal sealed partial class AuditRecorder : IDecisionRecorder
     {
         if (Interlocked.Increment(ref _notWritten) == 1)
         {
-            LogNotWritten(_logger, type, exception.GetType().Name);
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                LogNotWritten(_logger, type, exception.GetType().Name);
+            }
         }
     }
 
@@ -157,7 +160,10 @@ internal sealed partial class AuditRecorder : IDecisionRecorder
 
         if (Interlocked.Increment(ref _notWritten) == 1)
         {
-            LogNotWritten(_logger, type, result.Status.ToString());
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                LogNotWritten(_logger, type, result.Status.ToString());
+            }
         }
     }
 

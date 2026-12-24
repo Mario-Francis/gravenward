@@ -229,7 +229,9 @@ internal sealed class GatewayPipeline
         RequestTracing.EndServerSpan(span, audit.Method ?? context.Request.Method, outcome);
     }
 
-    // The gateway's own answer, the older system's passed on, or what had started when the connection was closed.
+    // The gateway's own answer, the older system's passed on in full, or what had started when the caller went away.
+    // A response the gateway aborted itself, such as one whose body failed after the older system's headers, has none:
+    // the older system's status that had started was not the request's answer.
     private static int? ResponseStatus(HttpContext context, Ending ending)
     {
         try
@@ -239,7 +241,7 @@ internal sealed class GatewayPipeline
                 return own;
             }
 
-            return ending.Reason == RequestOutcome.Allowed || context.Response.HasStarted
+            return ending.Reason == RequestOutcome.Allowed || (ending.Reason is null && context.Response.HasStarted)
                 ? context.Response.StatusCode
                 : null;
         }
@@ -489,14 +491,15 @@ internal sealed class GatewayPipeline
             return result;
         }
 
-        // Not written, so no completion follows, and after a fault the deny for it is the decision entry; unless the stop
-        // has recorded the request meanwhile.
+        // Not written, so the decision entry is not an allow (TEL-2), even when the stop has recorded the request
+        // meanwhile. No completion follows, and after a fault the deny for it is the decision entry; unless the stop
+        // has recorded the request.
+        audit.AllowQueued = false;
         if (!audit.EndAllow(result == AllowEntry.Faulted ? AuditStage.Open : AuditStage.Done))
         {
             return AllowEntry.Recorded;
         }
 
-        audit.AllowQueued = false;
         return result;
     }
 

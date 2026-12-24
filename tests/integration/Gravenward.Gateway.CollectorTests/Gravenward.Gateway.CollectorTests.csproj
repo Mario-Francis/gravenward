@@ -22,6 +22,11 @@
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\GatewayProcess.cs" Link="Shared/GatewayProcess.cs" />
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\LoopbackPorts.cs" Link="Shared/LoopbackPorts.cs" />
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\ConsoleLog.cs" Link="Shared/ConsoleLog.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\HttpIdentityProvider.cs" Link="Shared/HttpIdentityProvider.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\LeakProbe.cs" Link="Shared/LeakProbe.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\TestUpstream.cs" Link="Shared/TestUpstream.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestKey.cs" Link="Shared/TestKey.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestTokens.cs" Link="Shared/TestTokens.cs" />
     <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TempAuditFolder.cs" Link="Shared/TempAuditFolder.cs" />
   </ItemGroup>
   <ItemGroup>

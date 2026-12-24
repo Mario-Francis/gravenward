@@ -78,6 +78,61 @@ public sealed class TraceParentTests
         Assert.Null(TraceParent.Read(headers)?.Context.TraceState);
     }
 
+    [Theory]
+    [InlineData("congo=t61rcWkgMzE")]
+    [InlineData("rojo=00f067aa0ba902b7, congo=t61rcWkgMzE")]
+    [InlineData("tenant@vendor=x , ,a-b_c*d/e=v v")]
+    public void ValidTracestateIsKept(string state)
+    {
+        var headers = new HeaderDictionary
+        {
+            ["traceparent"] = $"00-{_traceId}-00f067aa0ba902b7-01",
+            ["tracestate"] = state,
+        };
+
+        Assert.Equal(state, TraceParent.Read(headers)?.Context.TraceState);
+    }
+
+    // W3C Trace Context: a tracestate that is not a valid list, or longer than 512 characters, is left off the span;
+    // the trace is still continued.
+    [Theory]
+    [InlineData("novalue")]
+    [InlineData("Upper=1")]
+    [InlineData("1key=1")]
+    [InlineData("a=1,a=2")]
+    [InlineData("a=has,comma=1=2")]
+    [InlineData("a= ")]
+    [InlineData("a=\u0001")]
+    [InlineData("=1")]
+    [InlineData("tenant@=1")]
+    public void InvalidTracestateIsLeftOff(string state)
+    {
+        var headers = new HeaderDictionary
+        {
+            ["traceparent"] = $"00-{_traceId}-00f067aa0ba902b7-01",
+            ["tracestate"] = state,
+        };
+
+        var incoming = TraceParent.Read(headers);
+
+        Assert.NotNull(incoming);
+        Assert.Null(incoming.Context.TraceState);
+    }
+
+    [Fact]
+    public void TracestateOverFiveHundredTwelveCharactersIsLeftOff()
+    {
+        // Three members of 252, 252 and 6 characters, with their two commas: 512 in all.
+        var longest = "a=" + new string('v', 250) + ",b=" + new string('v', 250) + ",c=vvvv";
+        Assert.Equal(TraceParent.MaxStateLength, longest.Length);
+        var headers = new HeaderDictionary { ["traceparent"] = $"00-{_traceId}-00f067aa0ba902b7-01" };
+
+        headers["tracestate"] = longest;
+        Assert.Equal(longest, TraceParent.Read(headers)?.Context.TraceState);
+        headers["tracestate"] = longest + "v";
+        Assert.Null(TraceParent.Read(headers)?.Context.TraceState);
+    }
+
     // The span and the audit log agree: a header the audit log takes no trace_id from gives no parent either.
     [Theory]
     [InlineData("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01")]

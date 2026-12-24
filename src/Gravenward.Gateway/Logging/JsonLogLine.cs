@@ -62,12 +62,18 @@ internal static class JsonLogLine
     /// Writes a record before the host's logging exists, such as why the policy file stops startup, synchronously, in
     /// the shape of every other line. Never throws.
     /// </summary>
-    public static void Write(TextWriter output, LogLevel level, string category, string eventName, string message)
+    public static void Write(
+        TextWriter output,
+        LogLevel level,
+        string category,
+        string eventName,
+        string message,
+        Exception? exception = null)
     {
         ArgumentNullException.ThrowIfNull(output);
         try
         {
-            output.Write(Format(DateTimeOffset.UtcNow, level, category, eventName, message, exception: null));
+            output.Write(Format(DateTimeOffset.UtcNow, level, category, eventName, message, exception));
             output.Flush();
         }
         catch (Exception)
