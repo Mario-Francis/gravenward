@@ -62,7 +62,10 @@ public sealed class AuditWriterOptions
     /// </summary>
     internal TimeSpan OwnerStaleAfter { get; init; } = AuditWriter.DefaultOwnerStaleAfter;
 
-    /// <summary>How often a writer that waits for another gateway's owner record reads it; every second.</summary>
+    /// <summary>
+    /// How often a writer that waits for another gateway's owner record reads it; every second. A read, create or
+    /// write of the record that fails while the writer waits for it or takes it is tried again after this long.
+    /// </summary>
     internal TimeSpan OwnerPollInterval { get; init; } = AuditWriter.DefaultOwnerPollInterval;
 
     /// <summary>The boot ID in the owner record; null makes a new one for each writer.</summary>

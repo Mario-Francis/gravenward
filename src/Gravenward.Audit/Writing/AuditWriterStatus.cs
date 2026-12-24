@@ -19,8 +19,13 @@ public enum AuditWriterStatus
     /// perhaps on another host, where operating-system locks may not reach, or cannot be read or written just now. The
     /// writer reads it every second and takes the folder over only once it has not changed for 30 seconds by the
     /// writer's own clock: it writes its own record, waits two heartbeat intervals and reads it back, and opens the
-    /// chain only if it is still its own (AUD-13). A failed read or write is tried again, and the 30 seconds then start
-    /// again from the next good read.
+    /// chain only if it is still its own (AUD-13). A failed read or write is tried again at the next read, and the 30
+    /// seconds then start again from the next good read; the writer never gives up, and logs once after 30 failures in
+    /// a row. A writer that held the folder is here too once it has found another gateway's record (or none, or bytes
+    /// that are not its own) when it read its record back: it stopped writing at once and waits as a starting gateway
+    /// does, and once it has taken the record again it reads the chain again from the last line on disk, as a start
+    /// does, and writes <c>gateway_start</c> before anything else. Appends are answered
+    /// <see cref="AuditAppendStatus.NotReady"/> meanwhile, and so is every entry queued before it stopped.
     /// </summary>
     WaitingForOwner,
 
@@ -37,15 +42,17 @@ public enum AuditWriterStatus
     /// writes <c>chain_recovered</c> with reason <c>fsync_failed</c> (section 7.6). The lock stays held, and the owner
     /// record's heartbeat goes on. A heartbeat of the owner record that failed, or that took a heartbeat interval or
     /// more (long enough to have written over another gateway's takeover), faults the writer too; after the slow one it
-    /// takes the record again before it writes: it writes the record, waits two intervals and reads it back.
+    /// takes the record again before it writes: it writes the record, waits two intervals and reads it back, and
+    /// recovers the folder from the last line on disk. Finding another gateway's record at a heartbeat makes it
+    /// <see cref="WaitingForOwner"/>.
     /// </summary>
     Faulted,
 
     /// <summary>
-    /// The folder could not be used (a changed entry, missing pieces), the lock is not enforced, the last log file
-    /// number has been reached, another gateway has taken the folder over (the owner record no longer holds this
-    /// writer's, section 7.5), or the owner record could not be read or written 30 times in a row while the writer
-    /// waited for it; nothing more is written and the writer does not try again. A lock taken stays held.
+    /// The folder could not be used (a changed entry, missing pieces, log files that this run wrote to and that are
+    /// gone), the lock is not enforced or could not be taken, or the last log file number has been reached; nothing
+    /// more is written and the writer does not try again. A lock taken stays held. The owner record never fails the
+    /// writer (section 7.5): see <see cref="WaitingForOwner"/>.
     /// </summary>
     Failed,
 

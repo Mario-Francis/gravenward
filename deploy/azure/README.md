@@ -176,16 +176,19 @@ seconds, each write forced to disk. A gateway that starts and finds another gate
 the counter moves, and takes the folder over only once the record has not changed for 30 seconds by its own clock (no
 clock is compared across hosts): it writes its own record, waits 10 seconds and reads it back, and opens the chain
 only if the record is still its own. Before each heartbeat, and before a write once a heartbeat is due, the holder
-reads the record back, and once it finds another boot ID there it stops writing at once and reports not ready for
-good, until it is restarted; a holder that was paused past the 30 seconds finds that at its first heartbeat after the
-pause, before it writes anything. A heartbeat that takes 5 seconds or more from its read to its forced write (an SMB
-stall, or a pause between the two) could have written over another gateway's takeover unseen, so the holder then
-writes nothing until it has taken the record again as a takeover does (write, wait 10 seconds, read back): it is
-ready again about 15 seconds later if no other gateway is there, and stops for good if one is. Reads and writes of
-the record that fail are tried again. The CI job checks each of these cases: the second gateway is never ready while
-the first runs, is ready about 40 seconds after the first is killed, two gateways racing for a stale record leave one
-writer, a paused holder writes nothing after another took over, a clean stop with two gateways waiting on two
-mounts leaves one writer, and the chain verifies.
+reads the record back, and once it finds another boot ID there (or no record, or bytes that are not its own) it stops
+writing at once, reports not ready and then acts as a starting gateway: it stays not ready while the other record
+keeps changing, takes the folder over once the record has not changed for 30 seconds, and before it writes again
+reads the chain from the last line on disk, as a start does (the other gateway may have appended), and writes
+`gateway_start`. A holder that was paused past the 30 seconds finds that at its first heartbeat after the pause,
+before it writes anything. A heartbeat that takes 5 seconds or more from its read to its forced write (an SMB stall,
+or a pause between the two) could have written over another gateway's takeover unseen, so the holder then writes
+nothing until it has taken the record again as a takeover does (write, wait 10 seconds, read back): it is ready
+again about 15 seconds later if no other gateway is there, and waits as above if one is. Reads and writes of the
+record that fail are tried again every second, for as long as it takes. The CI job checks each of these cases: the
+second gateway is never ready while the first runs, is ready about 40 seconds after the first is killed, two gateways
+racing for a stale record leave one writer, a paused holder writes nothing after another took over and waits for
+that one's record, a clean stop with two gateways waiting on two mounts leaves one writer, and the chain verifies.
 
 What this means for operations:
 
@@ -195,25 +198,31 @@ What this means for operations:
   after a crash (a kill, a host failure, a stop past the grace period) finds the dead gateway's record and waits about
   40 seconds (30 for the record to go stale, 10 to read it back) before it is ready.
 - **Never delete `gravenward.owner` while a gateway runs** on the share, from any host: a gateway that finds no record
-  takes the folder at once, and the running one stops writing only at its next heartbeat. Delete it only to skip the
-  wait after a crash, and only when you are certain that no gateway runs on the share.
+  takes the folder at once, and the running one stops writing only at its next heartbeat (with no other gateway
+  there, it then creates the record again and goes on after a new `gateway_start`). Delete it only to skip the wait
+  after a crash, and only when you are certain that no gateway runs on the share.
 - Backups and copies of the folder may include `gravenward.owner` and `gravenward.lock`; neither is part of the chain,
   `gravenward verify` ignores both, and neither should be restored into a folder a gateway uses.
 - The gateway logs `audit_owner_held_elsewhere` when it waits for another gateway's record, with the other
   gateway's boot ID (when the record can be read as one) and its own; `audit_owner_stale` and `audit_owner_taken`
-  when it takes the folder over; `audit_owner_record_failed` once when the record cannot be read or written for a
-  while (it fails after 30 such tries in a row); `audit_faulted` and `audit_owner_retake` after a slow heartbeat; and
-  `audit_failed` with the reason, both boot IDs included, when it stops because another gateway has taken over. Boot
-  IDs are not secret; the holder's is also in `gravenward.owner` itself. A replica that keeps logging
-  `audit_owner_held_elsewhere` means another gateway is writing to the share: find it before anything else.
-- **A gateway that stopped because another took over stays not ready, and nothing restarts it.** Its liveness probe
-  still answers 200 (it is running, only not ready), so the platform neither restarts the replica nor sends it
-  traffic. Once you have found the other writer and stopped it (a second app or revision on the share, or a
-  replica the platform left running), restart the revision as `update.sh` does, not with `az containerapp revision
-  restart` (see "After changing the policy or the CA"): `az containerapp revision deactivate`, wait until `az
-  containerapp revision show` reports it inactive and `Stopped` with no replica left, then `az containerapp revision
-  activate`. The new replica is ready at once if the other writer stopped cleanly, which removes its record, and
-  about 40 seconds later if it was killed, as after a crash.
+  when it takes the folder over; `audit_owner_record_failed` once when the record could not be read or written 30
+  times in a row (about 30 seconds; it keeps trying) and `audit_owner_record_recovered` once it can be again;
+  `audit_faulted` and `audit_owner_retake` after a slow heartbeat; `audit_owner_lost` with the reason, both boot IDs
+  included, when it stops writing because another gateway has taken over; and `audit_owner_rejoined` once it holds
+  the record again and has read the chain again from disk. Boot IDs are not secret; the holder's is also in
+  `gravenward.owner` itself. A replica that keeps logging `audit_owner_held_elsewhere`, or that logged
+  `audit_owner_lost`, means another gateway is writing to the share: find it before anything else.
+- **A gateway that stopped writing because another took over waits, and takes over by itself once the other writer
+  stops.** Its liveness probe still answers 200 (it is running, only not ready), so the platform neither restarts the
+  replica nor sends it traffic, and none is needed: once the other writer's record has not changed for 30 seconds
+  (it was killed or lost the share) the gateway takes the folder over as after a crash, about 40 seconds, and once
+  the other writer stopped cleanly, which removes its record, at once. It then continues the chain after the other
+  writer's last entry. Still find the other writer and stop it (a second app or revision on the share, or a replica
+  the platform left running): while it runs, this gateway stays not ready, and two copies on one share are a
+  deployment fault that the owner record only contains. A restart is not needed, but if you restart the revision,
+  do it as `update.sh` does, not with `az containerapp revision restart` (see "After changing the policy or the
+  CA"): `az containerapp revision deactivate`, wait until `az containerapp revision show` reports it inactive and
+  `Stopped` with no replica left, then `az containerapp revision activate`.
 
 ## OpenTelemetry route (DEP-1, ANC-3)
 

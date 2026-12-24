@@ -35,10 +35,12 @@ checks, with the owner record's stale time of 30 s and the takeover's 10 s:
      (30 s from the last change it saw, which A made up to 5 s before the kill) and read it back (10 s), less 2 s
      for the polls and the cifs attribute cache.
   3. A paused holder fences itself: A2 starts on mount A, B is stopped with SIGSTOP until A2 has taken over (more
-     than 30 s), then continued with SIGCONT and sent requests. 15 s later B is not ready and has logged why, nothing
-     was written after A2 took over, and A2 is still ready. This needs the lock not to reach across the mounts (the
-     paused B would keep it, and A2 could never take over), so it first checks that in step 1 B got past the lock
-     and waited for the owner record.
+     than 30 s), then continued with SIGCONT and sent requests. 15 s later B is still running and not ready, has
+     logged that it stopped writing (audit_owner_lost, and no audit_failed: it is not failed for good) and waits for
+     A2's record as a starting gateway does (audit_owner_held_elsewhere again), nothing was written after A2 took
+     over, and A2 is still ready. This needs the lock not to reach across the mounts (the paused B would keep it, and
+     A2 could never take over), so it first checks that in step 1 B got past the lock and waited for the owner
+     record.
   4. Two starters racing on a stale record leave one writer: after a kill -9 of A2 and B, C (mount A) and D (mount B)
      start at once; one is ready within 90 s, and 20 s later exactly one of them is ready.
   5. A clean stop removes the record: the one that is ready exits 0 after SIGTERM and gravenward.owner is gone; E on
@@ -500,6 +502,11 @@ logged() {
   grep -qF -- "$2" "$work/$1.err"
 }
 
+# logged_line <name> <text> <more text>: whether one line of the instance's log holds both.
+logged_line() {
+  awk -v a="$2" -v b="$3" 'index($0, a) && index($0, b) { found = 1 } END { exit !found }' "$work/$1.err"
+}
+
 # guard_of <name>: what kept the instance not ready, by its log: the owner record, the lock, or both.
 guard_of() {
   local lock=no owner=no
@@ -679,8 +686,14 @@ fails is_ready 18212
 check "$ok" "B not ready 15 s after the SIGCONT (answer: $ready_answer)"
 succeeds kill -0 "$pid_b"
 check "$ok" "B still running, so its readiness was its own answer"
-succeeds logged B 'another gateway may have taken over the audit folder'
-check "$ok" "B logged that another gateway may have taken over the audit folder"
+succeeds logged_line B '"event":"audit_owner_lost"' 'another gateway may have taken over the audit folder'
+check "$ok" "B logged audit_owner_lost: another gateway may have taken over the audit folder, so it stopped writing"
+fails logged B '"event":"audit_failed"'
+check "$ok" "B did not fail for good (no audit_failed in its log)"
+# Once in step 1, while A ran, and once more after the fence: B waits for A2's record as a starting gateway does.
+waits_b=$(grep -cF '"event":"audit_owner_held_elsewhere"' "$work/B.err" || true)
+succeeds [ "${waits_b:-0}" -ge 2 ]
+check "$ok" "B waits for A2's owner record again (audit_owner_held_elsewhere logged $waits_b times in all)"
 lines_now=$(line_count)
 succeeds [ "$lines_now" = "$lines_at_takeover" ]
 check "$ok" "nothing written after A2 took over ($lines_at_takeover lines then, $lines_now now)"

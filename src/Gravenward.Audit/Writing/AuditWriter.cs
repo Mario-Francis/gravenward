@@ -17,9 +17,11 @@ namespace Gravenward.Audit.Writing;
 /// written entries to disk within a second (AUD-10), and after a write error is not ready until it has recovered
 /// (AUD-9). Deny entries handed to <see cref="AppendDroppableAsync"/> are dropped and counted once the queue is 90% full, and the
 /// count recorded in a <c>denies_dropped</c> entry (section 7.7). While it holds the folder it keeps the owner
-/// record's heartbeat, and it stops writing for good once the record shows that another gateway has taken the folder
-/// over. After a heartbeat so slow that a takeover could have been written over unseen, it writes nothing until it has
-/// taken the record again as a takeover does.
+/// record's heartbeat. Once the record shows that another gateway has taken the folder over it stops writing at once
+/// and acts as a starting gateway: it waits for the record, takes it over once it has not changed for 30 seconds, and
+/// before it writes again reruns the startup checks from the last line on disk. After a heartbeat so slow that a
+/// takeover could have been written over unseen, it writes nothing until it has taken the record again as a takeover
+/// does. It never gives up on the record.
 /// </summary>
 public sealed partial class AuditWriter : IAsyncDisposable
 {
@@ -58,11 +60,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
     internal static readonly TimeSpan DefaultOwnerStaleAfter = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan DefaultOwnerPollInterval = TimeSpan.FromSeconds(1);
 
-    // Section 7.5: while a starting writer waits for or takes the owner record, a read, create or write of it that
-    // fails is tried again at the next poll, as an SMB share can refuse an open for a moment (a reconnect, or a record
-    // that a clean stop removed and the server has not let go of yet); only this many failures in a row, about 30 s
-    // at the 1 s poll, the stale time, fail the writer. A success starts the count again.
-    internal const int OwnerErrorLimit = 30;
+    // Section 7.5: while a writer waits for or takes the owner record, a read, create or write of it that fails is
+    // tried again at the next poll, for ever, as an SMB share can refuse an open for a moment (a reconnect, or a record
+    // that a clean stop removed and the server has not let go of yet) or for longer (an outage of the share). The
+    // writer logs once when this many fail in a row, about 30 s at the 1 s poll, the stale time, and once more when one
+    // succeeds after that. A success starts the count again.
+    internal const int OwnerErrorsBeforeLog = 30;
 
     private const int _formatVersion = 1;
 
@@ -141,6 +144,14 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private long _ownerCounter;
     private long _lastHeartbeatAt;
     private bool _ownerUnsure;
+
+    // Section 7.5: how many times this writer has stopped writing because another gateway's record was there
+    // (LoseOwner). Raised after the state shows it, and read by an append before it reads the state, so that an entry
+    // queued by an append that still saw the writer ready carries the count from before; the background task never
+    // writes such an entry (TryTake). And, used only by the background task, whether the chain is to be opened as at a
+    // start, gateway_start included, because the writer has taken the record again after stopping (RejoinAsync).
+    private long _fences;
+    private bool _rejoining;
 
     // Used only by the background task, and by DisposeAsync once that task has ended.
     private FileStream? _lockFile;
@@ -222,6 +233,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     {
         Ready,
         Faulted,
+
+        // Section 7.5: another gateway's record was found; nothing is written until the record is taken again.
+        Fenced,
         Done,
     }
 
@@ -261,8 +275,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     public AuditSyncPoint? LastSynced => _lastSynced;
 
     /// <summary>
-    /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before. The startup anchor waits
-    /// until <see cref="LastSynced"/> has reached it (ANC-1, ANC-6).
+    /// The <c>seq</c> of this run's <c>gateway_start</c> once it is written, or null before; the latest one after the
+    /// writer has taken the owner record again (section 7.5). The startup anchor waits until <see cref="LastSynced"/>
+    /// has reached it (ANC-1, ANC-6).
     /// </summary>
     public long? GatewayStartSeq => Interlocked.Read(ref _gatewayStartSeq) is var seq and >= 0 ? seq : null;
 
@@ -331,6 +346,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return AuditAppendResult.NotWritten(AuditAppendStatus.Stopped);
         }
 
+        // Before the state (section 7.5): an append that sees the writer ready reads the count from before any fence
+        // that the state does not show yet, so the background task knows its entry and never writes it after the fence.
+        var fence = Interlocked.Read(ref _fences);
         var state = _state;
         if (state.Status != AuditWriterStatus.Ready)
         {
@@ -339,7 +357,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
         // Read before the queue is tried, so that only a batch written after this point can end a full queue.
         var batchesBefore = Interlocked.Read(ref _batchesWritten);
-        var pending = new PendingEntry(entryFields);
+        var pending = new PendingEntry(entryFields, fence);
         bool queued;
 
         // Under the lock, so that an append either comes before the last entry in the queue or is refused, and so that
@@ -380,7 +398,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     /// completes as <see cref="AppendAsync"/> does. From the moment it is called every other append, and a second call,
     /// is answered <see cref="AuditAppendStatus.Stopped"/>, so no entry can follow it in the log, even one queued while
     /// <see cref="DisposeAsync"/> waits for a write that hangs. A full queue is waited on rather than refused, as it only
-    /// drains from then on. A writer that is not ready answers as it would an append, and still refuses the rest.
+    /// drains from then on. A writer that is not ready answers as it would an append, and still refuses the rest: one
+    /// that has stopped writing because another gateway took the folder over (section 7.5) answers
+    /// <see cref="AuditAppendStatus.NotReady"/>, and does not take the record again once this has been called.
     /// </summary>
     /// <exception cref="ArgumentException">As for <see cref="AppendAsync"/>.</exception>
     public async ValueTask<AuditAppendResult> AppendLastAsync(JsonObject entryFields, CancellationToken cancellationToken)
@@ -398,13 +418,16 @@ public sealed partial class AuditWriter : IAsyncDisposable
             _closing = true;
         }
 
+        // As in AppendCoreAsync: a writer that has stopped writing because another gateway took the folder over never
+        // writes the last entry, unless it has taken the record again and is ready before this call.
+        var fence = Interlocked.Read(ref _fences);
         var state = _state;
         if (state.Status != AuditWriterStatus.Ready)
         {
             return AuditAppendResult.NotWritten(NotWrittenStatus(state));
         }
 
-        var pending = new PendingEntry(entryFields, isLast: true);
+        var pending = new PendingEntry(entryFields, fence, isLast: true);
         try
         {
             await _queue.Writer.WriteAsync(pending, cancellationToken);
@@ -421,9 +444,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     /// <summary>
     /// Writes the entries already queued, forces them to disk, then closes the log file, removes the owner record
     /// while it is still this writer's (section 7.5), so that the next start need not wait for it, and releases the
-    /// lock. A writer still waiting for the lock or the owner record stops waiting, and a faulted one stops trying
-    /// again. A write that hangs is waited for only so long (10 seconds); the files are then closed once it ends.
-    /// Calling it again waits for the first call.
+    /// lock. A writer still waiting for the lock or the owner record stops waiting, also one that stopped writing
+    /// because another gateway took the folder over, and a faulted one stops trying again. A write that hangs is waited
+    /// for only so long (10 seconds); the files are then closed once it ends. Calling it again waits for the first
+    /// call.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -513,8 +537,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     {
         try
         {
-            if (await TakeLockAsync(_stopping.Token) && await TakeOwnershipAsync(_stopping.Token))
+            if (await TakeLockAsync(_stopping.Token))
             {
+                await TakeOwnershipAsync(rejoining: false, _stopping.Token);
+
                 // Section 7.5: a heartbeat at once, so that the heartbeat's interval counts from here and not from the
                 // record's last write, and the time OpenChainAsync takes never counts against the new holder.
                 if (KeepOwner(force: true))
@@ -524,13 +550,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
                 while (_phase != Phase.Done)
                 {
-                    if (_phase == Phase.Ready)
+                    switch (_phase)
                     {
-                        await WriteQueuedAsync();
-                    }
-                    else
-                    {
-                        await RetryAsync();
+                        case Phase.Ready:
+                            await WriteQueuedAsync();
+                            break;
+                        case Phase.Fenced:
+                            await RejoinAsync();
+                            break;
+                        default:
+                            await RetryAsync();
+                            break;
                     }
                 }
             }
@@ -668,16 +698,23 @@ public sealed partial class AuditWriter : IAsyncDisposable
         await ReleaseLockAsync();
     }
 
-    // AUD-13, section 7.5: the owner record, once the lock is held and before anything else in the folder is read.
-    // With no record the writer creates its own, which only one gateway can do, and goes on at once: a first start, or
-    // a start after a clean stop, which removes the record. Its own record (its boot ID) is kept. Another gateway's
-    // record, or bytes that are not a record, are read every poll interval, and the folder is taken over only once they
-    // have not changed for the stale time by this writer's own clock: it writes its own record over them, waits two
-    // heartbeat intervals and reads the record back, and goes on only if it is still its own; otherwise it watches the
-    // record again. No clock is compared across hosts. A read, create or write that fails is tried again at the next
-    // poll, and the watch starts over from the next good read, so a time when the record could not be read never
-    // counts toward the stale time; only OwnerErrorLimit failures in a row fail the writer. False when it has failed.
-    private async Task<bool> TakeOwnershipAsync(CancellationToken cancellationToken)
+    // AUD-13, section 7.5: the owner record, once the lock is held and before anything else in the folder is read, and
+    // again after the writer has stopped writing because another gateway took the folder over (rejoining). With no
+    // record the writer creates its own, which only one gateway can do, and goes on at once: a first start, or a start
+    // after a clean stop, which removes the record. Another gateway's record, or bytes that are not a record, are read
+    // every poll interval, and the folder is taken over only once they have not changed for the stale time by this
+    // writer's own clock: it writes its own record over them, waits two heartbeat intervals and reads the record back,
+    // and goes on only if it is still its own; otherwise it watches the record again. No clock is compared across
+    // hosts. A read, create or write that fails is tried again at the next poll, and the watch starts over from the
+    // next good read, so a time when the record could not be read never counts toward the stale time. It never gives
+    // up: only a stop ends the wait, or, for a rejoining writer, the last entry asked for. Queued entries are answered
+    // as not ready at each poll.
+    //
+    // A record with this writer's boot ID is its own at a start (a boot ID is new for each writer, so only a test finds
+    // one). A rejoining writer counts it as its own only once its takeover in this wait has written it: bytes of its
+    // own from before it stopped writing, such as a heartbeat whose write reached the share late, may lie over another
+    // gateway's takeover, so they are watched as any other record is.
+    private async Task TakeOwnershipAsync(bool rejoining, CancellationToken cancellationToken)
     {
         var time = _options.TimeProvider;
         var takeoverWait = _options.OwnerHeartbeatInterval * 2;
@@ -691,6 +728,14 @@ public sealed partial class AuditWriter : IAsyncDisposable
         long? wroteAt = null;
         while (true)
         {
+            AnswerQueued();
+
+            // A rejoining writer whose gateway has begun to stop takes nothing more (RejoinAsync).
+            if (rejoining && Volatile.Read(ref _closing))
+            {
+                return;
+            }
+
             byte[]? found;
             try
             {
@@ -698,16 +743,17 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 if (found is null)
                 {
                     var record = AuditOwnerRecord.Format(_bootId, 0);
-                    if (CreateOwner(record))
+                    var created = CreateOwner(record);
+                    OwnerRecordWorked(ref errors);
+                    if (created)
                     {
                         HoldOwner(record, 0);
                         LogOwnerTakenAfterWait(waited);
-                        return true;
+                        return;
                     }
 
                     // Another gateway created it meanwhile, or a removed record is not gone from the share yet: read it
                     // at the next poll.
-                    errors = 0;
                     seen = null;
                     await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                     continue;
@@ -715,24 +761,22 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                if (!OwnerRecordFailed(ex, ref errors))
-                {
-                    return false;
-                }
-
+                OwnerRecordFailed(ex, ref errors);
                 seen = null;
                 await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                 continue;
             }
 
-            errors = 0;
-            if (AuditOwnerRecord.TryParse(found, out var bootId, out var counter) && bootId == _bootId)
+            OwnerRecordWorked(ref errors);
+            if (AuditOwnerRecord.TryParse(found, out var bootId, out var counter)
+                && bootId == _bootId
+                && (wroteAt is not null || !rejoining))
             {
                 if (wroteAt is not { } at || time.GetElapsedTime(at) >= takeoverWait)
                 {
                     HoldOwner(found, counter);
                     LogOwnerTakenAfterWait(waited || wroteAt is not null);
-                    return true;
+                    return;
                 }
 
                 await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
@@ -791,22 +835,18 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     // The record may be this writer's now: the next good read says, once the wait has passed.
-                    if (!OwnerRecordFailed(ex, ref errors))
-                    {
-                        return false;
-                    }
-
+                    OwnerRecordFailed(ex, ref errors);
                     seen = null;
                     await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                     continue;
                 }
 
-                errors = 0;
+                OwnerRecordWorked(ref errors);
                 if (back is not null && back.AsSpan().SequenceEqual(mine))
                 {
                     HoldOwner(mine, 0);
                     LogOwnerTaken(_logger, _ownerPath);
-                    return true;
+                    return;
                 }
 
                 // Another gateway wrote it meanwhile, or removed it: start over, from what is there now.
@@ -826,30 +866,35 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
-    // Section 7.5, while the writer waits for or takes the record: one more failure in a row. The first of a run of
-    // them is logged; the writer fails at OwnerErrorLimit. False when it has failed.
-    private bool OwnerRecordFailed(Exception exception, ref int errors)
+    // Section 7.5, while the writer waits for or takes the record: one more failure in a row. The writer stays not
+    // ready and tries again; it logs once when the count reaches OwnerErrorsBeforeLog.
+    private void OwnerRecordFailed(Exception exception, ref int errors)
     {
-        errors++;
-        var problem = Describe(exception);
-        if (errors >= OwnerErrorLimit)
+        if (errors < int.MaxValue)
         {
-            Fail(string.Create(
-                CultureInfo.InvariantCulture,
-                $"cannot read or write the owner record {_ownerPath} ({errors} tries in a row, the last: {problem})"));
-            return false;
+            errors++;
         }
 
+        var problem = Describe(exception);
         ShowWaiting(new AuditWriterState(
             AuditWriterStatus.WaitingForOwner,
             $"cannot read or write the owner record {_ownerPath}: {problem}; trying again (AUD-13)"));
-        if (errors == 1 && _logger.IsEnabled(LogLevel.Warning))
+        if (errors == OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Warning))
         {
-            LogOwnerRecordFailed(
-                _logger, _ownerPath, problem, _options.OwnerPollInterval.TotalSeconds, OwnerErrorLimit);
+            LogOwnerRecordFailed(_logger, _ownerPath, errors, problem, _options.OwnerPollInterval.TotalSeconds);
+        }
+    }
+
+    // A read, create or write of the record that succeeded: the failures in a row end, and their log is followed by one
+    // that says so.
+    private void OwnerRecordWorked(ref int errors)
+    {
+        if (errors >= OwnerErrorsBeforeLog && _logger.IsEnabled(LogLevel.Information))
+        {
+            LogOwnerRecordRecovered(_logger, _ownerPath, errors);
         }
 
-        return true;
+        errors = 0;
     }
 
     // Sets a waiting state only when it says something new, as the wait loop runs every poll interval.
@@ -916,9 +961,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // Section 7.5, the heartbeat, once an interval has passed since the last one, or now when forced: the record is
     // read back first. Another gateway's record, bytes that are not this writer's record, or no record at all mean
-    // that another gateway has taken the folder over: the writer fails at once and writes nothing more. Otherwise it
-    // writes the record with its counter one higher and forces it to disk. A read or write that fails faults the
-    // writer, which tries again as after any fault, heartbeat first. False when the writer must not write.
+    // that another gateway may have taken the folder over: the writer stops writing at once (LoseOwner) and then acts
+    // as a starting gateway (RejoinAsync). Otherwise it writes the record with its counter one higher and forces it to
+    // disk. A read or write that fails faults the writer, which tries again as after any fault, heartbeat first. False
+    // when the writer must not write.
     //
     // A takeover writes its record, waits two intervals and reads it back. So this heartbeat can write over a takeover
     // unseen only if its write lands more than two intervals after its own read back: the takeover read back before
@@ -996,8 +1042,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // its record again as a takeover does. It writes its record (a heartbeat, which reads the record back first, so
     // that another boot ID there still stops it at once), waits two intervals with nothing written, and reads it back
     // (the next heartbeat, at once). Only if it is still its own does the writer go on; another gateway's record then
-    // means that gateway holds the folder, and this one stops for good. A heartbeat that fails or is slow again leaves
-    // it faulted, to try again at the next retry. A stop ends the wait. True when it may write.
+    // means that gateway holds the folder, and this one stops writing and acts as a starting gateway (LoseOwner). A
+    // heartbeat that fails or is slow again leaves it faulted, to try again at the next retry. A stop ends the wait.
+    // True when it may write.
     private async Task<bool> RetakeOwnerAsync()
     {
         if (!KeepOwner(force: true))
@@ -1022,15 +1069,74 @@ public sealed partial class AuditWriter : IAsyncDisposable
         return true;
     }
 
-    // Section 7.5: stops at once and for good. The record is not this writer's any more, so it is never removed.
+    // Section 7.5: stops writing at once, and reports not ready. The record is not this writer's any more, so it is
+    // never removed. The state shows it before the fence count goes up (see _fences), so that an entry an append queued
+    // while it still saw the writer ready is never written later. What is in hand and queued is answered as not ready,
+    // and RejoinAsync then acts as a starting gateway. Lines already written stay: the next start reads the chain from
+    // the last line on disk, whoever wrote it.
     private void LoseOwner(string what)
     {
         _ownerRecord = null;
         _ownerRecordTried = null;
-        Fail(string.Create(
-            CultureInfo.InvariantCulture,
-            $"the owner record {_ownerPath} {what}: another gateway may have taken over the audit folder, so this one "
-                + $"(boot ID {_bootId:D}) writes nothing more (AUD-13)"));
+        _phase = Phase.Fenced;
+        var reason = "the owner record " + _ownerPath + " " + what
+            + ": another gateway may have taken over the audit folder, so this one (boot ID "
+            + _bootId.ToString("D", CultureInfo.InvariantCulture)
+            + ") has stopped writing; not ready until it has taken the record again as a starting gateway does, and "
+            + "then it reads the chain again from the last line on disk (AUD-13)";
+        SetState(new AuditWriterState(AuditWriterStatus.WaitingForOwner, reason));
+        Interlocked.Increment(ref _fences);
+        LogOwnerLost(_logger, reason);
+    }
+
+    // Section 7.5: after LoseOwner, the writer acts as a starting gateway. It closes the log file (forcing to disk the
+    // lines it wrote before), answers every queued entry as not ready and forgets the chain, as the other writer may
+    // have appended to it. It waits for the record as a start does, for as long as that takes, and once it holds the
+    // record again, heartbeat first, it reruns the startup checks from the last line on disk (OpenChainAsync, as a
+    // start: the partial-line recovery, the Restart and Missing pieces rules, and gateway_start), never from what it
+    // last wrote. Once the last entry has been asked for (AppendLastAsync) the gateway is stopping: the writer does not
+    // take the record, or does not open the chain if it took it meanwhile, and waits for the stop, which removes a
+    // record of its own. A stop ends the wait.
+    private async Task RejoinAsync()
+    {
+        await CloseLogAsync();
+        AnswerQueued();
+        ForgetChain();
+        _ownerUnsure = false;
+        if (!Volatile.Read(ref _closing))
+        {
+            await TakeOwnershipAsync(rejoining: true, _stopping.Token);
+        }
+
+        if (Volatile.Read(ref _closing))
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, _stopping.Token);
+        }
+
+        _rejoining = true;
+        if (KeepOwner(force: true))
+        {
+            await OpenChainAsync();
+        }
+    }
+
+    // What the writer knew of the chain: the next start reads it again from the folder (OpenChainAsync). What is still
+    // owed (partial lines moved, fsync failures, denies dropped) stays owed.
+    private void ForgetChain()
+    {
+        _own.Clear();
+        _instanceId = string.Empty;
+        _logNumber = 0;
+        _logSize = 0;
+        _logHasEntries = false;
+        _rotatedFrom = null;
+        _nextSeq = 0;
+        _prevHash = EntryHash.ZeroHash;
+        _bufferSeq = 0;
+        _bufferPrevHash = EntryHash.ZeroHash;
+        _bufferLastTimestamp = string.Empty;
+        _lastWritten = null;
+        _unsynced = false;
     }
 
     // A clean stop, and any other stop of a writer that holds the folder, removes the record while it still holds what
@@ -1070,11 +1176,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // chain_start on a first start; file_rotated where the log file is an empty highest file (added before the first
     // entry of the batch); chain_recovered with reason fsync_failed after a failed fsync not yet recorded (section 7.6);
     // chain_recovered with reason partial_line for each partly written line moved and not yet recorded, in file order;
-    // gateway_start on a start. A problem in the folder fails the writer for good; any other error leaves it faulted, to
-    // try again.
+    // gateway_start on a start. A start is also the first opening after the writer took the owner record again, having
+    // stopped writing because another gateway took the folder over (section 7.5, RejoinAsync). A problem in the folder
+    // fails the writer for good; any other error leaves it faulted, to try again.
     private async Task OpenChainAsync()
     {
-        var isStart = !_startWritten;
+        var isStart = !_startWritten || _rejoining;
         _own.Clear();
         if (!CheckWritable())
         {
@@ -1110,8 +1217,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
                 return;
             }
 
-            // After a start, log files that are gone are never replaced by a new chain (section 7.5).
-            if (!isStart && (found.IsEmpty || found.IsUnfinishedFirstStart))
+            // After a start, log files that are gone are never replaced by a new chain (section 7.5), also after the
+            // record was taken again: this writer has written entries of that chain, which anchors may name.
+            if (_startWritten && (found.IsEmpty || found.IsUnfinishedFirstStart))
             {
                 RecordFailure(AuditOperation.Recover);
                 Fail($"the audit log files in {_folder} are gone; a new chain is not started over them (section 7.5)");
@@ -1231,6 +1339,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
 
         _startWritten = true;
+        var rejoined = _rejoining;
+        _rejoining = false;
 
         // At once, rather than within a second: a start or recovery is rare, and it leaves every line in the file on disk.
         if (_unsynced && !SyncLog())
@@ -1243,6 +1353,11 @@ public sealed partial class AuditWriter : IAsyncDisposable
         {
             _faultLogged = false;
             LogReadyAgain(_logger);
+        }
+
+        if (rejoined && _logger.IsEnabled(LogLevel.Information))
+        {
+            LogOwnerRejoined(_logger, _ownerPath, _logPath, Interlocked.Read(ref _gatewayStartSeq));
         }
 
         _started.TrySetResult(_state);
@@ -1387,9 +1502,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     }
 
     // Faulted (proposal 6): closes the log file, after forcing to disk the lines written before the fault, and answers
-    // every entry that arrives as failed, then after the retry interval recovers the folder as a start does, after a
-    // heartbeat (section 7.5), or, after a heartbeat that may have written over a takeover, after taking the record
-    // again (RetakeOwnerAsync). The heartbeat goes on meanwhile, as the writer still holds the folder. A stop ends it.
+    // every entry that arrives as failed, then after the retry interval recovers the folder as a start does, from the
+    // last line on disk, after a heartbeat (section 7.5), or, after a heartbeat that may have written over a takeover,
+    // after taking the record again (RetakeOwnerAsync). The heartbeat goes on meanwhile, as the writer still holds the
+    // folder; one that finds another gateway's record ends it (LoseOwner). A stop ends it too.
     private async Task RetryAsync()
     {
         await CloseLogAsync();
@@ -1406,9 +1522,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
             var heartbeat = TimeToHeartbeat();
             if (heartbeat <= TimeSpan.Zero)
             {
-                // A heartbeat that fails leaves the writer faulted, or failed for good.
+                // A heartbeat that fails leaves the writer faulted; one that finds another gateway's record fences it.
                 _ = KeepOwner();
-                if (_phase == Phase.Done)
+                if (_phase is Phase.Done or Phase.Fenced)
                 {
                     return;
                 }
@@ -1520,13 +1636,20 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return own.TryDequeue(out pending);
         }
 
-        if (!_queue.Reader.TryRead(out pending))
+        while (_queue.Reader.TryRead(out pending))
         {
-            return false;
+            _lastTaken |= pending.IsLast;
+            if (pending.Fence == Interlocked.Read(ref _fences))
+            {
+                return true;
+            }
+
+            // Section 7.5: queued by an append that saw the writer ready before it stopped writing, as another gateway
+            // had taken the folder over. Never written after the writer has taken the record again.
+            pending.Completion.TrySetResult(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady));
         }
 
-        _lastTaken |= pending.IsLast;
-        return true;
+        return false;
     }
 
     // A batch from the queue ends before the last entry while drops are still to be recorded, so that RecordDroppedAsync
@@ -1888,9 +2011,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
         return true;
     }
 
+    // Failed, as a write may have put some of them in the file; not ready when the writer stopped writing before the
+    // write, having found another gateway's owner record (section 7.5).
     private void AnswerInHand()
     {
-        var failed = AuditAppendResult.NotWritten(AuditAppendStatus.Failed);
+        var failed = AuditAppendResult.NotWritten(
+            _phase == Phase.Fenced ? AuditAppendStatus.NotReady : AuditAppendStatus.Failed);
         foreach (var pending in _inHand)
         {
             pending.Completion.TrySetResult(failed);
@@ -2185,22 +2311,41 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private static partial void LogOwnerReleaseFailed(ILogger logger, string ownerPath, string problem, double seconds);
 
     [LoggerMessage(EventId = 22, EventName = "audit_owner_record_failed", Level = LogLevel.Warning,
-        Message = "cannot read or write the owner record {OwnerPath}: {Problem}; still not ready, trying again every "
-            + "{Seconds} s, and watching the record from the start once it can be read; the writer fails after "
-            + "{Limit} failures in a row (AUD-13)")]
+        Message = "cannot read or write the owner record {OwnerPath} ({Count} failures in a row, the last: {Problem}); "
+            + "still not ready, trying again every {Seconds} s, and watching the record from the start once it can be "
+            + "read; logged once until then (AUD-13)")]
     private static partial void LogOwnerRecordFailed(
-        ILogger logger, string ownerPath, string problem, double seconds, int limit);
+        ILogger logger, string ownerPath, int count, string problem, double seconds);
 
     [LoggerMessage(EventId = 23, EventName = "audit_owner_retake", Level = LogLevel.Warning,
         Message = "taking the owner record {OwnerPath} again: written, and read back in {WaitSeconds} s before "
             + "anything more is written (AUD-13)")]
     private static partial void LogOwnerRetake(ILogger logger, string ownerPath, double waitSeconds);
 
+    [LoggerMessage(EventId = 24, EventName = "audit_owner_record_recovered", Level = LogLevel.Information,
+        Message = "the owner record {OwnerPath} can be read and written again, after {Count} failures in a row; "
+            + "watching it from the start (AUD-13)")]
+    private static partial void LogOwnerRecordRecovered(ILogger logger, string ownerPath, int count);
+
+    [LoggerMessage(EventId = 25, EventName = "audit_owner_lost", Level = LogLevel.Warning,
+        Message = "not ready: {Reason}")]
+    private static partial void LogOwnerLost(ILogger logger, string reason);
+
+    [LoggerMessage(EventId = 26, EventName = "audit_owner_rejoined", Level = LogLevel.Information,
+        Message = "holds the owner record {OwnerPath} again: read the chain again from the last line of {LogPath} on "
+            + "disk and wrote gateway_start at seq {Seq} (AUD-13)")]
+    private static partial void LogOwnerRejoined(ILogger logger, string ownerPath, string logPath, long seq);
+
     private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
 
-    private sealed class PendingEntry(JsonObject fields, bool isLast = false)
+    // An entry of the writer's own is made by the background task, which checks the fence count only for queued ones.
+    private sealed class PendingEntry(JsonObject fields, long fence = 0, bool isLast = false)
     {
         public JsonObject Fields { get; } = fields;
+
+        /// <summary>The writer's fence count (section 7.5), read by the append before it found the writer ready.
+        /// </summary>
+        public long Fence { get; } = fence;
 
         /// <summary>The entry of <see cref="AppendLastAsync"/>.</summary>
         public bool IsLast { get; } = isLast;

@@ -160,7 +160,9 @@ internal sealed partial class AuditStartup : IHostedLifecycleService
         {
             var result = await _writer.AppendLastAsync(AuditEntries.GatewayStop(), timeout.Token);
 
-            // NotReady: the writer never became ready in this run, so there was nothing to stop, and it has said why.
+            // NotReady: the writer never became ready in this run, so there was nothing to stop, or it stopped writing
+            // because another gateway took the audit folder over and does not hold the owner record again (section
+            // 7.5); it has said why either way.
             if (!result.IsWritten && result.Status != AuditAppendStatus.NotReady)
             {
                 LogGatewayStopNotWritten(_logger, result.Status);

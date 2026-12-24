@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using Gravenward.Audit.Canonical;
 using Gravenward.Audit.Tests.Support;
 using Gravenward.Audit.Writing;
 using Microsoft.Extensions.Logging;
@@ -10,10 +11,12 @@ namespace Gravenward.Audit.Tests.Writing;
 // T21, AUD-13 and section 7.5: the owner record guards the chain where operating-system locks do not reach across
 // hosts. A start with no record, or after a clean stop, which removes it, goes on at once. Another gateway's record is
 // watched by the writer's own clock and taken over only once it has not changed for 30 s, then read back two intervals
-// later. The holder heartbeats at once once it holds the record, reads it back before each heartbeat and stops writing
-// for good once it is not its own; a heartbeat that takes an interval or more faults it until it has taken the record
-// again. Failed reads and writes of the record are tried again. Another gateway is played by the test, which writes
-// the record as one would; the clock is a fake one the test moves.
+// later. The holder heartbeats at once once it holds the record and reads it back before each heartbeat; once it is
+// not its own the holder stops writing at once and acts as a starting gateway (Draft 32): it waits, takes the record
+// over once it has not changed for 30 s, and reads the chain again from the last line on disk before it writes. A
+// heartbeat that takes an interval or more faults it until it has taken the record again. Failed reads and writes of
+// the record are tried again for ever. Another gateway is played by the test, which writes the record, and the lines
+// of its writer, as one would; the clock is a fake one the test moves.
 public sealed class AuditOwnerTests : IDisposable
 {
     private static readonly TimeSpan _second = TimeSpan.FromSeconds(1);
@@ -235,37 +238,192 @@ public sealed class AuditOwnerTests : IDisposable
         Assert.Equal("took the owner record " + OwnerPath, _log.Lines[^1]);
     }
 
-    // The holder reads the record back before each heartbeat. Another boot ID there means another gateway has taken
-    // the folder over: the writer stops at once, writes nothing more, says why, and leaves the record alone.
+    // Draft 32: the holder reads the record back before each heartbeat. Another boot ID there means another gateway has
+    // taken the folder over: the writer stops writing at once, says why, and leaves the record alone. It then acts as a
+    // starting gateway: not ready while the other gateway's counter moves, and once the record has not changed for 30 s
+    // it takes it over, reads it back 10 s later and, before it writes, reads the chain again from the last line on
+    // disk. The other gateway's writer appended entries meanwhile, so the new gateway_start follows them, linked to
+    // their last hash, and the folder is one chain.
     [Fact]
-    public async Task HolderThatFindsAnotherBootIdStopsWritingAtOnce()
+    public async Task HolderThatFindsAnotherBootIdStopsWritingAndTakesOverOnceTheRecordIsStale()
     {
-        var cancellationToken = TestContext.Current.CancellationToken;
         var writer = await TestWriters.StartAsync(Options());
         try
         {
-            var before = await writer.AppendAsync(new JsonObject { ["type"] = "before" }, cancellationToken);
-            Assert.True(before.IsWritten);
-            var taken = AuditOwnerRecord.Format(_other, 0);
-            AuditOwnerRecord.Write(OwnerPath, taken);
+            Assert.True((await AppendAsync(writer, "before")).IsWritten);
+            AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, 0));
+            AppendAsOtherWriter("other_1", "other_2");
             var logBefore = _folder.ReadBytes("audit-000001.jsonl");
 
-            // The sync a second after the entry, then the heartbeat.
+            // The sync a second after the entry, then the heartbeat at 5 s, and the first read of the wait at once.
             await AdvanceToTimerAsync(_second);
             await AdvanceToTimerAsync(_heartbeat);
             await TestWriters.WaitForAsync(
-                () => writer.State.Status == AuditWriterStatus.Failed, () => $"{writer.State}");
+                () => _time.HasTimerDueAt(TimeSpan.FromSeconds(6)), () => $"{writer.State}; {_log}");
 
             var reason = $"the owner record {OwnerPath} no longer holds this gateway's record (it holds boot ID "
                 + $"{_other}): another gateway may have taken over the audit folder, so this one (boot ID {_boot}) "
-                + "writes nothing more (AUD-13)";
-            Assert.Equal(reason, writer.State.Reason);
-            Assert.False(writer.State.IsReady);
-            Assert.Equal($"not ready: {reason}", _log.Lines[^1]);
+                + "has stopped writing; not ready until it has taken the record again as a starting gateway does, and "
+                + "then it reads the chain again from the last line on disk (AUD-13)";
+            Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
+            Assert.Equal($"the owner record {OwnerPath} holds another gateway's record (AUD-13)", writer.State.Reason);
+            Assert.Equal("audit_owner_lost,audit_owner_held_elsewhere", Events());
+            Assert.Equal(LogLevel.Warning, _log.Records[0].Level);
+            Assert.Equal($"not ready: {reason}", _log.Lines[0]);
+
+            // The other gateway's heartbeat goes on until 20 s; the writer never writes meanwhile.
+            for (var counter = 1L; _time.Elapsed < TimeSpan.FromSeconds(25); counter++)
+            {
+                AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, counter));
+                await StepAndSettleAsync(5);
+                Assert.False(writer.State.IsReady, $"ready at {_time.Elapsed}");
+            }
+
             Assert.Equal(
-                AuditAppendResult.NotWritten(AuditAppendStatus.Failed),
-                await writer.AppendAsync(new JsonObject { ["type"] = "after" }, cancellationToken));
+                AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), await AppendAsync(writer, "refused"));
             Assert.Equal(logBefore, _folder.ReadBytes("audit-000001.jsonl"));
+            Assert.Equal(AuditOwnerRecord.Format(_other, 4), ReadRecord());
+
+            // Last seen to change at 21 s: stale at 51 s, written then, read back at 61 s.
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+
+            Assert.Equal(TimeSpan.FromSeconds(61), _time.Elapsed);
+            Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
+            Assert.True((await AppendAsync(writer, "after")).IsWritten);
+            Assert.Equal(5L, writer.GatewayStartSeq);
+            Assert.Equal(
+                "audit_owner_lost,audit_owner_held_elsewhere,audit_owner_stale,audit_owner_taken,audit_owner_rejoined",
+                Events());
+            Assert.Equal(
+                $"holds the owner record {OwnerPath} again: read the chain again from the last line of "
+                    + $"{_folder.FirstLogPath} on disk and wrote gateway_start at seq 5 (AUD-13)",
+                _log.Lines[^1]);
+        }
+        finally
+        {
+            await writer.DisposeAsync();
+        }
+
+        // One chain: seq up by one and each prev_hash the hash before it, across both writers' lines.
+        var chain = ReadChain(_folder.FirstLogPath);
+        Assert.Equal("chain_start,gateway_start,before,other_1,other_2,gateway_start,after", Types(chain));
+        Assert.Equal(Text(chain[4], "hash"), Text(chain[5], "prev_hash"));
+        Assert.False(File.Exists(OwnerPath), "the clean stop left the record it had taken again");
+    }
+
+    // A holder paused past the stale time (as by SIGSTOP) may have been taken over meanwhile: when it runs again, the
+    // heartbeat is overdue and comes before anything it writes, so an entry that arrives then is never written, and the
+    // writer waits for the record as a starting gateway does.
+    [Fact]
+    public async Task PausedHolderThatWasTakenOverWritesNothingWhileTheOtherHoldsTheRecord()
+    {
+        await using var writer = await TestWriters.StartAsync(Options());
+        var logBefore = _folder.ReadBytes("audit-000001.jsonl");
+
+        // Paused for 45 s, during which another gateway found the record stale and took the folder over.
+        AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, 0));
+        _time.Advance(TimeSpan.FromSeconds(45));
+        var result = await AppendAsync(writer, "late");
+
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), result);
+        await TestWriters.WaitForAsync(
+            () => _log.Records.Any(record => record.EventName == "audit_owner_held_elsewhere"), () => $"{_log}");
+        Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
+        Assert.Contains("no longer holds this gateway's record", _log.Lines[0], StringComparison.Ordinal);
+
+        // The other gateway's heartbeat goes on: a minute later the writer still waits and has written nothing.
+        for (var counter = 1L; _time.Elapsed < TimeSpan.FromSeconds(105); counter++)
+        {
+            AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, counter));
+            await StepAndSettleAsync(5);
+        }
+
+        Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
+        Assert.Equal(logBefore, _folder.ReadBytes("audit-000001.jsonl"));
+        Assert.Equal(AuditOwnerRecord.Format(_other, 12), ReadRecord());
+        Assert.Equal("audit_owner_lost,audit_owner_held_elsewhere", Events());
+    }
+
+    // Entries queued while the writer was still ready, and not yet written when it found another gateway's record, are
+    // answered as not ready and never written, also not after it has taken the record again.
+    [Fact]
+    public async Task EntriesQueuedBeforeTheWriterStoppedAreNeverWritten()
+    {
+        await using var writer = await TestWriters.StartAsync(Options());
+        _stream!.Hold();
+        var writing = AppendAsync(writer, "written");
+        await _stream.WriteWaiting.WaitAsync(TestWriters.Timeout, TestContext.Current.CancellationToken);
+        Task<AuditAppendResult>[] queued = [AppendAsync(writer, "queued_1"), AppendAsync(writer, "queued_2")];
+
+        // The write hangs past the heartbeat, during which another gateway takes the folder over.
+        AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, 0));
+        _time.Advance(_heartbeat);
+        _stream.Release();
+
+        Assert.True((await writing).IsWritten);
+        foreach (var entry in queued)
+        {
+            Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), await entry);
+        }
+
+        // The other gateway crashed at once: the record is stale 30 s from the first read, and taken 10 s later.
+        await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+
+        Assert.Equal(TimeSpan.FromSeconds(45), _time.Elapsed);
+        Assert.True((await AppendAsync(writer, "after")).IsWritten);
+        Assert.Equal(
+            "chain_start,gateway_start,written,gateway_start,after", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    // Draft 32: a record that is gone is not this writer's either, so the holder stops writing; as a starting gateway
+    // that finds no record, it then creates the record and goes on at once, after reading the chain again from disk.
+    [Fact]
+    public async Task HolderWhoseRecordIsGoneStopsWritingAndCreatesItAgain()
+    {
+        await using var writer = await TestWriters.StartAsync(Options());
+        _folder.Delete(AuditFolder.OwnerFileName);
+
+        await AdvanceToTimerAsync(_heartbeat);
+        await TestWriters.WaitForAsync(
+            () => _log.Records.Any(record => record.EventName == "audit_owner_rejoined"), () => $"{_log}");
+
+        Assert.Equal(_heartbeat, _time.Elapsed);
+        Assert.True(writer.State.IsReady, $"{writer.State}");
+        Assert.StartsWith(
+            $"not ready: the owner record {OwnerPath} is gone: ", _log.Lines[0], StringComparison.Ordinal);
+        Assert.Equal("audit_owner_lost,audit_owner_rejoined", Events());
+        Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    // A stop that has begun (gateway_stop asked for, OPS-3) while the writer waits for the record after another gateway
+    // took it over: gateway_stop is not written, and the writer never takes the record, even once it is stale, so
+    // nothing follows the other writer's entries from this one.
+    [Fact]
+    public async Task WriterThatStoppedWritingNeverWritesTheLastEntryOrTakesTheRecordAfterIt()
+    {
+        var writer = await TestWriters.StartAsync(Options());
+        var taken = AuditOwnerRecord.Format(_other, 0);
+        try
+        {
+            AuditOwnerRecord.Write(OwnerPath, taken);
+            await AdvanceToTimerAsync(_heartbeat);
+            await TestWriters.WaitForAsync(
+                () => _time.HasTimerDueAt(TimeSpan.FromSeconds(6)), () => $"{writer.State}; {_log}");
+            Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
+
+            var last = await writer.AppendLastAsync(
+                new JsonObject { ["type"] = "gateway_stop" }, TestContext.Current.CancellationToken);
+
+            Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), last);
+
+            // At its next poll the writer stops watching the record and only waits for the stop, on no timer of the
+            // clock; a minute later, long past the stale time, it has taken nothing.
+            await StepAsync(1);
+            await TestWriters.WaitForAsync(
+                () => _time.PendingTimerCount == 0, () => $"the writer still waits on a timer at {_time.Elapsed}");
+            _time.Advance(TimeSpan.FromMinutes(1));
+            Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
             Assert.Equal(taken, ReadRecord());
         }
         finally
@@ -273,43 +431,8 @@ public sealed class AuditOwnerTests : IDisposable
             await writer.DisposeAsync();
         }
 
-        Assert.Equal(AuditOwnerRecord.Format(_other, 0), ReadRecord());
-        Assert.Equal("chain_start,gateway_start,before", Types(ReadChain(_folder.FirstLogPath)));
-    }
-
-    // A holder paused past the stale time (as by SIGSTOP) may have been taken over meanwhile: when it runs again, the
-    // heartbeat is overdue and comes before anything it writes, so an entry that arrives then is never written.
-    [Fact]
-    public async Task PausedHolderThatWasTakenOverWritesNothingMore()
-    {
-        var cancellationToken = TestContext.Current.CancellationToken;
-        await using var writer = await TestWriters.StartAsync(Options());
-        var logBefore = _folder.ReadBytes("audit-000001.jsonl");
-
-        // Paused for 45 s, during which another gateway found the record stale and took the folder over.
-        AuditOwnerRecord.Write(OwnerPath, AuditOwnerRecord.Format(_other, 0));
-        _time.Advance(TimeSpan.FromSeconds(45));
-        var result = await writer.AppendAsync(new JsonObject { ["type"] = "late" }, cancellationToken);
-
-        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), result);
-        await TestWriters.WaitForAsync(() => writer.State.Status == AuditWriterStatus.Failed, () => $"{writer.State}");
-        Assert.Contains("no longer holds this gateway's record", writer.State.Reason, StringComparison.Ordinal);
-        Assert.Equal(logBefore, _folder.ReadBytes("audit-000001.jsonl"));
-        Assert.Equal(AuditOwnerRecord.Format(_other, 0), ReadRecord());
-    }
-
-    // A removed record is not this writer's either.
-    [Fact]
-    public async Task HolderWhoseRecordIsGoneStopsWriting()
-    {
-        await using var writer = await TestWriters.StartAsync(Options());
-        _folder.Delete(AuditFolder.OwnerFileName);
-
-        await AdvanceToTimerAsync(_heartbeat);
-        await TestWriters.WaitForAsync(() => writer.State.Status == AuditWriterStatus.Failed, () => $"{writer.State}");
-
-        Assert.StartsWith($"the owner record {OwnerPath} is gone: ", writer.State.Reason, StringComparison.Ordinal);
-        Assert.False(File.Exists(OwnerPath));
+        Assert.Equal(taken, ReadRecord());
+        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
     }
 
     // The writer still holds the folder while it is faulted, so the heartbeat goes on between its retries.
@@ -381,10 +504,11 @@ public sealed class AuditOwnerTests : IDisposable
     }
 
     // Had the slow heartbeat written over a takeover, the other gateway, now the holder, writes its record again at its
-    // next heartbeat, which the read back after the retake's wait finds: this writer stops at once and for good, and
-    // leaves the other gateway's record alone.
+    // next heartbeat, which the read back after the retake's wait finds: this writer stops writing at once, leaves the
+    // other gateway's record alone and acts as a starting gateway. Here the other gateway then crashes: its record is
+    // stale 30 s after the read back, and taken over 10 s later.
     [Fact]
-    public async Task SlowHeartbeatThenAnotherBootIdStopsTheWriterForGood()
+    public async Task SlowHeartbeatThenAnotherBootIdStopsTheWriterUntilTheRecordIsStale()
     {
         var slow = 0;
         var writer = await TestWriters.StartAsync(Options(beforeOwnerRecord: operation =>
@@ -409,26 +533,35 @@ public sealed class AuditOwnerTests : IDisposable
             AuditOwnerRecord.Write(OwnerPath, taken);
             await AdvanceToTimerAsync(TimeSpan.FromSeconds(25));
             await TestWriters.WaitForAsync(
-                () => writer.State.Status == AuditWriterStatus.Failed, () => $"{writer.State}");
+                () => _time.HasTimerDueAt(TimeSpan.FromSeconds(26)), () => $"{writer.State}; {_log}");
 
+            Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
             Assert.Equal(
-                $"the owner record {OwnerPath} no longer holds this gateway's record (it holds boot ID {_other}): "
-                    + $"another gateway may have taken over the audit folder, so this one (boot ID {_boot}) writes "
-                    + "nothing more (AUD-13)",
-                writer.State.Reason);
+                $"not ready: the owner record {OwnerPath} no longer holds this gateway's record (it holds boot ID "
+                    + $"{_other}): another gateway may have taken over the audit folder, so this one (boot ID {_boot}) "
+                    + "has stopped writing; not ready until it has taken the record again as a starting gateway does, "
+                    + "and then it reads the chain again from the last line on disk (AUD-13)",
+                _log.Records.Single(record => record.EventName == "audit_owner_lost").Message);
             Assert.Equal(logBefore, _folder.ReadBytes("audit-000001.jsonl"));
+            Assert.Equal(taken, ReadRecord());
+
+            await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+
+            Assert.Equal(TimeSpan.FromSeconds(65), _time.Elapsed);
+            Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
+            Assert.DoesNotContain(_log.Records, record => record.EventName == "audit_failed");
         }
         finally
         {
             await writer.DisposeAsync();
         }
 
-        Assert.Equal(taken, ReadRecord());
+        Assert.Equal("chain_start,gateway_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
     }
 
     // QA 2: a heartbeat that falls due while a batch is being made comes before the batch's write, not only before the
     // batch: here the clock moves past the heartbeat while the entry is formatted, and another gateway has taken over
-    // meanwhile, so the entry is never written.
+    // meanwhile, so the entry is never written, and the writer waits for the record.
     [Fact]
     public async Task HeartbeatThatFallsDueDuringABatchComesBeforeItsWrite()
     {
@@ -445,9 +578,9 @@ public sealed class AuditOwnerTests : IDisposable
 
         var result = await writer.AppendAsync(new JsonObject { ["type"] = "late" }, cancellationToken);
 
-        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.Failed), result);
-        Assert.Equal(AuditWriterStatus.Failed, writer.State.Status);
-        Assert.Contains($"(it holds boot ID {_other})", writer.State.Reason, StringComparison.Ordinal);
+        Assert.Equal(AuditAppendResult.NotWritten(AuditAppendStatus.NotReady), result);
+        Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
+        Assert.Contains($"(it holds boot ID {_other})", _log.Lines[0], StringComparison.Ordinal);
         Assert.Equal(logBefore, _folder.ReadBytes("audit-000001.jsonl"));
         Assert.Equal(taken, ReadRecord());
     }
@@ -495,7 +628,7 @@ public sealed class AuditOwnerTests : IDisposable
 
     // QA 2: while a starting writer takes the record, a read or create that fails (an SMB share refusing an open for a
     // moment, or a record that a clean stop removed and the server has not let go of yet) is tried again at the next
-    // poll and logged once; the writer stays not ready meanwhile.
+    // poll; the writer stays not ready meanwhile, and one failure is not logged (Draft 32 logs after 30 in a row).
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -522,14 +655,7 @@ public sealed class AuditOwnerTests : IDisposable
 
         Assert.Equal(_second, _time.Elapsed);
         Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
-        var logged = Assert.Single(_log.Records);
-        Assert.Equal(LogLevel.Warning, logged.Level);
-        Assert.Equal("audit_owner_record_failed", logged.EventName);
-        Assert.Equal(
-            $"cannot read or write the owner record {OwnerPath}: Input/output error; still not ready, trying again "
-                + "every 1 s, and watching the record from the start once it can be read; the writer fails after 30 "
-                + "failures in a row (AUD-13)",
-            logged.Message);
+        Assert.Empty(_log.Records);
     }
 
     // A time when the record could not be read never counts toward the 30 s: the watch starts over from the next good
@@ -558,44 +684,55 @@ public sealed class AuditOwnerTests : IDisposable
 
         Assert.Equal(TimeSpan.FromSeconds(64), _time.Elapsed);
         Assert.Equal(
-            "audit_owner_held_elsewhere,audit_owner_record_failed,audit_owner_stale,audit_owner_taken",
-            string.Join(",", _log.Records.Select(record => record.EventName)));
+            "audit_owner_held_elsewhere,audit_owner_stale,audit_owner_taken", Events());
     }
 
-    // Only failures that go on (30 in a row, 29 s at the 1 s poll) fail the writer: the record cannot be used.
+    // Draft 32: failures that go on never fail the writer. It stays not ready and tries again every second, logs once
+    // at the 30th failure in a row (29 s), and once more when the record can be read again, here after 60 s; the
+    // folder is empty, so it then creates the record and is ready at once.
     [Fact]
-    public async Task RecordThatCannotBeReadThirtyTimesInARowFailsTheWriter()
+    public async Task RecordThatCannotBeReadKeepsTheWriterWaitingAndIsLoggedOnceAfterThirtyFailures()
     {
+        var failing = 1;
         await using var writer = new AuditWriter(Options(beforeOwnerRecord: operation =>
         {
-            if (operation == AuditOwnerOperation.Read)
+            if (operation == AuditOwnerOperation.Read && Volatile.Read(ref failing) == 1)
             {
                 throw new UnauthorizedAccessException("Access to the path is denied.");
             }
         }));
         writer.Start();
-        while (writer.State.Status != AuditWriterStatus.Failed)
-        {
-            Assert.True(_time.Elapsed < TimeSpan.FromMinutes(1), $"not failed at {_time.Elapsed}: {writer.State}");
-            await TestWriters.WaitForAsync(
-                () => writer.State.Status == AuditWriterStatus.Failed || _time.PendingTimerCount > 0,
-                () => $"the writer waits on no timer at {_time.Elapsed}: {writer.State}");
-            if (writer.State.Status != AuditWriterStatus.Failed)
-            {
-                _time.Advance(_second);
-            }
-        }
+        await TestWriters.WaitForAsync(
+            () => writer.State.Status == AuditWriterStatus.WaitingForOwner, () => $"{writer.State}");
+        await StepAsync(59);
+        await TestWriters.WaitForAsync(
+            () => _time.HasTimerDueAt(TimeSpan.FromSeconds(60)), () => $"no poll due at 60 s: {_time.Elapsed}");
 
-        Assert.Equal(TimeSpan.FromSeconds(29), _time.Elapsed);
-        var reason = $"cannot read or write the owner record {OwnerPath} (30 tries in a row, the last: Access to the "
-            + "path is denied.)";
-        Assert.Equal(reason, writer.State.Reason);
-        Assert.Equal(AuditWriterStatus.Failed, (await writer.Started).Status);
+        Assert.Equal(AuditWriterStatus.WaitingForOwner, writer.State.Status);
         Assert.Equal(
-            "audit_owner_record_failed,audit_failed",
-            string.Join(",", _log.Records.Select(record => record.EventName)));
-        Assert.Equal($"not ready: {reason}", _log.Lines[^1]);
-        Assert.False(File.Exists(OwnerPath));
+            $"cannot read or write the owner record {OwnerPath}: Access to the path is denied.; trying again (AUD-13)",
+            writer.State.Reason);
+        Assert.False(writer.Started.IsCompleted);
+        var logged = Assert.Single(_log.Records);
+        Assert.Equal(LogLevel.Warning, logged.Level);
+        Assert.Equal("audit_owner_record_failed", logged.EventName);
+        Assert.Equal(
+            $"cannot read or write the owner record {OwnerPath} (30 failures in a row, the last: Access to the path is "
+                + "denied.); still not ready, trying again every 1 s, and watching the record from the start once it "
+                + "can be read; logged once until then (AUD-13)",
+            logged.Message);
+
+        Volatile.Write(ref failing, 0);
+        await StepUntilReadyAsync(writer, TimeSpan.FromMinutes(2));
+
+        Assert.Equal(TimeSpan.FromSeconds(60), _time.Elapsed);
+        Assert.Equal(AuditWriterStatus.Ready, (await writer.Started).Status);
+        Assert.Equal("audit_owner_record_failed,audit_owner_record_recovered", Events());
+        Assert.Equal(
+            $"the owner record {OwnerPath} can be read and written again, after 60 failures in a row; watching it "
+                + "from the start (AUD-13)",
+            _log.Lines[^1]);
+        Assert.Equal(AuditOwnerRecord.Format(_boot, 1), ReadRecord());
     }
 
     // Two starters on an empty folder: only one can create the record. The other finds it there, as another
@@ -710,6 +847,33 @@ public sealed class AuditOwnerTests : IDisposable
     private static Task<AuditAppendResult> AppendAsync(AuditWriter writer, string type) =>
         writer.AppendAsync(new JsonObject { ["type"] = type }, TestContext.Current.CancellationToken).AsTask();
 
+    // The operating log's event names, comma-separated.
+    private string Events() => string.Join(",", _log.Records.Select(record => record.EventName));
+
+    // Plays the writer of the gateway that took the folder over: appends entries of these types to the first log file,
+    // each chained to the last complete line on disk, as that writer does.
+    private void AppendAsOtherWriter(params string[] types)
+    {
+        var last = ReadEntries(_folder.FirstLogPath)[^1];
+        var seq = Number(last, "seq");
+        var prevHash = Text(last, "hash");
+        foreach (var type in types)
+        {
+            seq++;
+            var entry = new JsonObject
+            {
+                ["type"] = type,
+                ["v"] = 1,
+                ["seq"] = seq,
+                ["ts"] = "2026-12-20T12:00:03.000Z",
+                ["instance_id"] = Text(last, "instance_id"),
+                ["prev_hash"] = prevHash,
+            };
+            var line = EntryHash.WriteLine(entry, out prevHash);
+            _folder.AppendBytes("audit-000001.jsonl", [.. line, (byte)'\n']);
+        }
+    }
+
     private byte[] ReadRecord() =>
         AuditOwnerRecord.Read(OwnerPath) ?? throw new InvalidOperationException("there is no owner record");
 
@@ -738,6 +902,16 @@ public sealed class AuditOwnerTests : IDisposable
                 () => _time.PendingTimerCount > 0, () => $"the writer waits on no timer at {_time.Elapsed}");
             _time.Advance(_second);
         }
+    }
+
+    // StepAsync, then waits until the writer, which waits for the owner record, has read it at the last step and waits
+    // for its next poll, so that a record the test writes next is first seen at that poll.
+    private async Task StepAndSettleAsync(int seconds)
+    {
+        await StepAsync(seconds);
+        var next = _time.Elapsed + _second;
+        await TestWriters.WaitForAsync(
+            () => _time.HasTimerDueAt(next), () => $"no poll due at {next}; the clock is at {_time.Elapsed}");
     }
 
     private async Task StepUntilReadyAsync(AuditWriter writer, TimeSpan until)
