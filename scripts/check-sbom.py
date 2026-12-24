@@ -6,8 +6,8 @@
 The SBOM is Syft's CycloneDX JSON of the image of one platform. It must hold:
 
 - the operating system, a component of type operating-system named ubuntu;
-- the image's Debian packages, as pkg:deb/ubuntu/ package URLs, libc6 among them, each for the given architecture
-  or for all;
+- the image's Debian packages, as pkg:deb/ubuntu/ package URLs, libc6 for the given architecture among them, and
+  none for another architecture (an entry with no arch qualifier passes);
 - the gateway's top-level runtime NuGet packages (RUNTIME_PACKAGES below), each as pkg:nuget/<name>@<version> with
   the version that Directory.Packages.props gives it, so that a package update cannot leave this check behind.
 
@@ -89,8 +89,12 @@ def check(bom, arch, versions):
     if not debs:
         problems.append("no pkg:deb/ubuntu/ packages")
     for p in debs:
-        if p.qualifiers.get("arch") not in (arch, "all"):
-            problems.append(f"{p.text}: arch is {p.qualifiers.get('arch')!r}, not {arch!r} or 'all'")
+        print(f"deb: {p.text}")
+        # Syft gives no arch to some entries of a chiseled image's dpkg status (gcc-14, for one), so only an arch
+        # that is given has to match: one of another platform would mean the wrong image was scanned.
+        given = p.qualifiers.get("arch")
+        if given is not None and given not in (arch, "all"):
+            problems.append(f"{p.text}: arch is {given!r}, not {arch!r} or 'all'")
     for name in DEB_REQUIRED:
         if not any(p.name == name and p.qualifiers.get("arch") == arch for p in debs):
             problems.append(f"no pkg:deb/ubuntu/{name}@...?arch={arch}")
