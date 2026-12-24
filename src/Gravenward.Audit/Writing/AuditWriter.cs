@@ -1355,9 +1355,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
             LogReadyAgain(_logger);
         }
 
-        if (rejoined && _logger.IsEnabled(LogLevel.Information))
+        if (rejoined)
         {
-            LogOwnerRejoined(_logger, _ownerPath, _logPath, Interlocked.Read(ref _gatewayStartSeq));
+            var startSeq = Interlocked.Read(ref _gatewayStartSeq);
+            LogOwnerRejoined(_logger, _ownerPath, _logPath, startSeq);
         }
 
         _started.TrySetResult(_state);
