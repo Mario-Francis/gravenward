@@ -569,9 +569,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     }
 
     // AUD-13 fails closed. The lock is held per open file, so a second open in this process must be refused just as
-    // another holder's would be. Where it is not, the file system does not enforce the lock (or file locking is turned
-    // off, as with DOTNET_SYSTEM_IO_DISABLEFILELOCKING) and a second writer could share the folder, so the writer does
-    // not start.
+    // another holder's would be (on Linux with EWOULDBLOCK on a local file system and EACCES on cifs, see AuditLock).
+    // Where it is not, the file system does not enforce the lock (or, outside Linux, file locking is turned off, as with
+    // DOTNET_SYSTEM_IO_DISABLEFILELOCKING) and a second writer could share the folder, so the writer does not start.
     private async Task<bool> LockIsEnforcedAsync(string lockPath)
     {
         FileStream probe;

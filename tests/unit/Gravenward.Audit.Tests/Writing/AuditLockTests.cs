@@ -7,7 +7,8 @@ using static Gravenward.Audit.Tests.Support.AuditChain;
 namespace Gravenward.Audit.Tests.Writing;
 
 // T11: AUD-13, one writer per folder. Two writers in one process contend for the lock just as two processes do, because
-// the lock is held per open file (the first test checks that on this platform).
+// the lock is held per open file (the first test checks that on this platform). T21: on Linux the lock is flock through
+// libc, where EACCES (cifs) is held elsewhere too and any other errno fails closed.
 public sealed class AuditLockTests : IDisposable
 {
     private static readonly TimeSpan _stillWaiting = TimeSpan.FromMilliseconds(500);
@@ -37,6 +38,135 @@ public sealed class AuditLockTests : IDisposable
 
         Assert.False(AuditLock.IsHeldElsewhere(missing));
         Assert.False(AuditLock.IsHeldElsewhere(new IOException("Input/output error", 5)));
+    }
+
+    // On Linux the lock is flock through libc, and a refused flock is read by its errno: EWOULDBLOCK (11, a local file
+    // system) and EACCES (13, how cifs refuses a lock held elsewhere) mean held elsewhere.
+    [Theory]
+    [InlineData(11)]
+    [InlineData(13)]
+    public void FlockRefusedWithEwouldblockOrEaccesIsALockHeldElsewhere(int errno)
+    {
+        Assert.True(AuditLock.FlockRefusalIsHeld(errno));
+
+        var ex = AuditLock.FlockRefused(errno);
+
+        Assert.Equal(typeof(IOException), ex.GetType());
+        Assert.StartsWith(
+            $"the audit lock is held elsewhere: flock failed with errno {errno} (",
+            ex.Message,
+            StringComparison.Ordinal);
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.True(AuditLock.IsHeldElsewhere(ex));
+        }
+    }
+
+    // Any other errno fails closed: the lock is not taken and the failure names the errno. EIO, EBADF, EINTR (after its
+    // retries), EINVAL, ENOLCK and EOPNOTSUPP.
+    [Theory]
+    [InlineData(5)]
+    [InlineData(9)]
+    [InlineData(4)]
+    [InlineData(22)]
+    [InlineData(37)]
+    [InlineData(95)]
+    public void FlockRefusedWithAnyOtherErrnoIsAFailure(int errno)
+    {
+        Assert.False(AuditLock.FlockRefusalIsHeld(errno));
+
+        var ex = AuditLock.FlockRefused(errno);
+
+        Assert.False(AuditLock.IsHeldElsewhere(ex));
+        Assert.StartsWith($"flock failed with errno {errno} (", ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("; the audit lock was not taken", ex.Message, StringComparison.Ordinal);
+    }
+
+    // The lock taken through libc on Linux: the file is created with mode 0600, a second acquisition in this process is
+    // held (EWOULDBLOCK here), .NET's own FileShare.None is refused too (the same flock), and the lock is free once the
+    // first is closed. An open that fails is never held, whatever its errno.
+    [Fact]
+    public void OnLinuxTheLockIsTakenWithFlockAndASecondAcquisitionIsHeld()
+    {
+        Assert.SkipUnless(
+            OperatingSystem.IsLinux() && NativeMethods.CanLockFile,
+            "The lock is taken through libc only on Linux on x64, x86, Arm64 and Arm.");
+        var path = _folder.LockPath;
+
+        using (var first = AuditLock.Open(path))
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+            }
+
+            var second = Assert.Throws<IOException>(() => AuditLock.Open(path));
+            Assert.True(AuditLock.IsHeldElsewhere(second), second.Message);
+            Assert.StartsWith(
+                "the audit lock is held elsewhere: flock failed with errno 11 (",
+                second.Message,
+                StringComparison.Ordinal);
+
+            var dotNet = Assert.Throws<IOException>(
+                () => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+            Assert.True(AuditLock.IsHeldElsewhere(dotNet), $"HResult {dotNet.HResult}");
+        }
+
+        using (var again = AuditLock.Open(path))
+        {
+            Assert.True(again.CanWrite);
+        }
+
+        var missingPath = _folder.PathOf(Path.Combine("missing", "gravenward.lock"));
+        var missing = Assert.Throws<IOException>(() => AuditLock.Open(missingPath));
+        Assert.False(AuditLock.IsHeldElsewhere(missing));
+        Assert.StartsWith("open failed with errno 2 (", missing.Message, StringComparison.Ordinal);
+    }
+
+    // As on a cifs mount: the writer's own check is refused with EACCES, which is held elsewhere, so the lock is
+    // enforced and the writer starts.
+    [Fact]
+    public async Task LockCheckRefusedWithEaccesStartsTheWriter()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "EACCES is read as held elsewhere on Linux only.");
+        var opens = 0;
+        FileStream SecondOpenRefusedAsOnCifs(string path) =>
+            Interlocked.Increment(ref opens) == 1 ? AuditLock.Open(path) : throw AuditLock.FlockRefused(13);
+
+        await using var writer = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, openLock: SecondOpenRefusedAsOnCifs));
+
+        Assert.True(writer.State.IsReady);
+        Assert.Equal(2, opens);
+        Assert.Equal("chain_start,gateway_start", Types(ReadChain(_folder.FirstLogPath)));
+    }
+
+    // Fails closed: a flock refused with any other errno, at the lock or at its check, stops the writer and names it.
+    [Fact]
+    public async Task FlockThatFailsWithAnotherErrnoFailsTheWriter()
+    {
+        static FileStream LockFails(string _) => throw AuditLock.FlockRefused(37);
+        var opens = 0;
+        FileStream CheckFails(string path) =>
+            Interlocked.Increment(ref opens) == 1 ? AuditLock.Open(path) : throw AuditLock.FlockRefused(5);
+
+        await using var atTheLock = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, openLock: LockFails),
+            AuditWriterStatus.Failed);
+        Assert.StartsWith(
+            $"cannot open the lock file {_folder.LockPath}: flock failed with errno 37 (",
+            atTheLock.State.Reason,
+            StringComparison.Ordinal);
+        await atTheLock.DisposeAsync();
+
+        await using var atTheCheck = await TestWriters.StartAsync(
+            TestWriters.Options(_folder.Root, openLock: CheckFails),
+            AuditWriterStatus.Failed);
+        Assert.StartsWith(
+            $"cannot check the lock on {_folder.LockPath}: flock failed with errno 5 (",
+            atTheCheck.State.Reason,
+            StringComparison.Ordinal);
+        Assert.False(File.Exists(_folder.FirstLogPath));
     }
 
     [Fact]

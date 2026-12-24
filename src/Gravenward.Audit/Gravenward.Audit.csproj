@@ -2,6 +2,8 @@
   <!-- Audit writer, canonical JSON, rotation, recovery, lock, anchoring. -->
   <PropertyGroup>
     <RootNamespace>Gravenward.Audit</RootNamespace>
+    <!-- The LibraryImport stubs for the audit lock's open and flock (NativeMethods) are generated as unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <!-- The operating log (TEL-3): the writer logs through ILogger; the gateway gives it the host's. -->
