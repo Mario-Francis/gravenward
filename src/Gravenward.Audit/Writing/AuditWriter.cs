@@ -982,11 +982,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
         if (took >= _options.OwnerHeartbeatInterval)
         {
             _ownerUnsure = true;
-            Fault(string.Create(
-                CultureInfo.InvariantCulture,
-                $"the owner record {_ownerPath} took {took.TotalSeconds:0.#} s to read back and write, long enough for "
-                    + "another gateway's takeover to have been written over; nothing is written until this gateway "
-                    + "has taken the record again (AUD-13)"));
+            var seconds = took.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
+            Fault($"the owner record {_ownerPath} took {seconds} s to read back and write, long enough for "
+                + "another gateway's takeover to have been written over; nothing is written until this gateway "
+                + "has taken the record again (AUD-13)");
             return false;
         }
 
