@@ -503,6 +503,7 @@ logged() {
 }
 
 # logged_line <name> <text> <more text>: whether one line of the instance's log holds both.
+# shellcheck disable=SC2329 # called through succeeds below
 logged_line() {
   awk -v a="$2" -v b="$3" 'index($0, a) && index($0, b) { found = 1 } END { exit !found }' "$work/$1.err"
 }
