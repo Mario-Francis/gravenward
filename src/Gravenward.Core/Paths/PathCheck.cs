@@ -51,6 +51,10 @@ public static class PathCheck
             {
                 return PathCheckResult.ForbiddenCharacter;
             }
+            else if (IsLookalike(c))
+            {
+                return PathCheckResult.LookalikeCharacter;
+            }
             else if (char.IsControl(c))
             {
                 return PathCheckResult.ControlCharacter;
@@ -115,6 +119,10 @@ public static class PathCheck
 
         return false;
     }
+
+    // Fullwidth full stop, solidus and reverse solidus, and the division slash: a backend that converts the path to a
+    // non-Unicode code page may best-fit them to '.', '/' and '\' after the check (POL-7, Draft 28).
+    private static bool IsLookalike(char c) => c is '\uFF0E' or '\uFF0F' or '\uFF3C' or '\u2215';
 
     private static bool IsDotSegment(ReadOnlySpan<char> segment) => segment is "." or "..";
 }

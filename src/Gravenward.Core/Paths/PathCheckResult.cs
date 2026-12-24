@@ -29,4 +29,10 @@ public enum PathCheckResult
 
     /// <summary><c>~</c> followed by a digit, like a Windows 8.3 short name.</summary>
     ShortName,
+
+    /// <summary>
+    /// U+FF0E, U+FF0F, U+FF3C or U+2215, which a backend's best-fit conversion can turn into <c>.</c>, <c>/</c> or
+    /// <c>\</c>.
+    /// </summary>
+    LookalikeCharacter,
 }

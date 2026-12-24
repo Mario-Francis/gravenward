@@ -13,6 +13,8 @@ public sealed class PathCheckTests
     [InlineData("/a;x=1/admin", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a\\..\\admin", PathCheckResult.ForbiddenCharacter)]
     [InlineData("/a//admin", PathCheckResult.EmptySegment)]
+    [InlineData("/a\uFF0F..\uFF0Fadmin", PathCheckResult.LookalikeCharacter)]
+    [InlineData("/admin\uFF0E", PathCheckResult.LookalikeCharacter)]
     [InlineData("/a/./admin", PathCheckResult.DotSegment)]
     [InlineData("/a/..", PathCheckResult.DotSegment)]
     [InlineData("/a/../", PathCheckResult.DotSegment)]
@@ -76,6 +78,21 @@ public sealed class PathCheckTests
         Assert.Equal(PathCheckResult.ForbiddenCharacter, PathCheck.Check(decodedOnce));
     }
 
+    // POL-7 (Draft 28): a non-Unicode backend's best-fit conversion can turn these into '.', '/' and '\'.
+    [Theory]
+    [InlineData("/a\uFF0E")]
+    [InlineData("/a\uFF0Eb")]
+    [InlineData("/\uFF0E\uFF0E/admin")]
+    [InlineData("/a\uFF0Fb")]
+    [InlineData("/a\uFF3C..\uFF3Cadmin")]
+    [InlineData("/a\u2215..\u2215admin")]
+    [InlineData("/\u2215")]
+    public void RejectsLookalikeCharacter(string path)
+    {
+        Assert.Equal(PathCheckResult.LookalikeCharacter, PathCheck.Check(path));
+        Assert.Equal(PathCheckResult.LookalikeCharacter, PathCheck.Check(path, allowTildeDigit: true));
+    }
+
     [Fact]
     public void NullIsRejected()
     {
@@ -137,6 +154,8 @@ public sealed class PathCheckTests
     [InlineData("/a@b+c=d,e")]
     [InlineData("/a~b/c~/~")]
     [InlineData("/api/*")]
+    [InlineData("/\uFF41\uFF44\uFF4D\uFF49\uFF4E")] // fullwidth letters
+    [InlineData("/a\uFF0Db")] // fullwidth hyphen-minus
     public void AllowsPath(string path)
     {
         Assert.Equal(PathCheckResult.Allowed, PathCheck.Check(path));

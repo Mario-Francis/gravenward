@@ -17,6 +17,8 @@ public sealed class WindowsPathAliasTests
     [InlineData("/admin./x")]
     [InlineData("/admin...")]
     [InlineData("/admin::$DATA")]
+    [InlineData("/a\uFF0F..\uFF0Fadmin")]
+    [InlineData("/admin\uFF0E")]
     [InlineData("/ADMINI~1")]
     public void Pol7TestCaseIsRejected(string path)
     {
@@ -36,6 +38,8 @@ public sealed class WindowsPathAliasTests
     [InlineData("/ADMINI~1", PathCheckResult.ShortName)]
     [InlineData("/x/PROGRA~2/y", PathCheckResult.ShortName)]
     [InlineData("/ADMINI~1.ASP", PathCheckResult.ShortName)]
+    [InlineData("/a\uFF0F..\uFF0Fadmin", PathCheckResult.LookalikeCharacter)]
+    [InlineData("/admin\uFF0E", PathCheckResult.LookalikeCharacter)]
     public void WindowsAliasGivesItsReason(string decodedPath, PathCheckResult expected)
     {
         Assert.Equal(expected, PathCheck.Check(decodedPath));
@@ -53,6 +57,7 @@ public sealed class WindowsPathAliasTests
     {
         Assert.False(PathCheck.IsAllowed("/ADMINI~1.", allowTildeDigit: true));
         Assert.False(PathCheck.IsAllowed("/admin::$DATA", allowTildeDigit: true));
+        Assert.False(PathCheck.IsAllowed("/ADMINI~1\uFF0E", allowTildeDigit: true));
     }
 
     [Theory]

@@ -106,6 +106,10 @@ public sealed class ErrorShapeTests(SamplesFixture samples) : IClassFixture<Samp
     [InlineData("/api/records/./R-2001")] // /api/records/R-2001
     [InlineData("/api/records/%252e%252e/x")] // /api/records/%2e%2e/x
     [InlineData("/api/records/a%2Fb")] // /api/records/a%2Fb
+    [InlineData("/api/records/x%EF%BC%8F..%EF%BC%8FR-2001")] // /api/records/x／..／R-2001 (Draft 28)
+    [InlineData("/api/records/R-2001%EF%BC%8E")] // /api/records/R-2001．
+    [InlineData("/api/records/x%EF%BC%BC..%EF%BC%BCR-2001")] // /api/records/x＼..＼R-2001
+    [InlineData("/api/records/x%E2%88%95..%E2%88%95R-2001")] // /api/records/x∕..∕R-2001
     public async Task PathTricksArePathRejected(string target)
     {
         var request = $"GET {target} HTTP/1.1\r\nHost: {SamplesFixture.RecordsHost}\r\nAuthorization: Bearer {samples.Identity.Token()}\r\n\r\n";

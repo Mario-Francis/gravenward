@@ -10,8 +10,10 @@ namespace Gravenward.Gateway.Forwarding;
 /// <summary>
 /// The header rules for an allowed request (RTE-3 to RTE-6, RTE-12, RTE-13, RTE-19). The base class copies the caller's
 /// headers. This removes the hop-by-hop ones, any named in <c>Connection</c>, <c>Authorization</c> unless the route
-/// forwards it and the caller signed in, <c>X-Gravenward-*</c> and the forwarded headers, and only then sets the
-/// gateway's own. The caller's other headers, such as <c>X-Request-Id</c> and <c>traceparent</c>, are passed on.
+/// forwards it and the caller signed in, the URL and method override headers, <c>X-Gravenward-*</c>, every
+/// <c>X-Forwarded-*</c> and the other client IP headers, and only then sets the gateway's own. Names are compared with
+/// <c>_</c> read as <c>-</c>, as IIS, CGI and PHP map both spellings to the same server variable. The caller's other
+/// headers, such as <c>X-Request-Id</c> and <c>traceparent</c>, are passed on.
 /// </summary>
 internal sealed class GatewayTransformer : HttpTransformer
 {
@@ -38,6 +40,20 @@ internal sealed class GatewayTransformer : HttpTransformer
         HeaderNames.UpgradeInsecureRequests,
         HeaderNames.AltSvc,
     ];
+
+    // RTE-3 (Draft 28): some servers serve the path or method these name instead of the one the gateway checked. RTE-6
+    // (Draft 28): the gateway is the trust boundary for the client IP, so other proxies' client IP headers never pass.
+    // Compared with '_' read as '-'; RTE-3 only names the hyphen spellings, but an IIS backend reads both alike.
+    private static readonly FrozenSet<string> _alwaysRemoved = FrozenSet.Create<string>(
+        StringComparer.OrdinalIgnoreCase,
+        [
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
+            .. ForwardedHeaders.ClientIpHeaders,
+        ]);
 
     // Headers that HttpClient keeps on the content rather than on the request.
     private static readonly FrozenSet<string> _contentHeaders = FrozenSet.Create<string>(
@@ -120,17 +136,12 @@ internal sealed class GatewayTransformer : HttpTransformer
             headers.Authorization = null;
         }
 
-        // RTE-5
-        foreach (var name in GravenwardHeaderNames(proxyRequest))
+        // RTE-3, RTE-5, RTE-6, RTE-19. X-Forwarded-For, -Proto and -Host go too, and are set again below; only their hyphen
+        // spellings are read from a trusted peer, so X_Forwarded_For and the like are removed and never passed on.
+        foreach (var name in AlwaysRemovedNames(proxyRequest))
         {
             Remove(proxyRequest, name);
         }
-
-        // RTE-6, RTE-19
-        Remove(proxyRequest, ForwardedHeaders.ForwardedHeader);
-        Remove(proxyRequest, ForwardedHeaders.ForHeader);
-        Remove(proxyRequest, ForwardedHeaders.ProtoHeader);
-        Remove(proxyRequest, ForwardedHeaders.HostHeader);
 
         // RTE-12: with no Host header, HttpClient sends the upstream URI's authority.
         headers.Host = null;
@@ -150,12 +161,12 @@ internal sealed class GatewayTransformer : HttpTransformer
         AddIfPresent(headers, ForwardedHeaders.HostHeader, forwarded.Host);
     }
 
-    private static List<string> GravenwardHeaderNames(HttpRequestMessage proxyRequest)
+    private static List<string> AlwaysRemovedNames(HttpRequestMessage proxyRequest)
     {
         var names = new List<string>();
         foreach (var header in proxyRequest.Headers.NonValidated)
         {
-            if (header.Key.StartsWith(IdentityHeaders.Prefix, StringComparison.OrdinalIgnoreCase))
+            if (IsAlwaysRemoved(header.Key))
             {
                 names.Add(header.Key);
             }
@@ -165,7 +176,7 @@ internal sealed class GatewayTransformer : HttpTransformer
         {
             foreach (var header in content.Headers.NonValidated)
             {
-                if (header.Key.StartsWith(IdentityHeaders.Prefix, StringComparison.OrdinalIgnoreCase))
+                if (IsAlwaysRemoved(header.Key))
                 {
                     names.Add(header.Key);
                 }
@@ -173,6 +184,14 @@ internal sealed class GatewayTransformer : HttpTransformer
         }
 
         return names;
+    }
+
+    private static bool IsAlwaysRemoved(string name)
+    {
+        var hyphenated = name.Replace('_', '-');
+        return hyphenated.StartsWith(IdentityHeaders.Prefix, StringComparison.OrdinalIgnoreCase)
+            || hyphenated.StartsWith(ForwardedHeaders.Prefix, StringComparison.OrdinalIgnoreCase)
+            || _alwaysRemoved.Contains(hyphenated);
     }
 
     private static void AddIfPresent(HttpRequestHeaders headers, string name, string? value)

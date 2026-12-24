@@ -6,13 +6,16 @@ using Gravenward.Gateway.IntegrationTests.Support;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5, RTE-10, RTE-12, RTE-13, RTE-15, a
-// token with no subject, and a SOAP body read for the decision and still forwarded unchanged (RTE-9, POL-6). Repeated
-// SOAP headers are in SoapHeaderTests.
+// T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5 (with T20's Draft 28 override and
+// underscore headers), RTE-10, RTE-12, RTE-13, RTE-15, a token with no subject, and a SOAP body read for the decision
+// and still forwarded unchanged (RTE-9, POL-6). Repeated SOAP headers are in SoapHeaderTests.
 public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<SamplesFixture>
 {
     private const string _soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
     private const string _permitsNamespace = "urn:gravenward:samples:legacy-permits";
+
+    private static readonly string[] _overrideHeaders =
+        ["X-Original-URL", "X-Rewrite-URL", "X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"];
 
     // RTE-1
     [Fact]
@@ -236,6 +239,83 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal(TestIdentity.Subject, echo.Header("X-Gravenward-Subject"));
         Assert.Equal(TestIdentity.Client, echo.Header("X-Gravenward-Client"));
         Assert.Null(echo.Header("X-Gravenward-Roles"));
+    }
+
+    // RTE-5 (Draft 28): IIS, CGI and PHP read X_Gravenward_Subject as X-Gravenward-Subject. Sent raw, so each name
+    // reaches the gateway exactly as written.
+    [Theory]
+    [InlineData("/api/records/echo/x", true)]
+    [InlineData("/api/records/echo/public", false)]
+    public async Task UnderscoreGravenwardHeadersNeverReachTheOlderSystem(string path, bool signedIn)
+    {
+        var request =
+            $"GET {path} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + (signedIn ? $"Authorization: Bearer {samples.Identity.Token()}\r\n" : string.Empty)
+            + "X_Gravenward_Subject: admin\r\n"
+            + "x_gravenward_client: trusted-app\r\n"
+            + "X-Gravenward_Roles: RecordsAdmin\r\n"
+            + "X-Custom: kept\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("kept", echo.Header("X-Custom"));
+        Assert.Equal(signedIn ? TestIdentity.Subject : null, echo.Header("X-Gravenward-Subject"));
+        Assert.Equal(signedIn ? TestIdentity.Client : null, echo.Header("X-Gravenward-Client"));
+        foreach (var name in echo.Headers.Keys)
+        {
+            Assert.False(name.Contains('_', StringComparison.Ordinal), name + " reached the older system");
+        }
+    }
+
+    // RTE-3 (Draft 28): headers a server may read as the path or method to serve, in both spellings.
+    [Fact]
+    public async Task UrlAndMethodOverrideHeadersNeverReachTheOlderSystem()
+    {
+        var request =
+            "GET /api/records/echo/x HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "X-Original-URL: /api/records/admin\r\n"
+            + "X-Rewrite-URL: /api/records/admin\r\n"
+            + "X-HTTP-Method-Override: DELETE\r\n"
+            + "X-HTTP-Method: DELETE\r\n"
+            + "X-Method-Override: DELETE\r\n"
+            + "X_Original_URL: /api/records/admin\r\n"
+            + "X_Rewrite_URL: /api/records/admin\r\n"
+            + "X_HTTP_Method_Override: DELETE\r\n"
+            + "X_HTTP_Method: DELETE\r\n"
+            + "X_Method_Override: DELETE\r\n"
+            + "X-Custom: kept\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, TestContext.Current.CancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("kept", echo.Header("X-Custom"));
+        foreach (var name in _overrideHeaders)
+        {
+            Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system");
+            Assert.False(echo.Headers.ContainsKey(name.Replace('-', '_')), name.Replace('-', '_') + " reached the older system");
+        }
+    }
+
+    // RTE-3 (Draft 28): the older system gets the method the gateway checked.
+    [Fact]
+    public async Task GetWithAMethodOverrideReachesTheOlderSystemAsAPlainGet()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var client = samples.Gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/echo/x", samples.Identity.Token());
+        request.Headers.TryAddWithoutValidation("X-HTTP-Method-Override", "DELETE");
+
+        using var response = await client.SendAsync(request, cancellationToken);
+        var echo = await Echo.ReadAsync(response, cancellationToken);
+
+        Assert.Equal("GET", echo.Method);
+        Assert.Null(echo.Header("X-HTTP-Method-Override"));
     }
 
     // RTE-10
