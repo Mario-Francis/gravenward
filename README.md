@@ -195,7 +195,7 @@ The gateway image is built from the root `Dockerfile`; see [docs/deploy.md](docs
 
 ## Continuous integration
 
-Every pull request runs `.github/workflows/ci.yml` (the build with warnings as errors, the unit, integration, security and Compose test suites, the tamper test, the demo, and the image and Azure template checks; the Entra, load and template deployment tests, TST-3, TST-4 and TST-7, are run by hand) and `.github/workflows/codeql.yml`. Among them, the security checks (REL-1, NFR-6):
+Every pull request runs `.github/workflows/ci.yml` (the build with warnings as errors, the unit, integration, security and Compose test suites, the tamper test, the demo, and the image and Azure template checks; the Entra, load and template deployment tests, TST-3, TST-4 and TST-7, are run by hand) and `.github/workflows/codeql.yml`; `ci.yml` also runs weekly on `main`. Among them, the security checks (REL-1, NFR-6):
 
 - CodeQL code scanning of the C# code (built as CI builds it) and of the workflows, with results in the repository's code scanning alerts; also weekly.
 - `dotnet package list --vulnerable --include-transitive` (`dotnet list package --vulnerable` in .NET 10's form) for every project: any vulnerable package fails CI.
