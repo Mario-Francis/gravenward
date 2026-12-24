@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software requirements for v1 |
-| Status | Draft 24, December 2026 |
+| Status | Draft 25, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
 | License | Apache 2.0 (pending owner confirmation) |
@@ -453,6 +453,8 @@ Entries must only use strings, integers, booleans, arrays and objects (no floati
 | Turn all telemetry off | `OTEL_SDK_DISABLED` | `false` |
 
 **Telemetry export (TEL-1 to TEL-4).** One endpoint and protocol carry anchors, traces, metrics and logs. With no `OTEL_EXPORTER_OTLP_ENDPOINT`, or with `OTEL_SDK_DISABLED=true`, nothing is exported: no traces, metrics or logs over OTLP, and no anchors and no `anchor_emitted` entries, with the warning that anchoring is off (section 7.9). There are no per-signal switches in v1, and the per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` and `*_PROTOCOL` variables are not supported; `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT` work as the OpenTelemetry SDK defines them. Operating logs always go to the console as one JSON object per line (TEL-3), and also over OTLP when export is on. Telemetry never holds a request path, query value, token or body (AUD-11): spans and metrics name the route ID, rule ID and SOAP operation only. The audit log's `trace_id` comes only from a valid incoming `traceparent` (section 7.7), so the log is the same whether export is on or off; when the gateway starts the trace itself, the span carries `gravenward.request_id` for matching.
+
+**Console log details (TEL-3).** Each line has `ts`, `level`, `category`, `event`, `message` and, when there is one, `exception` (the type name only). When the console queue (2,500 lines) is full, lines are dropped, and a `log_records_dropped` warning says how many. An error that stops startup or the host, such as malformed `OTEL_EXPORTER_OTLP_HEADERS` or a port in use, is one `critical` line, and the exit code is 1. `OTEL_LOG_LEVEL` and the `OTEL_DOTNET_SELF_DIAGNOSTICS_*` variables are removed at startup with a warning that names them but not their values, because they would make the SDK print plain text and the endpoint. `OTEL_SDK_DISABLED` is read whatever the case of its name; two spellings with different values stop startup. All signals and anchors share one `service.instance.id` for each process.
 
 Incoming TLS is handled by the platform ingress in v1.
 
