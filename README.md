@@ -9,6 +9,7 @@ Gravenward is a gateway that sits in front of older HTTP and SOAP systems. For e
 - [Requirements](docs/requirements.md) (source of truth)
 - [Build plan](docs/build-plan.md)
 - [Audit log format](docs/audit-format.md) (for writers of verifiers, with test vectors)
+- [Security tests](docs/security-tests.md) (every TST-6 case by ID, with its tests)
 - [Agent rules](AGENTS.md)
 
 ## Building

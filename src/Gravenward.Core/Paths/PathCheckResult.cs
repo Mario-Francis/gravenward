@@ -29,4 +29,10 @@ public enum PathCheckResult
 
     /// <summary><c>~</c> followed by a digit, like a Windows 8.3 short name.</summary>
     ShortName,
+
+    /// <summary>
+    /// A lookalike character of requirements section 6.4, such as U+FF0F or U+3000, which a backend's best-fit
+    /// conversion can turn into an ASCII character such as <c>/</c> or a space.
+    /// </summary>
+    LookalikeCharacter,
 }

@@ -494,7 +494,7 @@ jobs:
           GRAVENWARD_COMPOSE_FILE: ${{ env.COMPOSE_FILE_PATH }}
         run: >-
           dotnet test --project tests/integration/Gravenward.ComposeTests/Gravenward.ComposeTests.csproj
-          --no-build --configuration Release --fail-skips on --minimum-expected-tests 23
+          --no-build --configuration Release --fail-skips on --minimum-expected-tests 30
 
       - name: Traffic until the audit log has rotated
         # The tamper test replaces the second file and cuts 100 entries off the newest one, so the chain needs at

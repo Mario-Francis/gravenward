@@ -6,13 +6,17 @@ using Gravenward.Gateway.IntegrationTests.Support;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5, RTE-10, RTE-12, RTE-13, RTE-15, a
-// token with no subject, and a SOAP body read for the decision and still forwarded unchanged (RTE-9, POL-6). Repeated
-// SOAP headers are in SoapHeaderTests.
+// T08: allowed requests through the real gateway to the samples. RTE-1 to RTE-5 (with T20's Draft 28 override and
+// underscore headers and Draft 29 dot spellings), RTE-10, RTE-12, RTE-13, RTE-15, a token with no subject, and a SOAP
+// body read for the decision and still forwarded unchanged (RTE-9, POL-6). Repeated SOAP headers are in
+// SoapHeaderTests.
 public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<SamplesFixture>
 {
     private const string _soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
     private const string _permitsNamespace = "urn:gravenward:samples:legacy-permits";
+
+    private static readonly string[] _overrideHeaders =
+        ["X-Original-URL", "X-Rewrite-URL", "X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"];
 
     // RTE-1
     [Fact]
@@ -79,6 +83,49 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         {
             Assert.Null(echo.Header(name));
         }
+    }
+
+    // RTE-3: the same query string. Sent raw, because HttpClient decodes %2E, %41 and the other escaped unreserved
+    // characters in a query, as YARP's own address for the older system did before T20.
+    [Fact]
+    public async Task QueryReachesTheOlderSystemAsSent()
+    {
+        const string query = "?path=/../admin&a=%2e%2e&b=%7E%41%2d%5F%30&c=%2F%3F%26%23&d=%zz&e=a+b";
+        var request =
+            $"GET /api/records/echo/q{query} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("/api/records/echo/q", echo.Path);
+        Assert.Equal(query, echo.QueryString);
+        Assert.Equal("/api/records/echo/q" + query, echo.RawTarget);
+    }
+
+    // POL-7, section 6.4 (Draft 29): characters outside its list, U+FF61 just past the fullwidth forms among them, and
+    // U+0020 inside a segment still reach the older system, on the path that was matched.
+    [Theory]
+    [InlineData("/api/records/echo/caf%C3%A9/%C3%BCber/%E4%B8%AD", "/api/records/echo/caf\u00E9/\u00FCber/\u4E2D")]
+    [InlineData("/api/records/echo/a%EF%BD%A1b", "/api/records/echo/a\uFF61b")]
+    [InlineData("/api/records/echo/a%20b", "/api/records/echo/a b")]
+    public async Task PathOutsideTheLookalikeListReachesTheOlderSystem(string target, string path)
+    {
+        var request =
+            $"GET {target} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal(path, echo.Path);
+        Assert.Equal(path, Uri.UnescapeDataString(echo.RawTarget));
     }
 
     // RTE-3 (Draft 10): each listed header the caller sends is absent at the echo. Sent raw, because HttpClient will not
@@ -236,6 +283,99 @@ public sealed class ForwardingTests(SamplesFixture samples) : IClassFixture<Samp
         Assert.Equal(TestIdentity.Subject, echo.Header("X-Gravenward-Subject"));
         Assert.Equal(TestIdentity.Client, echo.Header("X-Gravenward-Client"));
         Assert.Null(echo.Header("X-Gravenward-Roles"));
+    }
+
+    // RTE-5 (Draft 28, Draft 29): IIS, CGI and PHP read X_Gravenward_Subject and X.Gravenward.Subject as
+    // X-Gravenward-Subject. Sent raw, so each name reaches the gateway exactly as written.
+    [Theory]
+    [InlineData("/api/records/echo/x", true)]
+    [InlineData("/api/records/echo/public", false)]
+    public async Task UnderscoreAndDotGravenwardHeadersNeverReachTheOlderSystem(string path, bool signedIn)
+    {
+        var request =
+            $"GET {path} HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + (signedIn ? $"Authorization: Bearer {samples.Identity.Token()}\r\n" : string.Empty)
+            + "X_Gravenward_Subject: admin\r\n"
+            + "x_gravenward_client: trusted-app\r\n"
+            + "X-Gravenward_Roles: RecordsAdmin\r\n"
+            + "X.Gravenward.Subject: admin\r\n"
+            + "x.gravenward.client: trusted-app\r\n"
+            + "X-Gravenward.Roles: RecordsAdmin\r\n"
+            + "X-Custom: kept\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("kept", echo.Header("X-Custom"));
+        Assert.Equal(signedIn ? TestIdentity.Subject : null, echo.Header("X-Gravenward-Subject"));
+        Assert.Equal(signedIn ? TestIdentity.Client : null, echo.Header("X-Gravenward-Client"));
+        foreach (var name in echo.Headers.Keys)
+        {
+            Assert.False(name.AsSpan().ContainsAny('_', '.'), name + " reached the older system");
+        }
+    }
+
+    // RTE-3 (Draft 28, Draft 29): headers a server may read as the path or method to serve, in all three spellings.
+    [Fact]
+    public async Task UrlAndMethodOverrideHeadersNeverReachTheOlderSystem()
+    {
+        var request =
+            "GET /api/records/echo/x HTTP/1.1\r\n"
+            + $"Host: {SamplesFixture.RecordsHost}\r\n"
+            + $"Authorization: Bearer {samples.Identity.Token()}\r\n"
+            + "X-Original-URL: /api/records/admin\r\n"
+            + "X-Rewrite-URL: /api/records/admin\r\n"
+            + "X-HTTP-Method-Override: DELETE\r\n"
+            + "X-HTTP-Method: DELETE\r\n"
+            + "X-Method-Override: DELETE\r\n"
+            + "X_Original_URL: /api/records/admin\r\n"
+            + "X_Rewrite_URL: /api/records/admin\r\n"
+            + "X_HTTP_Method_Override: DELETE\r\n"
+            + "X_HTTP_Method: DELETE\r\n"
+            + "X_Method_Override: DELETE\r\n"
+            + "X.Original.URL: /api/records/admin\r\n"
+            + "X.Rewrite.URL: /api/records/admin\r\n"
+            + "X.HTTP.Method.Override: DELETE\r\n"
+            + "X.HTTP.Method: DELETE\r\n"
+            + "X.Method.Override: DELETE\r\n"
+            + "X-Custom: kept\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var response = await RawHttp.SendAsync(samples.Gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        Assert.Equal("kept", echo.Header("X-Custom"));
+        foreach (var name in _overrideHeaders)
+        {
+            Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system");
+            var underscored = name.Replace('-', '_');
+            Assert.False(echo.Headers.ContainsKey(underscored), underscored + " reached the older system");
+            var dotted = name.Replace('-', '.');
+            Assert.False(echo.Headers.ContainsKey(dotted), dotted + " reached the older system");
+        }
+
+        Assert.Equal("GET", echo.Method);
+        Assert.Equal("/api/records/echo/x", echo.Path);
+    }
+
+    // RTE-3 (Draft 28): the older system gets the method the gateway checked.
+    [Fact]
+    public async Task GetWithAMethodOverrideReachesTheOlderSystemAsAPlainGet()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var client = samples.Gateway.CreateClient();
+        using var request = Records(HttpMethod.Get, "/api/records/echo/x", samples.Identity.Token());
+        request.Headers.TryAddWithoutValidation("X-HTTP-Method-Override", "DELETE");
+
+        using var response = await client.SendAsync(request, cancellationToken);
+        var echo = await Echo.ReadAsync(response, cancellationToken);
+
+        Assert.Equal("GET", echo.Method);
+        Assert.Null(echo.Header("X-HTTP-Method-Override"));
     }
 
     // RTE-10

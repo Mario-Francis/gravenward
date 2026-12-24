@@ -5,10 +5,18 @@ using Gravenward.Testing;
 
 namespace Gravenward.Gateway.IntegrationTests;
 
-// T08: RTE-6 and RTE-19. The tests connect from 127.0.0.1, which one gateway trusts and the other does not.
+// T08: RTE-6 and RTE-19, with T20's Draft 28 client IP headers and Draft 29 dot spellings. The tests connect from
+// 127.0.0.1, which one gateway trusts and the other does not.
 public sealed class ForwardedHeaderTests : IAsyncLifetime
 {
     private static readonly IPNetwork[] _loopbackTrusted = [IPNetwork.Parse("127.0.0.1/32")];
+
+    private static readonly string[] _removedClientIpHeaders =
+    [
+        "X_Forwarded_For", "x_forwarded_host", "X-Forwarded-Port", "X-Forwarded-Server", "Forwarded", "X-Real-IP",
+        "X_Real_IP", "True-Client-IP", "X-Client-IP", "CF-Connecting-IP", "X.Forwarded.For", "X.Forwarded.Proto",
+        "x.forwarded_host", "X.Real.IP", "CF.Connecting.IP",
+    ];
 
     private readonly TestIdentity _identity = new();
     private LegacyRecordsServer? _records;
@@ -135,6 +143,53 @@ public sealed class ForwardedHeaderTests : IAsyncLifetime
         Assert.Equal("records.example.test", echo.Header("X-Forwarded-Host"));
         var outcome = await Trusted.Outcomes.WaitForAsync(echo.Header("X-Gravenward-Request-Id")!, cancellationToken);
         Assert.Equal(IPAddress.Loopback, outcome.SourceIp);
+    }
+
+    // RTE-6 (Draft 28, Draft 29): other client IP headers, X-Forwarded-* beyond the three, and the '_' and '.'
+    // spellings never reach the older system, from a trusted peer either; only the hyphen X-Forwarded-For is read and
+    // appended to.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OtherClientIpHeadersNeverReachTheOlderSystem(bool trusted)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var gateway = trusted ? Trusted : Untrusted;
+        var request =
+            "GET /api/records/echo/x HTTP/1.1\r\n"
+            + "Host: records.example.test\r\n"
+            + $"Authorization: Bearer {_identity.Token()}\r\n"
+            + "X-Forwarded-For: 203.0.113.7\r\n"
+            + "X_Forwarded_For: 198.51.100.9\r\n"
+            + "x_forwarded_host: evil.example.test\r\n"
+            + "X-Forwarded-Port: 8443\r\n"
+            + "X-Forwarded-Server: edge\r\n"
+            + "Forwarded: for=198.51.100.9\r\n"
+            + "X-Real-IP: 198.51.100.9\r\n"
+            + "X_Real_IP: 198.51.100.9\r\n"
+            + "True-Client-IP: 198.51.100.9\r\n"
+            + "X-Client-IP: 198.51.100.9\r\n"
+            + "CF-Connecting-IP: 198.51.100.9\r\n"
+            + "X.Forwarded.For: 198.51.100.9\r\n"
+            + "X.Forwarded.Proto: https\r\n"
+            + "x.forwarded_host: evil.example.test\r\n"
+            + "X.Real.IP: 198.51.100.9\r\n"
+            + "CF.Connecting.IP: 198.51.100.9\r\n"
+            + "Connection: close\r\n\r\n";
+
+        var response = await RawHttp.SendAsync(gateway.MainPort, request, cancellationToken);
+        var echo = Echo.Parse(response);
+
+        foreach (var name in _removedClientIpHeaders)
+        {
+            Assert.False(echo.Headers.ContainsKey(name), name + " reached the older system");
+        }
+
+        Assert.Equal(trusted ? "203.0.113.7, 127.0.0.1" : "127.0.0.1", echo.Header("X-Forwarded-For"));
+        Assert.Equal("http", echo.Header("X-Forwarded-Proto"));
+        Assert.Equal("records.example.test", echo.Header("X-Forwarded-Host"));
+        var outcome = await gateway.Outcomes.WaitForAsync(echo.Header("X-Gravenward-Request-Id")!, cancellationToken);
+        Assert.Equal(trusted ? IPAddress.Parse("203.0.113.7") : IPAddress.Loopback, outcome.SourceIp);
     }
 
     // RTE-19: source_ip is set for requests that are refused too.

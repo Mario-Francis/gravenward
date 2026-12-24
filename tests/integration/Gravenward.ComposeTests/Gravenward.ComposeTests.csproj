@@ -17,6 +17,8 @@
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\ConsoleLog.cs" Link="Shared/ConsoleLog.cs" />
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\Echo.cs" Link="Shared/Echo.cs" />
     <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\RawHttp.cs" Link="Shared/RawHttp.cs" />
+    <!-- T20: the TST-6 case IDs, as traits, on the security smoke tests. -->
+    <Compile Include="..\Gravenward.SecurityTests\SecurityCaseAttribute.cs" Link="Shared/SecurityCaseAttribute.cs" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
