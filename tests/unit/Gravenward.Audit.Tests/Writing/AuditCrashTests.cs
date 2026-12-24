@@ -83,11 +83,13 @@ public sealed class AuditCrashTests : IDisposable
         var lastFileEmpty = ReadEntries(files[^1], out _).Count == 0;
 
         // The killed writer left its owner record (section 7.5), which no heartbeat moves on any more: the new writer
-        // takes the folder over once the record has not changed for its stale time, here 3 s rather than 30.
+        // takes the folder over once the record has not changed for its stale time, here 3 s rather than 30, and reads
+        // it back two heartbeats later, here 1 s rather than 10. A heartbeat that takes an interval faults the writer,
+        // so the interval stays well above what a forced write of one small file takes on a busy machine.
         Assert.True(File.Exists(_folder.PathOf("gravenward.owner")), "the killed writer left no owner record");
         var restart = TestWriters.Options(
             _folder.Root,
-            ownerHeartbeatInterval: TimeSpan.FromMilliseconds(200),
+            ownerHeartbeatInterval: TimeSpan.FromMilliseconds(500),
             ownerStaleAfter: TimeSpan.FromSeconds(3));
         await using (var writer = await TestWriters.StartAsync(restart))
         {

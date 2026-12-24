@@ -94,7 +94,8 @@ public sealed class AuditOwnerRecordTests : IDisposable
             () => AuditOwnerRecord.Read(_folder.PathOf(Path.Combine("missing", AuditFolder.OwnerFileName))));
     }
 
-    // Only one creator succeeds; it forces the folder to disk, as for every file the writer creates.
+    // Only one creator succeeds; it forces the folder to disk, as for every file the writer creates. Outside Windows
+    // the file is the owner's alone (0600), as the lock file is.
     [Fact]
     public void CreateSucceedsOnceAndSyncsTheFolder()
     {
@@ -102,6 +103,11 @@ public sealed class AuditOwnerRecordTests : IDisposable
         var first = AuditOwnerRecord.Format(_boot, 0);
 
         Assert.True(AuditOwnerRecord.TryCreate(_folder.Root, OwnerPath, first, synced.Add));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(OwnerPath));
+        }
+
         var other = AuditOwnerRecord.Format(Guid.NewGuid(), 0);
         Assert.False(AuditOwnerRecord.TryCreate(_folder.Root, OwnerPath, other, synced.Add));
 

@@ -14,10 +14,9 @@ internal static class TestWriters
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
     // The lock retry and the owner record's poll are short so tests that wait for a lock or a record run fast. The
-    // retry after a fault, the write check and the stop timeout keep the writer's own values unless a test sets them.
-    // The owner record's heartbeat comes with the write check unless a test sets it, so that the writer's timers fall
-    // due together as before; its stale time is an hour unless a test sets it, so that a slow test machine never
-    // fails a writer for a late heartbeat, and only the tests of the owner record wait for one to go stale.
+    // retry after a fault, the write check, the stop timeout and the owner record's heartbeat (5 s, as the write check)
+    // and stale time keep the writer's own values unless a test sets them. A heartbeat that is slow by the clock
+    // faults the writer, so the heartbeat stays at 5 s also where a test checks the folder more often in real time.
     public static AuditWriterOptions Options(
         string folder,
         TimeProvider? time = null,
@@ -37,11 +36,8 @@ internal static class TestWriters
         TimeSpan? ownerHeartbeatInterval = null,
         TimeSpan? ownerStaleAfter = null,
         TimeSpan? ownerPollInterval = null,
-        Guid? bootId = null)
-    {
-        var heartbeat = ownerHeartbeatInterval ?? writeCheckInterval ?? AuditWriter.DefaultWriteCheckInterval;
-        var stale = TimeSpan.FromHours(1) > heartbeat * 4 ? TimeSpan.FromHours(1) : heartbeat * 4;
-        return new()
+        Guid? bootId = null,
+        Action<AuditOwnerOperation>? beforeOwnerRecord = null) => new()
         {
             Folder = folder,
             GatewayStart = new AuditGatewayStart(Version, Commit, BuildDate, PolicyHash, allowHttpIssuers),
@@ -59,12 +55,12 @@ internal static class TestWriters
             CheckWritable = checkWritable,
             SyncFolder = syncFolder,
             Metrics = metrics,
-            OwnerHeartbeatInterval = heartbeat,
-            OwnerStaleAfter = ownerStaleAfter ?? stale,
+            OwnerHeartbeatInterval = ownerHeartbeatInterval ?? AuditWriter.DefaultOwnerHeartbeatInterval,
+            OwnerStaleAfter = ownerStaleAfter ?? AuditWriter.DefaultOwnerStaleAfter,
             OwnerPollInterval = ownerPollInterval ?? TimeSpan.FromMilliseconds(20),
             BootId = bootId,
+            BeforeOwnerRecord = beforeOwnerRecord,
         };
-    }
 
     /// <summary>
     /// Starts a writer and waits until its start has ended with <paramref name="expected"/>. A writer that does not is

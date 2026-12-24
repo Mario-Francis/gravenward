@@ -18,7 +18,8 @@ namespace Gravenward.Audit.Writing;
 /// (AUD-9). Deny entries handed to <see cref="AppendDroppableAsync"/> are dropped and counted once the queue is 90% full, and the
 /// count recorded in a <c>denies_dropped</c> entry (section 7.7). While it holds the folder it keeps the owner
 /// record's heartbeat, and it stops writing for good once the record shows that another gateway has taken the folder
-/// over.
+/// over. After a heartbeat so slow that a takeover could have been written over unseen, it writes nothing until it has
+/// taken the record again as a takeover does.
 /// </summary>
 public sealed partial class AuditWriter : IAsyncDisposable
 {
@@ -56,6 +57,12 @@ public sealed partial class AuditWriter : IAsyncDisposable
     internal static readonly TimeSpan DefaultOwnerHeartbeatInterval = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan DefaultOwnerStaleAfter = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan DefaultOwnerPollInterval = TimeSpan.FromSeconds(1);
+
+    // Section 7.5: while a starting writer waits for or takes the owner record, a read, create or write of it that
+    // fails is tried again at the next poll, as an SMB share can refuse an open for a moment (a reconnect, or a record
+    // that a clean stop removed and the server has not let go of yet); only this many failures in a row, about 30 s
+    // at the 1 s poll, the stale time, fail the writer. A success starts the count again.
+    internal const int OwnerErrorLimit = 30;
 
     private const int _formatVersion = 1;
 
@@ -127,12 +134,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // Section 7.5, used only by the background task, and by DisposeAsync once that task has ended: the owner record as
     // this writer last wrote it, while it holds the folder or has written its record to take it over, and null once it
     // has lost it or let it go; the record it tried to write when that write failed, which a read back may find; its
-    // counter; and TimeProvider timestamps of the last heartbeat tried and of the last record written.
+    // counter; the TimeProvider timestamp of the last heartbeat tried; and whether a heartbeat was so slow that it may
+    // have written over another gateway's takeover, so that the writer must take the record again before it writes.
     private byte[]? _ownerRecord;
     private byte[]? _ownerRecordTried;
     private long _ownerCounter;
     private long _lastHeartbeatAt;
-    private long _lastOwnerWriteAt;
+    private bool _ownerUnsure;
 
     // Used only by the background task, and by DisposeAsync once that task has ended.
     private FileStream? _lockFile;
@@ -186,8 +194,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OwnerHeartbeatInterval, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OwnerPollInterval, TimeSpan.Zero);
 
-        // KeepOwner fails a heartbeat written the stale time less one interval after the one before, and the first
-        // heartbeat after a takeover comes two intervals after the takeover's write: the stale time is more than three.
+        // A live holder leaves its record unchanged for at most about two intervals (a takeover's or a retake's wait),
+        // so another gateway must wait longer than that, with room to spare, before it finds the record stale.
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OwnerStaleAfter, options.OwnerHeartbeatInterval * 3);
         _options = options;
         _logger = new GuardedLogger(options.Logger);
@@ -507,7 +515,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
         {
             if (await TakeLockAsync(_stopping.Token) && await TakeOwnershipAsync(_stopping.Token))
             {
-                await OpenChainAsync();
+                // Section 7.5: a heartbeat at once, so that the heartbeat's interval counts from here and not from the
+                // record's last write, and the time OpenChainAsync takes never counts against the new holder.
+                if (KeepOwner(force: true))
+                {
+                    await OpenChainAsync();
+                }
+
                 while (_phase != Phase.Done)
                 {
                     if (_phase == Phase.Ready)
@@ -660,65 +674,85 @@ public sealed partial class AuditWriter : IAsyncDisposable
     // record, or bytes that are not a record, are read every poll interval, and the folder is taken over only once they
     // have not changed for the stale time by this writer's own clock: it writes its own record over them, waits two
     // heartbeat intervals and reads the record back, and goes on only if it is still its own; otherwise it watches the
-    // record again. No clock is compared across hosts. False when the writer has failed.
+    // record again. No clock is compared across hosts. A read, create or write that fails is tried again at the next
+    // poll, and the watch starts over from the next good read, so a time when the record could not be read never
+    // counts toward the stale time; only OwnerErrorLimit failures in a row fail the writer. False when it has failed.
     private async Task<bool> TakeOwnershipAsync(CancellationToken cancellationToken)
     {
         var time = _options.TimeProvider;
+        var takeoverWait = _options.OwnerHeartbeatInterval * 2;
         byte[]? seen = null;
         var seenAt = 0L;
         var waited = false;
+        var errors = 0;
+
+        // When this writer last wrote, or tried to write, its record over another's: its own record found later counts
+        // only once the takeover's wait has passed since then, as a write that failed may still have reached the file.
+        long? wroteAt = null;
         while (true)
         {
             byte[]? found;
             try
             {
-                found = AuditOwnerRecord.Read(_ownerPath);
+                found = ReadOwner();
+                if (found is null)
+                {
+                    var record = AuditOwnerRecord.Format(_bootId, 0);
+                    if (CreateOwner(record))
+                    {
+                        HoldOwner(record, 0);
+                        LogOwnerTakenAfterWait(waited);
+                        return true;
+                    }
+
+                    // Another gateway created it meanwhile, or a removed record is not gone from the share yet: read it
+                    // at the next poll.
+                    errors = 0;
+                    seen = null;
+                    await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
+                    continue;
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                Fail($"cannot read the owner record {_ownerPath}: {Describe(ex)}");
-                return false;
-            }
-
-            if (found is null)
-            {
-                var record = AuditOwnerRecord.Format(_bootId, 0);
-                bool created;
-                try
+                if (!OwnerRecordFailed(ex, ref errors))
                 {
-                    created = AuditOwnerRecord.TryCreate(_folder, _ownerPath, record, SyncFolder);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    Fail($"cannot create the owner record {_ownerPath}: {Describe(ex)}");
                     return false;
                 }
 
-                if (created)
-                {
-                    HoldOwner(record, 0, time.GetTimestamp());
-                    LogOwnerTakenAfterWait(waited);
-                    return true;
-                }
-
-                // Another gateway created it meanwhile: read it.
+                seen = null;
+                await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
                 continue;
             }
 
+            errors = 0;
             if (AuditOwnerRecord.TryParse(found, out var bootId, out var counter) && bootId == _bootId)
             {
-                HoldOwner(found, counter, time.GetTimestamp());
-                LogOwnerTakenAfterWait(waited);
-                return true;
+                if (wroteAt is not { } at || time.GetElapsedTime(at) >= takeoverWait)
+                {
+                    HoldOwner(found, counter);
+                    LogOwnerTakenAfterWait(waited || wroteAt is not null);
+                    return true;
+                }
+
+                await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
+                continue;
             }
 
+            // Not this writer's: a stop must leave it.
+            _ownerRecord = null;
+            wroteAt = null;
+            ShowWaiting(new AuditWriterState(
+                AuditWriterStatus.WaitingForOwner,
+                $"the owner record {_ownerPath} holds another gateway's record (AUD-13)"));
             if (!waited)
             {
                 waited = true;
-                SetState(new AuditWriterState(
-                    AuditWriterStatus.WaitingForOwner,
-                    $"the owner record {_ownerPath} holds another gateway's record (AUD-13)"));
-                LogOwnerHeldElsewhere(_logger, _ownerPath, _options.OwnerStaleAfter.TotalSeconds);
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    LogOwnerHeldElsewhere(
+                        _logger, _ownerPath, Holder(found), _bootId, _options.OwnerStaleAfter.TotalSeconds);
+                }
             }
 
             // Raw bytes: any change, a cut record included, shows that someone is writing it.
@@ -729,7 +763,6 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
             else if (time.GetElapsedTime(seenAt) >= _options.OwnerStaleAfter)
             {
-                var takeoverWait = _options.OwnerHeartbeatInterval * 2;
                 if (_logger.IsEnabled(LogLevel.Warning))
                 {
                     LogOwnerStale(
@@ -738,40 +771,52 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
                 var mine = AuditOwnerRecord.Format(_bootId, 0);
                 byte[]? back;
-                long writtenAt;
                 try
                 {
-                    AuditOwnerRecord.Write(_ownerPath, mine);
-                    writtenAt = time.GetTimestamp();
-
-                    // Written, so a stop from here on removes it if it is still this writer's.
+                    // Before the write: one that fails may still reach the file, and a stop then removes it.
                     _ownerRecord = mine;
+                    wroteAt = time.GetTimestamp();
+                    WriteOwner(mine);
                     await Task.Delay(takeoverWait, time, cancellationToken);
-                    back = AuditOwnerRecord.Read(_ownerPath);
+                    back = ReadOwner();
                 }
                 catch (FileNotFoundException)
                 {
                     // Removed meanwhile, by a clean stop: create it.
                     _ownerRecord = null;
+                    wroteAt = null;
                     seen = null;
                     continue;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    Fail($"cannot write or read back the owner record {_ownerPath}: {Describe(ex)}");
-                    return false;
+                    // The record may be this writer's now: the next good read says, once the wait has passed.
+                    if (!OwnerRecordFailed(ex, ref errors))
+                    {
+                        return false;
+                    }
+
+                    seen = null;
+                    await Task.Delay(_options.OwnerPollInterval, time, cancellationToken);
+                    continue;
                 }
 
+                errors = 0;
                 if (back is not null && back.AsSpan().SequenceEqual(mine))
                 {
-                    HoldOwner(mine, 0, writtenAt);
+                    HoldOwner(mine, 0);
                     LogOwnerTaken(_logger, _ownerPath);
                     return true;
                 }
 
                 // Another gateway wrote it meanwhile, or removed it: start over, from what is there now.
                 _ownerRecord = null;
-                LogOwnerTakeoverLost(_logger, _ownerPath);
+                wroteAt = null;
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    LogOwnerTakeoverLost(_logger, _ownerPath, Holder(back));
+                }
+
                 seen = back;
                 seenAt = time.GetTimestamp();
                 continue;
@@ -781,14 +826,61 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
-    // The heartbeat's clock starts at the record's write: the first heartbeat after a takeover comes at once.
-    private void HoldOwner(byte[] record, long counter, long writtenAt)
+    // Section 7.5, while the writer waits for or takes the record: one more failure in a row. The first of a run of
+    // them is logged; the writer fails at OwnerErrorLimit. False when it has failed.
+    private bool OwnerRecordFailed(Exception exception, ref int errors)
+    {
+        errors++;
+        var problem = Describe(exception);
+        if (errors >= OwnerErrorLimit)
+        {
+            Fail(string.Create(
+                CultureInfo.InvariantCulture,
+                $"cannot read or write the owner record {_ownerPath} ({errors} tries in a row, the last: {problem})"));
+            return false;
+        }
+
+        ShowWaiting(new AuditWriterState(
+            AuditWriterStatus.WaitingForOwner,
+            $"cannot read or write the owner record {_ownerPath}: {problem}; trying again (AUD-13)"));
+        if (errors == 1 && _logger.IsEnabled(LogLevel.Warning))
+        {
+            LogOwnerRecordFailed(
+                _logger, _ownerPath, problem, _options.OwnerPollInterval.TotalSeconds, OwnerErrorLimit);
+        }
+
+        return true;
+    }
+
+    // Sets a waiting state only when it says something new, as the wait loop runs every poll interval.
+    private void ShowWaiting(AuditWriterState waiting)
+    {
+        var state = _state;
+        if (state.Status != waiting.Status || !string.Equals(state.Reason, waiting.Reason, StringComparison.Ordinal))
+        {
+            SetState(waiting);
+        }
+    }
+
+    // For the operating log: whose record the bytes are. Boot IDs are not secret.
+    private static string Holder(byte[]? record)
+    {
+        if (record is null)
+        {
+            return "no record";
+        }
+
+        return AuditOwnerRecord.TryParse(record, out var bootId, out _)
+            ? "boot ID " + bootId.ToString("D", CultureInfo.InvariantCulture)
+            : "bytes that are not a record";
+    }
+
+    // The heartbeat that follows at once (RunAsync) reads it back and writes it with the counter one higher.
+    private void HoldOwner(byte[] record, long counter)
     {
         _ownerRecord = record;
         _ownerRecordTried = null;
         _ownerCounter = counter;
-        _lastOwnerWriteAt = writtenAt;
-        _lastHeartbeatAt = writtenAt;
     }
 
     private void LogOwnerTakenAfterWait(bool waited)
@@ -799,18 +891,42 @@ public sealed partial class AuditWriter : IAsyncDisposable
         }
     }
 
+    private void BeforeOwnerRecord(AuditOwnerOperation operation) => _options.BeforeOwnerRecord?.Invoke(operation);
+
+    private byte[]? ReadOwner()
+    {
+        BeforeOwnerRecord(AuditOwnerOperation.Read);
+        return AuditOwnerRecord.Read(_ownerPath);
+    }
+
+    private bool CreateOwner(byte[] record)
+    {
+        BeforeOwnerRecord(AuditOwnerOperation.Create);
+        return AuditOwnerRecord.TryCreate(_folder, _ownerPath, record, SyncFolder);
+    }
+
+    private void WriteOwner(byte[] record)
+    {
+        BeforeOwnerRecord(AuditOwnerOperation.Write);
+        AuditOwnerRecord.Write(_ownerPath, record);
+    }
+
     private TimeSpan TimeToHeartbeat() =>
         _options.OwnerHeartbeatInterval - _options.TimeProvider.GetElapsedTime(_lastHeartbeatAt);
 
     // Section 7.5, the heartbeat, once an interval has passed since the last one, or now when forced: the record is
     // read back first. Another gateway's record, bytes that are not this writer's record, or no record at all mean
     // that another gateway has taken the folder over: the writer fails at once and writes nothing more. Otherwise it
-    // writes the record with its counter one higher and forces it to disk. A heartbeat whose write lands so long after
-    // the one before (the stale time less one interval) that another gateway may have found the record stale and
-    // written its own in between fails the writer too, as when the process was paused between the read and the write:
-    // that gateway, if there is one, then fails at its own next heartbeat, and nobody writes rather than two. A read
-    // or write that fails faults the writer, which tries again as after any fault, heartbeat first. False when the
-    // writer must not write.
+    // writes the record with its counter one higher and forces it to disk. A read or write that fails faults the
+    // writer, which tries again as after any fault, heartbeat first. False when the writer must not write.
+    //
+    // A takeover writes its record, waits two intervals and reads it back. So this heartbeat can write over a takeover
+    // unseen only if its write lands more than two intervals after its own read back: the takeover read back before
+    // that write and found its record, and the next heartbeat here finds this writer's record again. A heartbeat that
+    // takes one interval or more from before its read to after its forced write (a process paused between the two, or
+    // a share that stalled) is therefore treated as one that may have: the writer is faulted, not failed, writes
+    // nothing, and before it writes again takes the record again as a takeover does (RetakeOwnerAsync). One interval
+    // leaves a whole interval of room under the two that a takeover waits.
     private bool KeepOwner(bool force = false)
     {
         var time = _options.TimeProvider;
@@ -819,7 +935,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return true;
         }
 
-        _lastHeartbeatAt = time.GetTimestamp();
+        var startedAt = time.GetTimestamp();
+        _lastHeartbeatAt = startedAt;
         if (_ownerRecord is not { } mine)
         {
             LoseOwner("no longer holds this gateway's record");
@@ -829,7 +946,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
         var next = AuditOwnerRecord.Format(_bootId, _ownerCounter + 1);
         try
         {
-            var found = AuditOwnerRecord.Read(_ownerPath);
+            var found = ReadOwner();
             if (found is null)
             {
                 LoseOwner("is gone");
@@ -840,13 +957,13 @@ public sealed partial class AuditWriter : IAsyncDisposable
             if (!found.AsSpan().SequenceEqual(mine)
                 && !(_ownerRecordTried is { } tried && found.AsSpan().SequenceEqual(tried)))
             {
-                LoseOwner("no longer holds this gateway's record");
+                LoseOwner($"no longer holds this gateway's record (it holds {Holder(found)})");
                 return false;
             }
 
             _ownerRecordTried = next;
             _ownerCounter++;
-            AuditOwnerRecord.Write(_ownerPath, next);
+            WriteOwner(next);
         }
         catch (FileNotFoundException)
         {
@@ -861,16 +978,48 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
         _ownerRecord = next;
         _ownerRecordTried = null;
-        var sinceLast = time.GetElapsedTime(_lastOwnerWriteAt);
-        _lastOwnerWriteAt = time.GetTimestamp();
-        if (sinceLast >= _options.OwnerStaleAfter - _options.OwnerHeartbeatInterval)
+        var took = time.GetElapsedTime(startedAt);
+        if (took >= _options.OwnerHeartbeatInterval)
         {
-            LoseOwner(string.Create(
+            _ownerUnsure = true;
+            Fault(string.Create(
                 CultureInfo.InvariantCulture,
-                $"was written {sinceLast.TotalSeconds:0.#} s after the heartbeat before, long enough for a takeover"));
+                $"the owner record {_ownerPath} took {took.TotalSeconds:0.#} s to read back and write, long enough for "
+                    + "another gateway's takeover to have been written over; nothing is written until this gateway "
+                    + "has taken the record again (AUD-13)"));
             return false;
         }
 
+        return true;
+    }
+
+    // Section 7.5, the recovery after a heartbeat that may have written over a takeover (KeepOwner): the writer takes
+    // its record again as a takeover does. It writes its record (a heartbeat, which reads the record back first, so
+    // that another boot ID there still stops it at once), waits two intervals with nothing written, and reads it back
+    // (the next heartbeat, at once). Only if it is still its own does the writer go on; another gateway's record then
+    // means that gateway holds the folder, and this one stops for good. A heartbeat that fails or is slow again leaves
+    // it faulted, to try again at the next retry. A stop ends the wait. True when it may write.
+    private async Task<bool> RetakeOwnerAsync()
+    {
+        if (!KeepOwner(force: true))
+        {
+            return false;
+        }
+
+        var wait = _options.OwnerHeartbeatInterval * 2;
+        if (_logger.IsEnabled(LogLevel.Warning))
+        {
+            LogOwnerRetake(_logger, _ownerPath, wait.TotalSeconds);
+        }
+
+        await Task.Delay(wait, _options.TimeProvider, _stopping.Token);
+        if (!KeepOwner(force: true))
+        {
+            return false;
+        }
+
+        _ownerUnsure = false;
+        LogOwnerTaken(_logger, _ownerPath);
         return true;
     }
 
@@ -879,8 +1028,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     {
         _ownerRecord = null;
         _ownerRecordTried = null;
-        Fail($"the owner record {_ownerPath} {what}: another gateway may have taken over the audit folder, so this one "
-            + "writes nothing more (AUD-13)");
+        Fail(string.Create(
+            CultureInfo.InvariantCulture,
+            $"the owner record {_ownerPath} {what}: another gateway may have taken over the audit folder, so this one "
+                + $"(boot ID {_bootId:D}) writes nothing more (AUD-13)"));
     }
 
     // A clean stop, and any other stop of a writer that holds the folder, removes the record while it still holds what
@@ -898,10 +1049,11 @@ public sealed partial class AuditWriter : IAsyncDisposable
         _ownerRecordTried = null;
         try
         {
-            var found = AuditOwnerRecord.Read(_ownerPath);
+            var found = ReadOwner();
             if (found is not null
                 && (found.AsSpan().SequenceEqual(mine) || (tried is not null && found.AsSpan().SequenceEqual(tried))))
             {
+                BeforeOwnerRecord(AuditOwnerOperation.Remove);
                 File.Delete(_ownerPath);
             }
         }
@@ -991,14 +1143,15 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
             // Section 7.6: the file before an empty highest file is recovered first, so after file_rotated the entries
             // record the moves in file order.
-            if (found.PreviousPartialBytes > 0)
+            if (found.PreviousPartialBytes > 0
+                && !MovePartial(found.PreviousLogPath!, found.PreviousCompleteLength, found.PreviousPartialBytes))
             {
-                MovePartial(found.PreviousLogPath!, found.PreviousCompleteLength, found.PreviousPartialBytes);
+                return;
             }
 
-            if (found.PartialBytes > 0)
+            if (found.PartialBytes > 0 && !MovePartial(_logPath, found.CompleteLength, found.PartialBytes))
             {
-                MovePartial(_logPath, found.CompleteLength, found.PartialBytes);
+                return;
             }
 
             // Section 7.6: one chain_recovered for the fsyncs that failed since the last one was written.
@@ -1030,9 +1183,14 @@ public sealed partial class AuditWriter : IAsyncDisposable
             }
 
             // Section 7.5: a first log file that is not there yet is created, and the folder forced to disk, before it is
-            // opened, as a rotation creates the next one.
+            // opened, as a rotation creates the next one; after the heartbeat, if it is due (KeepOwner).
             if (createLog)
             {
+                if (!KeepOwner())
+                {
+                    return;
+                }
+
                 AuditFolder.CreateLogFile(_logPath, SyncFolder);
             }
 
@@ -1092,12 +1250,19 @@ public sealed partial class AuditWriter : IAsyncDisposable
     }
 
     // AUD-12: the partly written line goes to a .partial file of its own, and chain_recovered is to record its name and
-    // length, never its bytes (AUD-11).
-    private void MovePartial(string logPath, long completeLength, long partialBytes)
+    // length, never its bytes (AUD-11). The heartbeat comes first if it is due (section 7.5), as a recovery can take
+    // several creates and forced writes. False when the writer must not write.
+    private bool MovePartial(string logPath, long completeLength, long partialBytes)
     {
+        if (!KeepOwner())
+        {
+            return false;
+        }
+
         var partialFile = AuditFolder.MovePartial(logPath, completeLength, partialBytes, SyncFolder);
         LogPartialLineMoved(_logger, logPath, partialBytes, partialFile);
         _recovered.Add(new MovedPartial(partialFile, partialBytes));
+        return true;
     }
 
     private static JsonObject ChainRecoveredEntry(MovedPartial moved) => new()
@@ -1224,7 +1389,8 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // Faulted (proposal 6): closes the log file, after forcing to disk the lines written before the fault, and answers
     // every entry that arrives as failed, then after the retry interval recovers the folder as a start does, after a
-    // heartbeat (section 7.5). The heartbeat goes on meanwhile, as the writer still holds the folder. A stop ends it.
+    // heartbeat (section 7.5), or, after a heartbeat that may have written over a takeover, after taking the record
+    // again (RetakeOwnerAsync). The heartbeat goes on meanwhile, as the writer still holds the folder. A stop ends it.
     private async Task RetryAsync()
     {
         await CloseLogAsync();
@@ -1264,7 +1430,7 @@ public sealed partial class AuditWriter : IAsyncDisposable
             return;
         }
 
-        if (KeepOwner(force: true))
+        if (_ownerUnsure ? await RetakeOwnerAsync() : KeepOwner(force: true))
         {
             await OpenChainAsync();
         }
@@ -1509,11 +1675,18 @@ public sealed partial class AuditWriter : IAsyncDisposable
 
     // One write of whole lines, then a flush to the operating system; the callers whose lines they are hear of it now,
     // before the sync (AUD-10). After a failure the file may end in part of a line, which recovery moves aside (AUD-12).
+    // The heartbeat comes first if it is due (section 7.5): a batch that spans a rotation, or the writer's own entries
+    // after a recovery, write more than once, and no write lands long after the record was last read back.
     private async Task<bool> FlushAsync()
     {
         if (_batch.WrittenCount == 0)
         {
             return true;
+        }
+
+        if (!KeepOwner())
+        {
+            return false;
         }
 
         var startedAt = _options.TimeProvider.GetTimestamp();
@@ -1555,9 +1728,15 @@ public sealed partial class AuditWriter : IAsyncDisposable
     }
 
     // AUD-7 (proposal 3): the old file is forced to disk and closed before the next-numbered one is created, so the new
-    // file never holds entries while the old one's last entries may not be on disk.
+    // file never holds entries while the old one's last entries may not be on disk. The heartbeat comes first if it is
+    // due (section 7.5).
     private async Task<bool> RotateAsync()
     {
+        if (!KeepOwner())
+        {
+            return false;
+        }
+
         var oldName = Path.GetFileName(_logPath);
         if (_logNumber >= AuditFolder.LastLogNumber)
         {
@@ -1982,9 +2161,10 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private static partial void LogStopWaitEnded(ILogger logger, double seconds, string logPath);
 
     [LoggerMessage(EventId = 17, EventName = "audit_owner_held_elsewhere", Level = LogLevel.Warning,
-        Message = "the owner record {OwnerPath} holds another gateway's record; not ready until it has not changed for "
-            + "{Seconds} s (AUD-13)")]
-    private static partial void LogOwnerHeldElsewhere(ILogger logger, string ownerPath, double seconds);
+        Message = "the owner record {OwnerPath} holds another gateway's record ({Holder}; this gateway's boot ID is "
+            + "{BootId}); not ready until it has not changed for {Seconds} s (AUD-13)")]
+    private static partial void LogOwnerHeldElsewhere(
+        ILogger logger, string ownerPath, string holder, Guid bootId, double seconds);
 
     [LoggerMessage(EventId = 18, EventName = "audit_owner_stale", Level = LogLevel.Warning,
         Message = "the owner record {OwnerPath} has not changed for {Seconds} s: taking the audit folder over, and "
@@ -1992,9 +2172,9 @@ public sealed partial class AuditWriter : IAsyncDisposable
     private static partial void LogOwnerStale(ILogger logger, string ownerPath, double seconds, double waitSeconds);
 
     [LoggerMessage(EventId = 19, EventName = "audit_owner_takeover_lost", Level = LogLevel.Warning,
-        Message = "another gateway wrote the owner record {OwnerPath} during the takeover; still not ready, and "
-            + "watching the record again (AUD-13)")]
-    private static partial void LogOwnerTakeoverLost(ILogger logger, string ownerPath);
+        Message = "another gateway wrote or removed the owner record {OwnerPath} during the takeover (it holds "
+            + "{Holder}); still not ready, and watching the record again (AUD-13)")]
+    private static partial void LogOwnerTakeoverLost(ILogger logger, string ownerPath, string holder);
 
     [LoggerMessage(EventId = 20, EventName = "audit_owner_taken", Level = LogLevel.Information,
         Message = "took the owner record {OwnerPath}")]
@@ -2004,6 +2184,18 @@ public sealed partial class AuditWriter : IAsyncDisposable
         Message = "cannot remove the owner record {OwnerPath} at the stop: {Problem}; the next start waits until it "
             + "has not changed for {Seconds} s")]
     private static partial void LogOwnerReleaseFailed(ILogger logger, string ownerPath, string problem, double seconds);
+
+    [LoggerMessage(EventId = 22, EventName = "audit_owner_record_failed", Level = LogLevel.Warning,
+        Message = "cannot read or write the owner record {OwnerPath}: {Problem}; still not ready, trying again every "
+            + "{Seconds} s, and watching the record from the start once it can be read; the writer fails after "
+            + "{Limit} failures in a row (AUD-13)")]
+    private static partial void LogOwnerRecordFailed(
+        ILogger logger, string ownerPath, string problem, double seconds, int limit);
+
+    [LoggerMessage(EventId = 23, EventName = "audit_owner_retake", Level = LogLevel.Warning,
+        Message = "taking the owner record {OwnerPath} again: written, and read back in {WaitSeconds} s before "
+            + "anything more is written (AUD-13)")]
+    private static partial void LogOwnerRetake(ILogger logger, string ownerPath, double waitSeconds);
 
     private readonly record struct MovedPartial(string PartialFile, long PartialBytes);
 

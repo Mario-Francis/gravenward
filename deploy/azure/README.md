@@ -108,7 +108,8 @@ and its owner record. Updates therefore stop the old revision first, with a shor
 ## Updating (DEP-2)
 
 **Always update with `update.sh`.** Never update the gateway through the portal or with `az containerapp update`
-alone: either makes a new revision while the old one runs, and the new one would wait for the lock the old one holds.
+alone: either makes a new revision while the old one runs, and the new one would wait for the old one's owner record
+(and, on the same host, its lock) as long as the old one runs.
 `update.sh` deploys a changed parameter file (or template) with the old gateway stopped first, so that two writers
 never share one chain; each update has a short outage.
 
@@ -174,12 +175,17 @@ What guards the chain across hosts is the **owner record**, `gravenward.owner` i
 seconds, each write forced to disk. A gateway that starts and finds another gateway's record stays not ready while
 the counter moves, and takes the folder over only once the record has not changed for 30 seconds by its own clock (no
 clock is compared across hosts): it writes its own record, waits 10 seconds and reads it back, and opens the chain
-only if the record is still its own. Before each heartbeat the holder reads the record back, and once it finds
-another boot ID there it stops writing at once and reports not ready for good, until it is restarted; a holder that
-was paused past the 30 seconds (or whose heartbeat is otherwise late enough for a takeover) does the same. The CI job
-checks each of these cases: the second gateway is never ready while the first runs, is ready about 40 seconds after
-the first is killed, two gateways racing for a stale record leave one writer, a paused holder writes nothing after
-another took over, and the chain verifies.
+only if the record is still its own. Before each heartbeat, and before a write once a heartbeat is due, the holder
+reads the record back, and once it finds another boot ID there it stops writing at once and reports not ready for
+good, until it is restarted; a holder that was paused past the 30 seconds finds that at its first heartbeat after the
+pause, before it writes anything. A heartbeat that takes 5 seconds or more from its read to its forced write (an SMB
+stall, or a pause between the two) could have written over another gateway's takeover unseen, so the holder then
+writes nothing until it has taken the record again as a takeover does (write, wait 10 seconds, read back): it is
+ready again about 15 seconds later if no other gateway is there, and stops for good if one is. Reads and writes of
+the record that fail are tried again. The CI job checks each of these cases: the second gateway is never ready while
+the first runs, is ready about 40 seconds after the first is killed, two gateways racing for a stale record leave one
+writer, a paused holder writes nothing after another took over, a clean stop with two gateways waiting on two
+mounts leaves one writer, and the chain verifies.
 
 What this means for operations:
 
@@ -193,10 +199,21 @@ What this means for operations:
   wait after a crash, and only when you are certain that no gateway runs on the share.
 - Backups and copies of the folder may include `gravenward.owner` and `gravenward.lock`; neither is part of the chain,
   `gravenward verify` ignores both, and neither should be restored into a folder a gateway uses.
-- The gateway logs `audit_owner_held_elsewhere` when it waits for another gateway's record, `audit_owner_stale` and
-  `audit_owner_taken` when it takes the folder over, and `audit_failed` with the reason when it stops because another
-  gateway has taken over. A replica that keeps logging `audit_owner_held_elsewhere` means another gateway is writing
-  to the share: find it before anything else.
+- The gateway logs `audit_owner_held_elsewhere` when it waits for another gateway's record, with the other
+  gateway's boot ID (when the record can be read as one) and its own; `audit_owner_stale` and `audit_owner_taken`
+  when it takes the folder over; `audit_owner_record_failed` once when the record cannot be read or written for a
+  while (it fails after 30 such tries in a row); `audit_faulted` and `audit_owner_retake` after a slow heartbeat; and
+  `audit_failed` with the reason, both boot IDs included, when it stops because another gateway has taken over. Boot
+  IDs are not secret; the holder's is also in `gravenward.owner` itself. A replica that keeps logging
+  `audit_owner_held_elsewhere` means another gateway is writing to the share: find it before anything else.
+- **A gateway that stopped because another took over stays not ready, and nothing restarts it.** Its liveness probe
+  still answers 200 (it is running, only not ready), so the platform neither restarts the replica nor sends it
+  traffic. Once you have found the other writer and stopped it (a second app or revision on the share, or a
+  replica the platform left running), restart the revision as `update.sh` does, not with `az containerapp revision
+  restart` (see "After changing the policy or the CA"): `az containerapp revision deactivate`, wait until `az
+  containerapp revision show` reports it inactive and `Stopped` with no replica left, then `az containerapp revision
+  activate`. The new replica is ready at once if the other writer stopped cleanly, which removes its record, and
+  about 40 seconds later if it was killed, as after a crash.
 
 ## OpenTelemetry route (DEP-1, ANC-3)
 
@@ -295,19 +312,21 @@ Next time, go back to index 0 the same way and renew `secondary`.
 
 ### Handles left open after a crash
 
-If a replica's host fails, its SMB handles on the share, and the lock on `gravenward.lock` with them, may stay open
-until the service times them out, and the next replica stays not ready until then (AUD-13). Its owner record stays
-too, and the next replica waits about 40 seconds for it as after any crash (see "Audit lock on Azure Files"); the
-owner record is never held open, so it needs no handle closed. List and close the handles:
+If a replica's host fails, its SMB handles on the share, the one on `gravenward.lock` among them, may stay open until
+the service times them out. The lock does not reliably reach across SMB clients (see "Audit lock on Azure Files"),
+so such a handle may or may not keep the next replica, on another host, not ready meanwhile; what the next replica
+always waits for is the dead one's owner record, about 40 seconds as after any crash. The owner record is never
+held open, so it needs no handle closed. If the next replica stays not ready well past that and logs
+`audit_lock_held_elsewhere`, list and close the handles:
 
 ```sh
 az storage share list-handle --account-name <account> --name audit --recursive --auth-mode login --enable-file-backup-request-intent
 az storage share close-handle --account-name <account> --name audit --path gravenward.lock --close-all --auth-mode login --enable-file-backup-request-intent
 ```
 
-Close handles only when no gateway is running on the share: closing a live gateway's lock handle lets a second
-writer in. The storage account accepts only the infrastructure subnet, so these need a temporary IP rule for your
-address on the account's firewall, removed after:
+Close handles only when no gateway is running on the share: a live gateway's lock handle is what keeps a second gateway
+on the same host out, and its owner record alone would then guard the chain. The storage account accepts only the
+infrastructure subnet, so these need a temporary IP rule for your address on the account's firewall, removed after:
 
 ```sh
 az storage account network-rule add --resource-group <group> --account-name <account> --ip-address <your address>

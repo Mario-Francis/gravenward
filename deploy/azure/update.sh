@@ -12,9 +12,11 @@ Usage: deploy/azure/update.sh --resource-group <group> --parameters <file>.bicep
                               [--template <file>.bicep] [--app <name>] [--timeout <seconds>] [--yes]
 
 Updates the gateway that deploy/azure/main.bicep deployed in the resource group, with a short outage. A new revision
-cannot take the audit lock (gravenward.lock, AUD-13) while the old revision holds it, so the old one is stopped first
-and the new one started after it (DEP-2). Never update the gateway through the portal or with az containerapp update
-alone: use this script for every change, the policy, the CA file and storageKeyIndex included.
+cannot become ready while the old revision holds the audit folder (AUD-13): the owner record (gravenward.owner)
+keeps it out from another host, where the audit lock (gravenward.lock) may not reach, and the lock from the same
+host. So the old one is stopped first and the new one started after it (DEP-2). Never update the gateway through
+the portal or with az containerapp update alone: use this script for every change, the policy, the CA file and
+storageKeyIndex included.
 
   1. Checks that az is signed in (and shows the subscription), that the app exists and is in Single revision mode,
      validates the deployment (az deployment group validate), and checks with az deployment group what-if that the
@@ -24,7 +26,8 @@ alone: use this script for every change, the policy, the CA file and storageKeyI
   2. Shows the active revision and, unless --yes, asks for confirmation.
   3. Deactivates every active revision (az containerapp revision deactivate) and waits until the old revision is
      inactive and Stopped with no replica left, so that the old gateway has stopped (it has up to 60 s, its
-     termination grace period) and released the audit lock. The gateway is unavailable from here on.
+     termination grace period) and let go of the audit lock and the owner record. The gateway is unavailable from
+     here on.
   4. Deploys (az deployment group create).
   5. Starts the new revision. A change under the app's template (the image, cpu, memory, mounts, and adding or
      removing upstreamCaPem, which changes the files of the secret volume) makes a new revision, which the platform

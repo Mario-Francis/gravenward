@@ -29,18 +29,26 @@ Then it runs the built gateway (dotnet Gravenward.Gateway.dll) with a public-onl
 GRAVENWARD_AUDIT_DIR on the brl mounts, one folder of the share through both, each instance on its own ports, and
 checks, with the owner record's stale time of 30 s and the takeover's 10 s:
 
-  1. A on mount A is ready; B on mount B is never ready over 50 s while A runs, and A stays ready.
-  2. After a kill -9 of A, B is ready within 60 s, and not sooner than 25 s: it waited for A's record to go stale.
+  1. A on mount A is ready; B on mount B is never ready over 50 s while A runs, and A stays ready. B's log says what
+     kept it not ready (the lock, if it reached across the mounts, or the owner record): either passes AUD-13.
+  2. After a kill -9 of A, B is ready within 60 s, and not sooner than 33 s: it waited for A's record to go stale
+     (30 s from the last change it saw, which A made up to 5 s before the kill) and read it back (10 s), less 2 s
+     for the polls and the cifs attribute cache.
   3. A paused holder fences itself: A2 starts on mount A, B is stopped with SIGSTOP until A2 has taken over (more
      than 30 s), then continued with SIGCONT and sent requests. 15 s later B is not ready and has logged why, nothing
-     was written after A2 took over, and A2 is still ready.
+     was written after A2 took over, and A2 is still ready. This needs the lock not to reach across the mounts (the
+     paused B would keep it, and A2 could never take over), so it first checks that in step 1 B got past the lock
+     and waited for the owner record.
   4. Two starters racing on a stale record leave one writer: after a kill -9 of A2 and B, C (mount A) and D (mount B)
      start at once; one is ready within 90 s, and 20 s later exactly one of them is ready.
   5. A clean stop removes the record: the one that is ready exits 0 after SIGTERM and gravenward.owner is gone; E on
      mount B is then ready within 20 s.
-  6. gravenward verify (the CLI) checks the folder: it exits 0 (so no bad_json and no break in the chain), and the
-     chain holds one chain_start, five gateway_start entries (A, B, A2, the winner of 4 and E) and two gateway_stop
-     entries (the winner and E), so neither the paused B nor the loser of 4 wrote anything.
+  6. A clean stop with two waiters on different mounts leaves one writer: F (mount A) and G (mount B) start while E
+     runs and are not ready; E exits 0 after SIGTERM; one of F and G is ready within 20 s, and 15 s later exactly
+     one is. The other is killed, and the one that is ready exits 0 after SIGTERM.
+  7. gravenward verify (the CLI) checks the folder: it exits 0 (so no bad_json and no break in the chain), and the
+     chain holds one chain_start, six gateway_start entries (A, B, A2, the winners of 4 and 6, and E) and three
+     gateway_stop entries (those winners and E), so neither the paused B nor the losers of 4 and 6 wrote anything.
 
 Then the gateways' logs, the CLI's report and a SUMMARY block.
 
@@ -593,6 +601,7 @@ chain_a=$brl_a/brl
 chain_b=$brl_b/brl
 guard_b=
 guard_cd=
+guard_fg=
 
 echo
 echo "gateway, default mounts (brl), audit folder brl/ on the share, through mount A ($chain_a) and mount B ($chain_b):"
@@ -610,7 +619,17 @@ else
   check no "B on mount B never ready over 50 s while A runs, and A ready throughout: $held_why"
 fi
 guard_b=$(guard_of B)
-echo "  B was kept not ready by: $guard_b"
+# Either guard passes AUD-13 here: what matters is that B was kept not ready. Which one it was is reported, and step 3
+# checks the one it needs.
+case $guard_b in
+  neither*) ok=no ;;
+  *) ok=yes ;;
+esac
+check "$ok" "B kept not ready by the lock or the owner record: $guard_b"
+b_passed_lock=no
+if logged B '"event":"audit_owner_held_elsewhere"'; then
+  b_passed_lock=yes
+fi
 echo "  owner record: $(owner_record)"
 
 echo "2. a crashed holder: B is ready once A's record is stale"
@@ -621,14 +640,21 @@ succeeds wait_ready "$pid_b" 18212 60
 b_ready=$ok
 waited=$((SECONDS - killed_at))
 check "$b_ready" "B ready within 60 s of the kill (after $waited s; last answer: $ready_answer)"
+# 30 s stale and 10 s read back, from the last change of A's record that B saw: up to 5 s before the kill (A's
+# heartbeat), less 2 s for B's 1 s poll and the other mount's attribute cache.
 ok=no
-if [ "$b_ready" = yes ] && [ "$waited" -ge 25 ]; then
+if [ "$b_ready" = yes ] && [ "$waited" -ge 33 ]; then
   ok=yes
 fi
-check "$ok" "B waited for the record to go stale: ready $waited s after the kill, not sooner than 25 s"
+check "$ok" "B waited for the record to go stale: ready $waited s after the kill, not sooner than 33 s"
 echo "  owner record: $(owner_record)"
 
 echo "3. a paused holder fences itself: B is stopped while A2 takes over, then continued"
+# The premise: the lock does not reach across the mounts. If it did, the paused B would keep it, A2 (on the other
+# mount) could never take over, and this step would not test the owner record at all. In step 1, B got past the lock
+# that A held and waited for A's owner record only if the lock did not reach.
+premise="the lock did not reach across the mounts, as this step needs: in step 1 B got past A's lock and waited"
+check "$b_passed_lock" "$premise for the owner record ($guard_b)"
 start_gateway A2 "$chain_a" 18221 18222
 pid_a2=$gateway_pid
 sleep 5
@@ -713,11 +739,56 @@ start_gateway E "$chain_b" 18251 18252
 pid_e=$gateway_pid
 succeeds wait_ready "$pid_e" 18252 20
 check "$ok" "E on mount B ready within 20 s (last answer: $ready_answer)"
+
+echo "6. a clean stop with two waiters on different mounts leaves one writer"
+start_gateway F "$chain_a" 18261 18262
+pid_f=$gateway_pid
+start_gateway G "$chain_b" 18271 18272
+pid_g=$gateway_pid
+if stays_not_ready "$pid_f" 18262 5 "$pid_e" 18252; then
+  check yes "F on mount A not ready over 5 s while E runs, and E ready throughout"
+else
+  check no "F on mount A not ready over 5 s while E runs, and E ready throughout: $held_why"
+fi
+fails is_ready 18272
+check "$ok" "G on mount B not ready while E runs (answer: $ready_answer)"
 kill_gateway "$pid_e" TERM
 succeeds [ "$stopped" = 'exited with 0' ]
 check "$ok" "E exits 0 after SIGTERM ($stopped)"
+released_at=$SECONDS
+ok=no
+while [ $((SECONDS - released_at)) -lt 20 ]; do
+  if is_ready 18262 || is_ready 18272; then
+    ok=yes
+    break
+  fi
+  sleep 0.5
+done
+check "$ok" "F or G ready within 20 s of E's stop (after $((SECONDS - released_at)) s)"
+sleep 15
+succeeds is_ready 18262
+f_ready=$ok
+succeeds is_ready 18272
+g_ready=$ok
+case $f_ready$g_ready in
+  yesno | noyes) ok=yes ;;
+  *) ok=no ;;
+esac
+check "$ok" "exactly one ready 15 s later (F: $f_ready, G: $g_ready)"
+if [ "$f_ready" = yes ]; then
+  winner=F pid_winner=$pid_f loser=G pid_loser=$pid_g
+else
+  winner=G pid_winner=$pid_g loser=F pid_loser=$pid_f
+fi
+guard_fg="F: $(guard_of F); G: $(guard_of G)"
+echo "  ready: $winner; kept not ready: $guard_fg; owner record: $(owner_record)"
+kill_gateway "$pid_loser" KILL
+echo "  kill -9 of $loser: $stopped"
+kill_gateway "$pid_winner" TERM
+succeeds [ "$stopped" = 'exited with 0' ]
+check "$ok" "$winner exits 0 after SIGTERM ($stopped)"
 
-echo "6. the chain"
+echo "7. the chain"
 verify_code=0
 dotnet "$cli_dll" verify "$chain_a" --json > "$work/verify.json" 2> "$work/verify.err" || verify_code=$?
 succeeds [ "$verify_code" -eq 0 ]
@@ -725,8 +796,8 @@ check "$ok" "gravenward verify exits 0 (exit $verify_code)"
 fails grep -q bad_json "$work/verify.json"
 check "$ok" "the report names no bad_json"
 counts=$(python3 -I "$counter" "$chain_a" 2> "$work/count.err") || counts="(the count failed: $(cat "$work/count.err"))"
-succeeds [ "$counts" = '1 5 2' ]
-check "$ok" "one chain_start, five gateway_start and two gateway_stop entries (counted: $counts)"
+succeeds [ "$counts" = '1 6 3' ]
+check "$ok" "one chain_start, six gateway_start and three gateway_stop entries (counted: $counts)"
 
 echo
 for name in $instances; do
@@ -758,6 +829,7 @@ echo "  kernel, nobrl mount:   second flock in the holder:     $nobrl_probe_seco
 echo "  kernel, nobrl mount:   flock from another mount:       $nobrl_probe_other"
 echo "  B, while A ran, was kept not ready by:                 $guard_b"
 echo "  the racing starters were kept not ready by:            $guard_cd"
+echo "  the waiters at the clean stop were kept not ready by:  $guard_fg"
 echo "  gateway checks:$checks"
 if [ "$failed" -gt 0 ]; then
   echo "  result: $failed gateway check(s) failed"

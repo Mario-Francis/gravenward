@@ -136,6 +136,36 @@ public sealed class HealthPortTests : IDisposable
         }
     }
 
+    // T21: AUD-13, section 7.5 through the health port. Not ready, though live and with every issuer loaded, while the
+    // owner record holds another gateway's (one on another host, where the lock may not reach); the writer's own tests
+    // cover the 30 s wait. Ready at once when the record is gone, as after that gateway's clean stop.
+    [Fact]
+    public async Task NotReadyWhileTheOwnerRecordIsAnotherGateways()
+    {
+        var ownerPath = Path.Combine(_audit.Folder, AuditFolder.OwnerFileName);
+        await File.WriteAllBytesAsync(
+            ownerPath, AuditOwnerRecord.Format(Guid.NewGuid(), 42), TestContext.Current.CancellationToken);
+        var idp = new FakeIdentityProvider("idp", _authority, _key);
+        await using var host = await StartAsync(idp);
+        var health = host.Ports[1];
+        var registry = host.App.Services.GetRequiredService<IssuerRegistry>();
+        var writer = host.App.Services.GetRequiredService<AuditWriter>();
+        Assert.True(await WaitUntilAsync(() => registry.AllLoaded), "the issuer did not load");
+        Assert.True(
+            await WaitUntilAsync(() => writer.State.Status == AuditWriterStatus.WaitingForOwner),
+            $"the writer is not waiting for the owner record: {writer.State.Status} {writer.State.Reason}");
+
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(health, "/healthz/live")).Status);
+        var ready = await GetAsync(health, "/healthz/ready");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.Status);
+        Assert.Equal("""{"status":"not_ready"}""", ready.Body);
+        Assert.False(File.Exists(_audit.FirstLogPath));
+
+        File.Delete(ownerPath);
+        Assert.True(await WaitUntilReadyAsync(health), $"the gateway did not become ready: {writer.State.Reason}");
+        Assert.Equal(2, CheckedLineCount(_audit.FirstLogPath));
+    }
+
     // T11: section 7.5 through the health port. An append refused because the audit queue is full makes the gateway not
     // ready; it is ready again on its own once a write has succeeded and the queue is below half full. The writer's
     // seams give it a queue of 2 and a log whose writes the test holds.

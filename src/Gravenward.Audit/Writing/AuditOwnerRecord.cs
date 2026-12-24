@@ -135,22 +135,29 @@ internal static class AuditOwnerRecord
     /// <summary>
     /// Creates the file with <paramref name="record"/>, forces it to disk and then the folder, as the writer does for
     /// the files it creates. False when the file is already there: only one creator can succeed, on an SMB share too,
-    /// where the server creates the file or refuses. Any other failure throws.
+    /// where the server creates the file or refuses. Any other failure throws. Outside Windows the file is created
+    /// with mode 0600, as the lock file is (less the umask); on a cifs mount the mount's file_mode applies instead.
     /// </summary>
     public static bool TryCreate(string folder, string path, byte[] record, Action<string> syncFolder)
     {
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(syncFolder);
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = 0,
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
         var created = false;
         try
         {
-            using var stream = new FileStream(path, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.ReadWrite | FileShare.Delete,
-                BufferSize = 0,
-            });
+            using var stream = new FileStream(path, options);
             created = true;
             stream.Write(record);
             stream.Flush(flushToDisk: true);
@@ -179,11 +186,10 @@ internal static class AuditOwnerRecord
             BufferSize = 0,
         });
         stream.Write(record);
-        if (stream.Length != record.Length)
-        {
-            stream.SetLength(record.Length);
-        }
 
+        // Always, rather than after comparing the length: an SMB client may answer the length from a size it has
+        // cached, and the call costs one request.
+        stream.SetLength(record.Length);
         stream.Flush(flushToDisk: true);
     }
 }
