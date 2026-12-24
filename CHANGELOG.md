@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Project files (T27): `SECURITY.md` (REL-4: vulnerabilities reported only through GitHub private vulnerability reporting, a target to acknowledge within 7 days, what to include, the supported versions and how to verify a release), `SUPPORT.md` (REL-7: security fixes for the latest v0 minor release, monthly Dependabot updates with security updates as they come, questions and bugs in GitHub issues), `CONTRIBUTING.md` (REL-8: building and testing as CI does, an issue before a large change, one pull request per change, signed commits, the licence and logging rules of `AGENTS.md`, tests and a changelog line for every change, requirement IDs, no CLA and no DCO) and `CODE_OF_CONDUCT.md` (REL-8: the Contributor Covenant 2.1, unchanged but for the enforcement contact, which the maintainer is still to set), linked from the README.
+
 ## [0.1.0-rc.1] - 2026-12-24
 
 ### Added

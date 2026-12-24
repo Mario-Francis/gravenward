@@ -206,6 +206,13 @@ The [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/Mario-Franc
 
 A tag `vX.Y.Z` (or `vX.Y.Z-<pre-release>`, such as `v0.1.0-rc.1`) on `main` runs `.github/workflows/release.yml`, which publishes the signed gateway image with attested SBOMs to GitHub Container Registry and creates the GitHub release (REL-2, REL-3, REL-6); [docs/deploy.md](docs/deploy.md#releases) shows how to verify it.
 
+## Contributing and support
+
+- [Contributing](CONTRIBUTING.md): building, testing and pull requests
+- [Code of Conduct](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1)
+- [Support](SUPPORT.md): questions, bugs, supported versions and dependency updates
+- [Security policy](SECURITY.md): report a vulnerability privately, never in a public issue
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
