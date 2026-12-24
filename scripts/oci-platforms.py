@@ -64,6 +64,23 @@ def check_blob(layout, digest):
         raise LayoutError(f"blob {digest} does not have that digest")
 
 
+def json_object(data, what):
+    try:
+        value = json.loads(data)
+    except ValueError as error:
+        raise LayoutError(f"{what} is not JSON: {error}") from None
+    if not isinstance(value, dict):
+        raise LayoutError(f"{what} is not a JSON object")
+    return value
+
+
+def descriptors_of(document, what):
+    descriptors = document.get("manifests") or []
+    if not isinstance(descriptors, list) or not all(isinstance(d, dict) for d in descriptors):
+        raise LayoutError(f"the manifests of {what} are not a list of JSON objects")
+    return descriptors
+
+
 def platform_name(descriptor):
     platform = descriptor.get("platform") or {}
     name = f"{platform.get('os', 'unknown')}/{platform.get('architecture', 'unknown')}"
@@ -72,18 +89,18 @@ def platform_name(descriptor):
 
 def split(layout, out, digest, platforms, labels):
     try:
-        top = json.loads((layout / "index.json").read_text(encoding="utf-8"))
+        top = (layout / "index.json").read_text(encoding="utf-8")
     except (OSError, ValueError) as error:
         raise LayoutError(f"index.json cannot be read: {error}") from None
-    descriptors = top.get("manifests") or []
+    descriptors = descriptors_of(json_object(top, "index.json"), "index.json")
     if len(descriptors) != 1 or descriptors[0].get("mediaType") not in INDEX_TYPES:
         raise LayoutError("index.json does not hold exactly one descriptor, that of an image index")
     if descriptors[0].get("digest") != digest:
         raise LayoutError(f"the image index is {descriptors[0].get('digest')}, not {digest}")
-    index = json.loads(read_blob(layout, digest))
+    index = json_object(read_blob(layout, digest), f"the image index {digest}")
 
     manifests = {}
-    for descriptor in index.get("manifests") or []:
+    for descriptor in descriptors_of(index, "the image index"):
         name = platform_name(descriptor)
         if name == "unknown/unknown":
             raise LayoutError(f"the image index lists {descriptor.get('digest')} with no platform (an attestation?)")
@@ -97,8 +114,8 @@ def split(layout, out, digest, platforms, labels):
     results = [("index", digest)]
     for name in platforms:
         descriptor = manifests[name]
-        manifest = json.loads(read_blob(layout, descriptor["digest"]))
-        config = json.loads(read_blob(layout, manifest["config"]["digest"]))
+        manifest = json_object(read_blob(layout, descriptor["digest"]), f"{name}'s manifest")
+        config = json_object(read_blob(layout, manifest["config"]["digest"]), f"{name}'s configuration")
         found = (config.get("config") or {}).get("Labels") or {}
         for key, value in labels:
             if found.get(key) != value:
@@ -139,7 +156,7 @@ def main(argv):
     except LayoutError as error:
         print(f"{args.layout}: {error}", file=sys.stderr)
         return 1
-    except (KeyError, TypeError, ValueError) as error:
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
         print(f"{args.layout}: a manifest is not valid: {error!r}", file=sys.stderr)
         return 1
     except OSError as error:

@@ -9,7 +9,7 @@ name: Release
 # they have write permissions, and they run only on a tag push to this repository, so no input or step of a dry run
 # can reach them. A dry run rehearses the newest release section of CHANGELOG.md, or the version given.
 #
-# Jobs, in order, each needing the one before: gates (main ancestry, CHANGELOG section, code scanning alerts), image
+# Jobs, in order, each needing the one before: gates (main ancestry, CHANGELOG section, CodeQL alerts), image
 # (build once to an OCI layout, Trivy on each platform, SBOMs checked), publish (push of that same layout by digest,
 # SBOMs from the registry, sign, attest, verify) and release. A failed gate or check pushes nothing.
 
@@ -56,6 +56,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      latest: ${{ steps.version.outputs.latest }}
+      repository-checks: ${{ steps.code-scanning.outputs.repository-checks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,13 +90,19 @@ jobs:
             *-*) prerelease=true ;;
             *) prerelease=false ;;
           esac
+          # `latest` moves only forward: a release of an older line (a 1.4.1 after 2.0.0) leaves it where it is.
+          latest=false
+          if [ "$EVENT" = push ] && [ "$prerelease" = false ]; then
+            latest=$(git tag --list 'v*.*.*' | python3 -I scripts/release-notes.py --is-highest "$version")
+          fi
           {
             echo "version=$version"
             echo "tag=$tag"
             echo "prerelease=$prerelease"
+            echo "latest=$latest"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### Release $tag (pre-release: $prerelease, $EVENT)"
+            echo "### Release $tag (pre-release: $prerelease, latest: $latest, $EVENT)"
             cat "$RUNNER_TEMP/changes.md"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -116,17 +124,44 @@ jobs:
         # or critical; an alert of a query with no security severity (not a security query) blocks when its severity
         # is error. A security alert's severity says nothing of its security severity, so a medium one never blocks.
         # Scorecard's alerts (scorecard.yml) are about the repository's practices, such as branch protection or code
-        # review, not about the code, so they are listed but never block.
+        # review, not about the code, so they are listed in the release notes but never block.
         # No analysis yet (404) or code scanning that cannot be read fails too: CodeQL (codeql.yml) must have run.
+        id: code-scanning
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
         run: |
           # Scorecard's alerts alone would hide a CodeQL that never ran, so its analyses of main are checked first.
-          analyses=$(gh api -X GET "repos/$GITHUB_REPOSITORY/code-scanning/analyses" -f tool_name=CodeQL \
-            -f ref=refs/heads/main -F per_page=1 --jq length) \
+          # The alerts are those of main's newest analyses, so each category's newest analysis must be of the tagged
+          # commit or a later commit of main; otherwise a new alert in the tagged code is not counted yet.
+          analyses=$RUNNER_TEMP/codeql-analyses.json
+          gh api -X GET "repos/$GITHUB_REPOSITORY/code-scanning/analyses" -f tool_name=CodeQL \
+            -f ref=refs/heads/main -F per_page=100 > "$analyses" \
             || { echo '::error::The code scanning analyses could not be read'; exit 1; }
-          test "$analyses" -gt 0 \
+          test "$(jq length "$analyses")" -gt 0 \
             || { echo '::error::No CodeQL analysis of main: CodeQL must have run on main'; exit 1; }
+          jq -r 'group_by(.category)[] | max_by(.created_at) | [.commit_sha, .created_at, (.category // "")] | @tsv' \
+            "$analyses" > "$RUNNER_TEMP/codeql-newest.tsv"
+          # A dry run (any branch, or a pull request's merge commit) only warns.
+          level=error
+          test "$EVENT" = push || level=warning
+          problem=false
+          while IFS=$'\t' read -r sha created category; do
+            category=${category:-no category}
+            if ! [[ $sha =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$sha^{commit}" 2> /dev/null; then
+              echo "::$level::CodeQL's newest analysis of main ($category, $created) is of $sha, not in this checkout"
+              problem=true
+            elif git merge-base --is-ancestor "$GITHUB_SHA" "$sha"; then
+              echo "CodeQL $category: newest analysis of main is of $sha ($created), which has $GITHUB_SHA"
+            else
+              echo "::$level::CodeQL has not analysed this commit yet; re-run the release after codeql.yml finishes" \
+                "on main ($category: newest analysis of main is of $sha, $created)"
+              problem=true
+            fi
+          done < "$RUNNER_TEMP/codeql-newest.tsv"
+          if [ "$problem" = true ] && [ "$EVENT" = push ]; then
+            exit 1
+          fi
           alerts=$RUNNER_TEMP/code-scanning-alerts.json
           echo '[]' > "$alerts"
           page=1
@@ -151,6 +186,17 @@ jobs:
             "$alerts" > "$RUNNER_TEMP/blocking.json"
           echo "open alerts: $(jq length "$alerts"), blocking (CodeQL): $(jq length "$RUNNER_TEMP/blocking.json")"
           jq -r 'group_by(.tool.name)[] | "  \(.[0].tool.name): \(length) open"' "$alerts"
+          # The release notes' line on Scorecard, one line of rule IDs alone: any other rule ID is left out.
+          checks=$(jq -r '[.[] | select(.tool.name == "Scorecard")] as $open
+            | ([$open[] | .rule.id | strings | select(test("\\A[A-Za-z0-9_.-]+\\z"))] | group_by(.)
+              | map(if length > 1 then "\(.[0]) (\(length))" else .[0] end) | join(", ")) as $rules
+            | ($open | length) as $count
+            | if $count == 0 then "Repository checks: no open OpenSSF Scorecard alerts."
+              else "Repository checks: \($count) open OpenSSF Scorecard "
+                + (if $count == 1 then "alert, which does" else "alerts, which do" end) + " not block a release"
+                + (if $rules == "" then "." else ": \($rules)." end) end' "$alerts")
+          echo "$checks"
+          echo "repository-checks=$checks" >> "$GITHUB_OUTPUT"
           jq -r '.[] | "#\(.number) \(.rule.id) (\(.rule.security_severity_level // .rule.severity)) "
             + "\(.most_recent_instance.location.path // "-"): \(.html_url)"' "$RUNNER_TEMP/blocking.json"
           test "$(jq length "$RUNNER_TEMP/blocking.json")" -eq 0 \
@@ -164,6 +210,7 @@ jobs:
     env:
       VERSION: ${{ needs.gates.outputs.version }}
       TAG: ${{ needs.gates.outputs.tag }}
+      REPOSITORY_CHECKS: ${{ needs.gates.outputs.repository-checks }}
       # Keep in step with ci.yml's image-scan job: aquasec/trivy 0.77.0 on Docker Hub, by the digest of its
       # multi-platform index.
       TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
@@ -190,8 +237,15 @@ jobs:
             image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build metadata
-        # OPS-5: the build date that --version and gateway_start report.
-        run: echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+        # OPS-5: the build date that --version and gateway_start report is the commit's time, not the clock's, so that
+        # a re-run builds the same commit the same way. SOURCE_DATE_EPOCH, the same time, sets BuildKit's image
+        # timestamps (https://docs.docker.com/build/ci/github-actions/reproducible-builds/).
+        run: |
+          epoch=$(git log -1 --format=%ct "$GITHUB_SHA")
+          {
+            echo "SOURCE_DATE_EPOCH=$epoch"
+            echo "BUILD_DATE=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         # Built once, to an OCI layout: this job scans it and the publish job pushes the same bytes. The Dockerfile's
@@ -199,6 +253,8 @@ jobs:
         # No provenance or SBOM attestations in the index: the SBOMs are Syft's, attested with cosign. GitHub shows
         # a multi-platform image's description from the annotations of its index.
         id: build
+        env:
+          SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -232,35 +288,17 @@ jobs:
           cat "$RUNNER_TEMP/digests.txt"
           cat "$RUNNER_TEMP/digests.txt" >> "$GITHUB_OUTPUT"
 
-      # From here to the scan, the steps of ci.yml's image-scan job, which they must stay in step with; the scan runs
-      # once for each platform's image.
+      # From here to the scan, the steps of ci.yml's image-scan job, which they must stay in step with, except that a
+      # release never restores or saves the vulnerability database cache; the scan runs once for each platform's image.
       - name: Pull Trivy
         run: docker pull "$TRIVY_IMAGE"
 
-      - name: Cache key for today's vulnerability database
-        id: trivy-db
-        run: echo "key=trivy-db-$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: trivy-db-restore
-        with:
-          path: ${{ runner.temp }}/trivy-cache/db
-          key: ${{ steps.trivy-db.outputs.key }}
-          restore-keys: trivy-db-
-
-      - name: Download the vulnerability database if it is not current
-        # Trivy downloads it only when the copy restored above is older than its next update time.
+      - name: Download a fresh vulnerability database
+        # No cache, so that a release is scanned with the newest database and nothing another run saved.
         run: |
           mkdir -p "$RUNNER_TEMP/trivy-cache"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/trivy-cache:/cache" "$TRIVY_IMAGE" \
             image --download-db-only --cache-dir /cache --no-progress --disable-telemetry --skip-version-check
-
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        # Saved before the scan, so that a run whose scan fails still keeps the day's database.
-        if: steps.trivy-db-restore.outputs.cache-hit != 'true'
-        with:
-          path: ${{ runner.temp }}/trivy-cache/db
-          key: ${{ steps.trivy-db.outputs.key }}
 
       - name: Scan each platform's image (HIGH and CRITICAL fail, fixed or not)
         run: |
@@ -312,6 +350,10 @@ jobs:
           DIGEST_AMD64: ${{ steps.layouts.outputs.linux-amd64 }}
           DIGEST_ARM64: ${{ steps.layouts.outputs.linux-arm64 }}
         run: |
+          case $REPOSITORY_CHECKS in
+            'Repository checks: '*) ;;
+            *) echo '::error::The gates job gave no Repository checks line'; exit 1 ;;
+          esac
           mkdir "$RUNNER_TEMP/release"
           notes=$RUNNER_TEMP/release/notes.md
           identity=$WORKFLOW_URL@refs/tags/$TAG
@@ -334,20 +376,24 @@ jobs:
             echo '## Verify'
             echo
             echo 'The image index and each platform image are signed with Sigstore cosign keyless signing by the'
-            echo "release workflow at $TAG. With cosign v3 or later:"
+            echo "release workflow at $TAG, run on commit $GITHUB_SHA. With cosign v3 or later:"
             echo
             echo '```sh'
             echo "cosign verify \\"
             echo "  --certificate-identity $identity \\"
             echo "  --certificate-oidc-issuer $ISSUER \\"
+            echo "  --certificate-github-workflow-sha $GITHUB_SHA \\"
             echo "  $IMAGE@$DIGEST"
             for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
               echo "cosign verify-attestation --type cyclonedx \\"
               echo "  --certificate-identity $identity \\"
               echo "  --certificate-oidc-issuer $ISSUER \\"
+              echo "  --certificate-github-workflow-sha $GITHUB_SHA \\"
               echo "  $IMAGE@$digest"
             done
             echo '```'
+            echo
+            echo "$REPOSITORY_CHECKS"
           } >> "$notes"
           {
             echo '### Release notes'
@@ -359,14 +405,14 @@ jobs:
           name: gateway-image
           path: ${{ runner.temp }}/gateway-image.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: ${{ runner.temp }}/release/notes.md
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # For a look at a dry run's SBOMs; a release attaches the ones made from the pushed image.
@@ -436,7 +482,24 @@ jobs:
       - name: Push the image, by the version tag
         # skopeo (on the runner image) pushes the layout's own manifests and index unchanged, so the pushed digest is
         # the scanned one; the push fails rather than convert them.
+        # The version tag is pushed before the image is signed: if a later step fails, :$VERSION is in the registry
+        # unsigned, with no GitHub release, and must not be used (docs/deploy.md, Releases). Re-running the failed
+        # jobs finds the same digest here and goes on.
         run: |
+          if skopeo inspect --raw "docker://$IMAGE:$VERSION" > "$RUNNER_TEMP/existing.json" \
+            2> "$RUNNER_TEMP/existing-error.txt"; then
+            existing=sha256:$(sha256sum < "$RUNNER_TEMP/existing.json" | cut -d ' ' -f 1)
+            test "$existing" = "$DIGEST" \
+              || { echo "::error::$VERSION is already published as $existing; a version is never overwritten"; exit 1; }
+            echo "$IMAGE:$VERSION is already $DIGEST: a re-run, the push below changes nothing"
+          elif grep -qiF 'manifest unknown' "$RUNNER_TEMP/existing-error.txt"; then
+            echo "$IMAGE:$VERSION is not published yet"
+          else
+            # Denied, unauthorized or unreachable: not a sign that the version is free.
+            cat "$RUNNER_TEMP/existing-error.txt"
+            echo "::error::Whether $IMAGE:$VERSION is already published could not be read"
+            exit 1
+          fi
           skopeo copy --all --preserve-digests --retry-times 3 "oci:$RUNNER_TEMP/oci" "docker://$IMAGE:$VERSION"
           for reference in "$IMAGE@$DIGEST" "$IMAGE:$VERSION"; do
             pushed=sha256:$(skopeo inspect --raw "docker://$reference" | sha256sum | cut -d ' ' -f 1)
@@ -475,21 +538,25 @@ jobs:
           cosign attest --yes --type cyclonedx --predicate "$sbom-linux-arm64.cdx.json" "$IMAGE@$DIGEST_ARM64"
 
       - name: Verify the signatures and attestations as a user would
+        # Also bound to this run's commit and trigger, so that a signature made by another run at this tag (of
+        # another commit, had the tag moved) does not pass.
         run: |
           for digest in "$DIGEST" "$DIGEST_AMD64" "$DIGEST_ARM64"; do
-            cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$IMAGE@$digest" \
-              > /dev/null
+            cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+              --certificate-github-workflow-sha "$GITHUB_SHA" --certificate-github-workflow-trigger push \
+              "$IMAGE@$digest" > /dev/null
             echo "signature verified: $IMAGE@$digest"
           done
           for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
             # The output holds the whole SBOM.
             cosign verify-attestation --type cyclonedx --certificate-identity "$IDENTITY" \
-              --certificate-oidc-issuer "$ISSUER" "$IMAGE@$digest" > /dev/null
+              --certificate-oidc-issuer "$ISSUER" --certificate-github-workflow-sha "$GITHUB_SHA" \
+              --certificate-github-workflow-trigger push "$IMAGE@$digest" > /dev/null
             echo "SBOM attestation verified: $IMAGE@$digest"
           done
 
-      - name: Tag latest (a version without a pre-release suffix)
-        if: needs.gates.outputs.prerelease == 'false'
+      - name: Tag latest (the highest version without a pre-release suffix)
+        if: needs.gates.outputs.latest == 'true'
         run: |
           skopeo copy --all --preserve-digests --retry-times 3 "docker://$IMAGE@$DIGEST" "docker://$IMAGE:latest"
           pushed=sha256:$(skopeo inspect --raw "docker://$IMAGE:latest" | sha256sum | cut -d ' ' -f 1)
@@ -500,7 +567,7 @@ jobs:
           name: sbom
           path: ${{ runner.temp }}/sbom/*.cdx.json
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   release:
     name: GitHub release
@@ -528,11 +595,14 @@ jobs:
           VERSION: ${{ needs.gates.outputs.version }}
           TAG: ${{ needs.gates.outputs.tag }}
           PRERELEASE: ${{ needs.gates.outputs.prerelease }}
+          LATEST: ${{ needs.gates.outputs.latest }}
         run: |
           if [ "$PRERELEASE" = true ]; then
             flags=(--prerelease --latest=false)
-          else
+          elif [ "$LATEST" = true ]; then
             flags=(--latest)
+          else
+            flags=(--latest=false)
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Gravenward $VERSION" \
             --notes-file "$RUNNER_TEMP/release/notes.md" "${flags[@]}" \
