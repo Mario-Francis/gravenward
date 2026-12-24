@@ -160,7 +160,8 @@ trap 'exit 2' HUP INT TERM
 as_root mkdir -p "$samba/lock" "$samba/state" "$samba/cache" "$samba/run" "$samba/ncalrpc" "$samba/bind-dns" \
   "$samba/log" || setup_error "cannot make the Samba folders"
 as_root mkdir -p -m 0700 "$samba/private" || setup_error "cannot make the Samba folders"
-mkdir -p "$share/probe-brl" "$share/probe-nobrl" "$share/brl" "$share/nobrl"
+mkdir -p "$share/probe-brl" "$share/probe-nobrl" "$share/probe-nolease" "$share/probe-nocache" "$share/brl" \
+  "$share/nobrl"
 cat > "$conf" <<EOF
 [global]
   server role = standalone server
@@ -189,6 +190,16 @@ cat > "$conf" <<EOF
   read only = no
   valid users = $smb_user
   force user = $smb_user
+
+[audit-nolease]
+  path = $share
+  read only = no
+  valid users = $smb_user
+  force user = $smb_user
+  oplocks = no
+  level2 oplocks = no
+  smb2 leases = no
+  kernel oplocks = no
 EOF
 
 printf '%s\n%s\n' "$smb_password" "$smb_password" | as_root smbpasswd -c "$conf" -s -a "$smb_user" > /dev/null \
@@ -209,13 +220,13 @@ if ! $listening; then
   setup_error "smbd is not listening on 127.0.0.1:$smb_port after 10 s"
 fi
 
-# mount_share <mount point> [<more options>]
+# mount_share <mount point> [<more options> [<share>]]
 mount_share() {
   local options
   options="port=$smb_port,vers=3.1.1,nosharesock,username=$smb_user,password=$smb_password,uid=$uid,gid=$gid"
   options="$options,file_mode=0640,dir_mode=0750${2:+,$2}"
   mkdir -p "$1"
-  if ! as_root mount -t cifs //127.0.0.1/audit "$1" -o "$options"; then
+  if ! as_root mount -t cifs "//127.0.0.1/${3:-audit}" "$1" -o "$options"; then
     as_root cat "$samba/log/smbd.log" >&2 || true
     setup_error "the share did not mount on $1"
   fi
@@ -229,6 +240,16 @@ mount_share "$brl_a"
 mount_share "$brl_b"
 mount_share "$nobrl_a" nobrl
 mount_share "$nobrl_b" nobrl
+# Two more pairs, to see whether byte-range locks reach the server once the client can't cache them under a lease:
+# the same folder through a share with oplocks and leases off, and through the default share with cache=none.
+nolease_a=$work/mnt/nolease-a
+nolease_b=$work/mnt/nolease-b
+nocache_a=$work/mnt/nocache-a
+nocache_b=$work/mnt/nocache-b
+mount_share "$nolease_a" "" audit-nolease
+mount_share "$nolease_b" "" audit-nolease
+mount_share "$nocache_a" cache=none
+mount_share "$nocache_b" cache=none
 
 echo "kernel: $(uname -r)"
 echo "samba: $(as_root smbd -V 2> /dev/null || echo unknown)"
@@ -334,6 +355,10 @@ echo "Lock probes. flock is fcntl.flock LOCK_EX|LOCK_NB, posix is lockf F_SETLK,
 for kind in posix ofd; do
   probe_kind "default mount (brl)" "$kind" "$brl_a/probe-brl" "$brl_b/probe-brl"
   probe_kind "nobrl mount" "$kind" "$nobrl_a/probe-nobrl" "$nobrl_b/probe-nobrl"
+done
+for kind in flock posix ofd; do
+  probe_kind "share with oplocks and leases off" "$kind" "$nolease_a/probe-nolease" "$nolease_b/probe-nolease"
+  probe_kind "default share, cache=none" "$kind" "$nocache_a/probe-nocache" "$nocache_b/probe-nocache"
 done
 probe_kind "default mount (brl)" flock "$brl_a/probe-brl" "$brl_b/probe-brl"
 brl_probe_second=$probe_second
