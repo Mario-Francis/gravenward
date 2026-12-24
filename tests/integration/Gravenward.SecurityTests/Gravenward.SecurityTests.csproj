@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    T20, TST-6: every security case as a test with a stable ID (docs/security-tests.md), through the real gateway on
+    real Kestrel, and seeded fuzzing of the path and SOAP parsers. Part of the solution, so CI's one `dotnet test` runs it.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Gravenward.SecurityTests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\Gravenward.Gateway\Gravenward.Gateway.csproj" />
+    <ProjectReference Include="..\..\..\samples\LegacyRecords\LegacyRecords.csproj" />
+    <ProjectReference Include="..\..\..\samples\LegacyPermits\LegacyPermits.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\..\shared\LegacyPermitsServer.cs" Link="Shared/LegacyPermitsServer.cs" />
+    <Compile Include="..\..\shared\TestCertificates.cs" Link="Shared/TestCertificates.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\AuditLog.cs" Link="Shared/AuditLog.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\Echo.cs" Link="Shared/Echo.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\GatewayServer.cs" Link="Shared/GatewayServer.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\LoopbackPorts.cs" Link="Shared/LoopbackPorts.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\RawHttp.cs" Link="Shared/RawHttp.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\RecordingOutcomes.cs" Link="Shared/RecordingOutcomes.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\TestIdentity.cs" Link="Shared/TestIdentity.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\TestUpstream.cs" Link="Shared/TestUpstream.cs" />
+    <Compile Include="..\Gravenward.Gateway.IntegrationTests\Support\UnknownLengthStream.cs" Link="Shared/UnknownLengthStream.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\FakeIdentityProvider.cs" Link="Shared/FakeIdentityProvider.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestKey.cs" Link="Shared/TestKey.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TestTokens.cs" Link="Shared/TestTokens.cs" />
+    <Compile Include="..\..\unit\Gravenward.Gateway.Tests\Support\TempAuditFolder.cs" Link="Shared/TempAuditFolder.cs" />
+    <Compile Include="..\..\unit\Gravenward.Audit.Tests\Support\AuditChain.cs" Link="Shared/AuditChain.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- CatalogueTests checks that every case ID is listed there. -->
+    <None Include="..\..\..\docs\security-tests.md" Link="TestData/security-tests.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

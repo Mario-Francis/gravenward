@@ -17,5 +17,6 @@
     <InternalsVisibleTo Include="Gravenward.Gateway.Tests" />
     <InternalsVisibleTo Include="Gravenward.Gateway.KeycloakTests" />
     <InternalsVisibleTo Include="Gravenward.Gateway.IntegrationTests" />
+    <InternalsVisibleTo Include="Gravenward.SecurityTests" />
   </ItemGroup>
 </Project>

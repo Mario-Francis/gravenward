@@ -29,7 +29,11 @@ internal static class RawHttp
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(15);
 
     /// <summary>Sends <paramref name="request"/> as is and reads one response with a <c>Content-Length</c> body.</summary>
-    public static async Task<RawResponse> SendAsync(int port, string request, CancellationToken cancellationToken)
+    public static Task<RawResponse> SendAsync(int port, string request, CancellationToken cancellationToken) =>
+        SendAsync(port, Encoding.ASCII.GetBytes(request), cancellationToken);
+
+    /// <summary>As above, for a request with bytes that are not ASCII, such as a raw UTF-8 or control byte in the target.</summary>
+    public static async Task<RawResponse> SendAsync(int port, byte[] request, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_timeout);
@@ -38,7 +42,7 @@ internal static class RawHttp
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port, token);
         await using var stream = client.GetStream();
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(request), token);
+        await stream.WriteAsync(request, token);
 
         var (head, body) = await ReadHeadAsync(stream, token);
         var buffer = new byte[4096];
