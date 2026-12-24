@@ -184,7 +184,7 @@ public sealed class UpstreamTelemetryTests : IDisposable
         var older = new OlderSystem(HttpStatusCode.OK) { Delay = Timeout.InfiniteTimeSpan, Started = cancel.Cancel };
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => SendAsync(older, Request(server: null, traceParentValid: false), cancel.Token));
+            () => SendUntilAsync(older, Request(server: null, traceParentValid: false), cancel.Token));
 
         Assert.Equal(
             "gravenward.route_id=records,gravenward.upstream.outcome=canceled",
@@ -211,8 +211,10 @@ public sealed class UpstreamTelemetryTests : IDisposable
         ',',
         span.TagObjects.OrderBy(tag => tag.Key, StringComparer.Ordinal).Select(tag => $"{tag.Key}={tag.Value}"));
 
-    private async Task SendAsync(
-        OlderSystem older, HttpRequestMessage request, CancellationToken cancellationToken = default)
+    private Task SendAsync(OlderSystem older, HttpRequestMessage request) =>
+        SendUntilAsync(older, request, CancellationToken.None);
+
+    private async Task SendUntilAsync(OlderSystem older, HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, TestContext.Current.CancellationToken);
