@@ -49,6 +49,10 @@ def main(args):
     except ValueError as error:
         print(f"{report_path}: not JSON ({error}); the command printed:\n{text}")
         return 1
+    if not isinstance(report, dict) or not all(
+            isinstance(item, dict) for key in ("problems", "projects") for item in report.get(key, [])):
+        print(f"{report_path}: not the report shape this script reads; the command printed:\n{text}", file=sys.stderr)
+        return 2
 
     failed = code != 0
     if failed:

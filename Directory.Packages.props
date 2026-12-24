@@ -29,6 +29,7 @@
       MIT (the package's license expression, and the LICENSE of its repository at tag v10.1.1). T25: line coverage of
       the unit tests (TST-1), collected only when a test run is given the coverlet option. Its dependencies,
       Microsoft.Testing.Platform and the Microsoft.Extensions configuration and dependency injection packages, are MIT.
+      It also bundles coverlet.core and Mono.Cecil (MIT) and NuGet.Versioning (Apache-2.0).
     -->
     <PackageVersion Include="coverlet.MTP" Version="10.1.1" />
     <!-- Apache-2.0 -->

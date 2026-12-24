@@ -12,6 +12,7 @@ Exit 1 when there is no report or an assembly is in none of them (coverage was n
 usage error or a report that cannot be read.
 """
 
+import math
 import os
 import sys
 import xml.etree.ElementTree as ElementTree
@@ -74,10 +75,12 @@ def main(args):
         covered = sum(1 for hit in lines[assembly].values() if hit)
         total = len(lines[assembly])
         percent = 100.0 * covered / total if total else 0.0
-        rows.append((assembly, covered, total, percent))
-        print(f"{assembly}: {percent:.1f}% line coverage ({covered} of {total} lines)")
+        # Rounded down, so a figure just under the target never shows as 80.0%.
+        shown = math.floor(percent * 10) / 10
+        rows.append((assembly, covered, total, percent, shown))
+        print(f"{assembly}: {shown:.1f}% line coverage ({covered} of {total} lines)")
         if percent < TARGET:
-            print(f"::warning title=Line coverage below {TARGET:.0f}%::{assembly} has {percent:.1f}% line coverage "
+            print(f"::warning title=Line coverage below {TARGET:.0f}%::{assembly} has {shown:.1f}% line coverage "
                   f"({covered} of {total} lines), below the {TARGET:.0f}% target of TST-1")
     for assembly in missing:
         print(f"{assembly}: in none of the {len(reports)} reports")
@@ -87,8 +90,8 @@ def main(args):
         with open(summary, "a", encoding="utf-8") as file:
             file.write("### Line coverage (TST-1, target 80%)\n\n")
             file.write("| Assembly | Line coverage | Lines covered | Target met |\n|---|---|---|---|\n")
-            for assembly, covered, total, percent in rows:
-                file.write(f"| {assembly} | {percent:.1f}% | {covered} of {total} | "
+            for assembly, covered, total, percent, shown in rows:
+                file.write(f"| {assembly} | {shown:.1f}% | {covered} of {total} | "
                            f"{'yes' if percent >= TARGET else 'no'} |\n")
             for assembly in missing:
                 file.write(f"| {assembly} | not collected | | |\n")
