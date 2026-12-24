@@ -280,7 +280,7 @@ public sealed partial class ControlsMappingTests
         return JsonDocument.Parse(File.ReadAllText(path));
     }
 
-    private static IEnumerable<JsonElement> Controls(JsonDocument controls) =>
+    private static JsonElement.ArrayEnumerator Controls(JsonDocument controls) =>
         controls.RootElement.GetProperty("controls").EnumerateArray();
 
     private static string Id(JsonElement control) => Text(control, "id");
