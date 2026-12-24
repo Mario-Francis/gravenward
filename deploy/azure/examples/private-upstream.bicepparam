@@ -26,8 +26,10 @@ param upstreamCaPem = loadTextContent('upstream-ca.placeholder.pem')
 
 param infrastructureSubnetId = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-spoke/subnets/snet-gravenward'
 
-// Decision pending (README.md): set explicitly until the default is agreed.
-param enableStorageDeleteLock = false
+// The default, stated: Key Vault purge protection on. It cannot be turned off again, and a deleted vault's name stays
+// taken for the 90 days of soft-delete retention (README.md, Teardown).
+param enableKeyVaultPurgeProtection = true
 
-// Decision pending (README.md): set explicitly until the default is agreed. Once true, it cannot be turned off.
-param enableKeyVaultPurgeProtection = false
+// Off by default. For production, turn on the CanNotDelete lock on the audit storage account, and remove it before a
+// teardown (az lock delete):
+// param enableStorageDeleteLock = true

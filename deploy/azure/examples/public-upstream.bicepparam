@@ -13,8 +13,6 @@ param image = 'ghcr.io/mario-francis/gravenward:0.1.0@sha256:0000000000000000000
 param policyYaml = loadTextContent('policy.yaml')
 param upstreamUrl = 'https://permits.example.com'
 
-// Decision pending (README.md): set explicitly until the default is agreed.
-param enableStorageDeleteLock = false
-
-// Decision pending (README.md): set explicitly until the default is agreed. Once true, it cannot be turned off.
-param enableKeyVaultPurgeProtection = false
+// Key Vault purge protection is on and the storage delete lock off by default (README.md). For production, turn the
+// lock on, and remove it before a teardown (az lock delete):
+// param enableStorageDeleteLock = true

@@ -24,7 +24,7 @@ Paths are under `properties` of the resource named, in `deploy/azure/modules/`.
 | Non-root user 1654 | The image (`USER 1654:1654`); the audit mount gives the share to that user: `template.volumes[].mountOptions` `uid=1654,gid=1654,dir_mode=0750,file_mode=0640`, never `nobrl` or `nostrictsync` | CI (mount options); the image is checked by the CI `docker` job |
 | Read-only root file system | **Gap**: Container Apps offers no read-only root file system. The image runs with one (NFR-5), which the CI `docker` job proves with `docker run --read-only`; on Azure the root file system is writable but the gateway writes only to the audit folder | Doc, CI (`docker` job) |
 | Image by digest, from a public registry | The `image` parameter must hold exactly one `@sha256:` followed by 64 lowercase hex digits, not all zeros, or `fail()` stops the deployment (main.bicep, `checkedImage`). No `configuration.registries`: v1 pulls from a public registry only, with no registry sign-in | CI (the `fail()` conditions are in the compiled template; both examples carry the all-zero placeholder, which they refuse) |
-| One writer on the audit chain (DEP-2) | `configuration.activeRevisionsMode: Single`, `template.scale.minReplicas` and `maxReplicas` 1, no scale rules, `template.terminationGracePeriodSeconds: 60` | CI |
+| One writer on the audit chain (DEP-2) | `configuration.activeRevisionsMode: Single`, `template.scale.minReplicas` and `maxReplicas` 1, no scale rules, `template.terminationGracePeriodSeconds: 60`. Updates go through `deploy/azure/update.sh`, which deactivates the active revision and waits for its replica to stop before it deploys (a short outage), never the portal or `az containerapp update` alone | CI (template; `update.sh` parses, prints its help and refuses bad options), TST-7 (`update.sh` end to end) |
 | Policy and CA file as secrets, not in the image or a share | `configuration.secrets` `policy-yaml` and `upstream-ca-pem`, mounted by a `Secret` volume at `/etc/gravenward` | CI (mount), TST-7 (file mode) |
 | The older system's URL is set and fully substituted (DEP-4) | `upstreamUrl` replaces `{{upstream_url}}` in `policyYaml`; `fail()` stops the deployment when it is empty, does not start with `https://` or `http://`, holds a character a URL does not allow (a quote, a space, a line break), or a placeholder is left (main.bicep, `checkedPolicy`) | CI |
 
@@ -51,7 +51,7 @@ Paths are under `properties` of the resource named, in `deploy/azure/modules/`.
 | SMB channel encryption with AES-GCM only | `protocolSettings.smb.channelEncryption: AES-128-GCM;AES-256-GCM` | CI, TST-7 (GCM negotiated) |
 | SMB share, not NFS | `shares` `enabledProtocols: SMB`; the app volume is `storageType: AzureFile` | CI |
 | A deleted share can be restored for 14 days | `fileServices` `shareDeleteRetentionPolicy` `enabled: true`, `days: 14` | CI |
-| Optional `CanNotDelete` lock on the account | `Microsoft.Authorization/locks`, when the required `enableStorageDeleteLock` parameter is true (its default is a decision pending) | CI (the parameter has no default) |
+| Optional `CanNotDelete` lock on the account, recommended in production (remove it before a teardown) | `Microsoft.Authorization/locks` `gravenward-audit-no-delete`, level `CanNotDelete`, when the optional `enableStorageDeleteLock` parameter is true (default `false`) | CI (the default is false, the parameter reaches the lock's condition), TST-7 (the lock stops `az group delete`) |
 | Reads, writes and deletes on the share logged | Diagnostic setting on `fileServices`: `StorageRead`, `StorageWrite`, `StorageDelete` | Doc |
 
 ## Key Vault (`keyvault.bicep`, `Microsoft.KeyVault/vaults`)
@@ -63,7 +63,7 @@ v1 keeps no secrets in it (OPS-4); it is there for future use (DEP-1).
 | Azure RBAC only, no access policies | `enableRbacAuthorization: true` | CI |
 | The gateway's identity may read secrets, nothing more | One user-assigned identity with the built-in role Key Vault Secrets User on the vault | Doc |
 | Soft delete, 90 days | `enableSoftDelete: true`, `softDeleteRetentionInDays: 90` | CI |
-| Purge protection | `enablePurgeProtection`, from the required `enableKeyVaultPurgeProtection` parameter (its default is a decision pending; false leaves the property out, as the service accepts only true) | CI (the parameter has no default) |
+| Purge protection, on by default | `enablePurgeProtection`, from the optional `enableKeyVaultPurgeProtection` parameter (default `true`; false leaves the property out, as the service accepts only true). Once on it cannot be turned off, and a deleted vault keeps its name for the 90 days of retention | CI (the default is true, the parameter reaches `enablePurgeProtection`) |
 | Only the infrastructure subnet reaches the vault | `networkAcls.defaultAction: Deny`, `bypass: None`, no `ipRules`, exactly one `virtualNetworkRules` entry, for the network module's subnet | CI |
 | Every operation logged | Diagnostic setting `AuditEvent` | Doc |
 

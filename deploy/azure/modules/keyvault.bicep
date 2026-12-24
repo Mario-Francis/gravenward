@@ -19,7 +19,7 @@ param identityPrincipalId string
 @description('Resource ID of the Log Analytics workspace for the vault\'s audit events.')
 param workspaceId string
 
-@description('Turn on purge protection (decision pending; see README.md). It cannot be turned off again.')
+@description('Turn on purge protection (see README.md). It cannot be turned off again.')
 param enablePurgeProtection bool
 
 @description('Tags on every resource of this module.')

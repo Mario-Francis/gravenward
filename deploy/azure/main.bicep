@@ -67,13 +67,13 @@ param otlpMetricsEndpoint string = ''
 param otlpMetricsHeaders { *: string } = {}
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Storage and Key Vault: the two decisions pending have no default, so every deployment states them.
+// Storage and Key Vault
 
-@description('Put a CanNotDelete lock on the audit storage account. Required; the default is a pending decision.')
-param enableStorageDeleteLock bool
+@description('Put a CanNotDelete lock on the audit storage account, recommended in production (README.md). Remove it before a teardown (az lock delete). Default: no lock.')
+param enableStorageDeleteLock bool = false
 
-@description('Turn on Key Vault purge protection, which cannot be turned off again. Required; the default is a pending decision.')
-param enableKeyVaultPurgeProtection bool
+@description('Turn on Key Vault purge protection, which cannot be turned off again: a deleted vault stays soft-deleted, its name taken, for the 90 days of retention. Default: on.')
+param enableKeyVaultPurgeProtection bool = true
 
 @description('Redundancy of the audit storage account.')
 @allowed([

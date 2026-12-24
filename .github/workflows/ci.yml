@@ -25,14 +25,14 @@ jobs:
           persist-credentials: false
 
       - name: ShellCheck
-        # T17: every script in scripts/; shellcheck is preinstalled on the runner.
-        run: shellcheck scripts/*.sh
+        # T17: every script in scripts/, and T21's deploy/azure/update.sh; shellcheck is preinstalled on the runner.
+        run: shellcheck scripts/*.sh deploy/azure/*.sh
 
       - name: Scripts keep to bash 3.2 (macOS)
         # T19: bash 4 and 5 features outside comments and strings, including those that only fail when the line runs
         # (mapfile, ${x,,}, [[ -v ...), which the macos-bash job's bash -n cannot see. Not a full check: an empty
         # "${array[@]}" under set -u, for one, it cannot see either.
-        run: python3 -I scripts/check-bash32.py scripts/*.sh
+        run: python3 -I scripts/check-bash32.py scripts/*.sh deploy/azure/*.sh
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -318,17 +318,20 @@ jobs:
           /bin/bash --version | head -n 1
           /bin/bash -c 'test "${BASH_VERSINFO[0]}" -eq 3' || { echo '/bin/bash is not bash 3'; exit 1; }
           # bash -n reads one script per run; a second name would only be its $1.
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh deploy/azure/*.sh; do
             echo "bash -n $script"
             /bin/bash -n "$script"
           done
           /bin/bash scripts/demo.sh --help > /dev/null
           /bin/bash scripts/tamper-test.sh --help > /dev/null
-          set +e
-          /bin/bash scripts/demo.sh --no-such-option 2> /dev/null
-          code=$?
-          set -e
-          test "$code" -eq 2 || { echo "demo.sh --no-such-option exited $code, expected 2"; exit 1; }
+          /bin/bash deploy/azure/update.sh --help > /dev/null
+          for script in scripts/demo.sh deploy/azure/update.sh; do
+            set +e
+            /bin/bash "$script" --no-such-option 2> /dev/null
+            code=$?
+            set -e
+            test "$code" -eq 2 || { echo "$script --no-such-option exited $code, expected 2"; exit 1; }
+          done
 
   docker:
     # T18: the gateway image (NFR-5) and the Compose stack (NFR-7), with the Compose suite against it (TST-2).
@@ -659,6 +662,27 @@ jobs:
             args+=(--params "$file")
           done
           python3 -I scripts/check-azure-template.py "$RUNNER_TEMP/main.json" "${args[@]}"
+
+      - name: update.sh parses and handles its options (DEP-2)
+        # No Azure here: only what the script does before it calls az. ShellCheck and the bash 3.2 checks are in
+        # build-and-test and macos-bash.
+        run: |
+          bash -n deploy/azure/update.sh
+          bash deploy/azure/update.sh --help > /dev/null
+          expect_usage_error() {
+            set +e
+            bash deploy/azure/update.sh "$@" 2> /dev/null < /dev/null
+            code=$?
+            set -e
+            test "$code" -eq 2 || { echo "update.sh $* exited $code, expected 2"; exit 1; }
+          }
+          params=deploy/azure/examples/public-upstream.bicepparam
+          expect_usage_error --no-such-option
+          expect_usage_error --parameters "$params"
+          expect_usage_error --resource-group rg --parameters no-such-file.bicepparam
+          expect_usage_error --resource-group rg --parameters "$params" --timeout 30 --yes
+          # Not a terminal and no --yes: refused before any az call.
+          expect_usage_error --resource-group rg --parameters "$params"
 
   smb-lock:
     # T21 spike: the audit lock (AUD-13) on Linux cifs mounts of a Samba share on 127.0.0.1, against the code as it is.

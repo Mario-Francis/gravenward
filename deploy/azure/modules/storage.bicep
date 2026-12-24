@@ -23,7 +23,7 @@ param subnetId string
 @description('Resource ID of the Log Analytics workspace for the file service diagnostic logs.')
 param workspaceId string
 
-@description('Put a CanNotDelete lock on the storage account (decision pending; see README.md).')
+@description('Put a CanNotDelete lock on the storage account (see README.md).')
 param enableDeleteLock bool
 
 @description('Tags on every resource of this module.')

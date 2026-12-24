@@ -18,6 +18,7 @@ checked, are in [docs/azure-secure-defaults.md](../../docs/azure-secure-defaults
 | `bicepconfig.json` | Every linter rule on, as an error |
 | `examples/*.bicepparam` | An older system on the public internet, and one on a peered private network |
 | `examples/policy.yaml` | The example policy both use, with `{{upstream_url}}` for the older system's URL |
+| `update.sh` | Every update after the first deployment, with a short outage (see Updating) |
 
 The CI job `bicep` lints the template with a pinned Bicep CLI (any lint result fails), compiles it and both examples,
 and runs `scripts/check-azure-template.py` on the compiled JSON. Nothing in CI deploys or runs what-if; a deployment
@@ -35,8 +36,9 @@ a role on the Key Vault.
    image without exactly one `@sha256:` followed by 64 lowercase hex digits, and refuses the all-zero placeholder, so
    an example deployed unchanged fails with that message.
 2. Copy an example parameter file and fill it in: the image, your policy (start from `examples/policy.yaml`: put in
-   your issuers and rules, keep `{{upstream_url}}` where the older system's URL goes), `upstreamUrl`, and the two
-   decisions below. For a private older system also `infrastructureSubnetId` and `upstreamCaPem`.
+   your issuers and rules, keep `{{upstream_url}}` where the older system's URL goes), `upstreamUrl`, and, for
+   production, the storage delete lock (below). For a private older system also `infrastructureSubnetId` and
+   `upstreamCaPem`.
 3. Deploy:
 
    ```sh
@@ -53,11 +55,18 @@ a role on the Key Vault.
    (`/subscriptions/…/resourceGroups/…/providers/Microsoft.Network/virtualNetworks/…/subnets/…`); a new subnet's
    `subnetAddressPrefix` is a /28 or smaller; or `otlpMetricsEndpoint` is set with empty `otlpMetricsHeaders`.
 
-The two decisions pending have no default, so every parameter file states them (the examples set both to `false`
-with the comment "decision pending"):
+This is the first deployment only. Every later change, the policy and the CA file included, goes through `update.sh`
+(see Updating).
 
-- `enableStorageDeleteLock`: a `CanNotDelete` lock on the audit storage account.
-- `enableKeyVaultPurgeProtection`: Key Vault purge protection. Once on, it cannot be turned off.
+Two parameters protect the audit data and the vault:
+
+- `enableKeyVaultPurgeProtection` (default `true`): Key Vault purge protection. Once on, it cannot be turned off: a
+  deleted vault stays soft-deleted for its retention period (90 days) and cannot be purged before then, so its name
+  cannot be used again until the period ends (see Teardown).
+- `enableStorageDeleteLock` (default `false`): a `CanNotDelete` lock, named `gravenward-audit-no-delete`, on the
+  audit storage account, so that neither the account nor its resource group can be deleted while it is there. **Turn
+  it on in production** (`param enableStorageDeleteLock = true`, shown commented in both examples); remove it before
+  a teardown (see Teardown).
 
 Other parameters (all with defaults): `upstreamCaPem`, `ipAllowList` (address ranges allowed to reach the ingress;
 empty allows any), `cpu` and `memory` (`2.0` and `4Gi`, the NFR-1 shape; any Consumption profile size works),
@@ -90,9 +99,50 @@ the platform never runs two copies on the share on purpose; and `terminationGrac
 stopping gateway has time for its 30 s of requests in flight, `gateway_stop` and the last anchor (OPS-3) before it is
 killed.
 
-The readiness probe reads `/healthz/ready`, which is false until the lock is held. How a new revision takes over from
-the old one while the old still holds the lock is part of the update procedure, which is pending (see the PR
-discussion); check it at TST-7.
+The readiness probe reads `/healthz/ready`, which is false until the lock is held. So a new revision cannot take over
+while the old one runs: in Single revision mode the platform starts the new revision first and moves traffic to it
+only once it is ready, but it can become ready only once the old one has let go of the lock. Updates therefore stop
+the old revision first, with a short outage (Updating, below).
+
+## Updating (DEP-2)
+
+**Always update with `update.sh`.** Never update the gateway through the portal or with `az containerapp update`
+alone: either makes a new revision while the old one runs, and the new one would wait for the lock the old one holds.
+`update.sh` deploys a changed parameter file (or template) with the old gateway stopped first, so that two writers
+never share one chain; each update has a short outage.
+
+```sh
+deploy/azure/update.sh --resource-group <group> --parameters <your>.bicepparam
+```
+
+What it does, in order (`deploy/azure/update.sh --help` has the options and exit codes):
+
+1. Checks that `az` is signed in (it prints the subscription), that the app exists in Single revision mode (its name
+   is the `gatewayAppName` output of the newest successful deployment in the group, or `--app`), and validates the
+   deployment with `az deployment group validate`, so that a parameter file the template refuses stops the update
+   before anything changes.
+2. Shows the active revision and asks for confirmation, naming the outage (`--yes` skips the question).
+3. Deactivates every active revision (`az containerapp revision deactivate`), then waits until the old revision is
+   inactive and has no replica left (`az containerapp revision show`, `az containerapp replica list`): the old
+   gateway has had its 60 s grace period to finish requests in flight and write `gateway_stop` and its last anchor,
+   and has let go of the lock. **The outage starts here**: the ingress has no revision to send requests to.
+4. Deploys (`az deployment group create`, named `gravenward-update-<UTC time>`).
+5. Starts the revision to run. A change under the app's `template` (the image, `cpu`, `memory`) makes a new revision,
+   which the platform activates. A change to secrets only (`policyYaml`, `upstreamCaPem`) or to the environment
+   (`storageKeyIndex`) makes no new revision; the script then activates the latest revision again (`az containerapp
+   revision activate`). Its new replica mounts the current secrets and the share with the current key, which is why
+   a restart is not needed on top.
+6. Waits until the revision is active, running and healthy, with one replica whose container is ready (the readiness
+   probe: the gateway holds the lock). The outage ends here.
+
+Each wait takes at most `--timeout` seconds (default 300, at least 90). If anything fails after step 3, the script
+says so, prints the `az containerapp revision activate` command that starts the previous revision again, and the
+commands to look at (the revision list, the revision's console and system logs, the deployment's operations). The
+first deployment of a group is not an update: use `az deployment group create` (Deploy, above).
+
+The outage lasts from step 3 to step 6: the old replica's stop (up to 60 s), the deployment, and the new replica's
+start (pulling the image, the startup probe, taking the lock). Plan updates for a quiet time; callers get errors
+meanwhile.
 
 ## Audit lock on Azure Files
 
@@ -166,20 +216,13 @@ No figures here: prices depend on region, agreement and usage. Use the
 
 ### After changing the policy or the CA
 
-The policy and the CA file are Container Apps secrets. A changed secret does not reach a revision that is already
-running ([Manage secrets in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)),
-and a deployment that changes only `policyYaml` or `upstreamCaPem` makes no new revision. So after such a deployment,
-restart the active revision, which mounts the new files:
-
-```sh
-revision=$(az containerapp revision list --resource-group <group> --name <gatewayAppName output> \
-  --query "[?properties.active].name" --output tsv)
-az containerapp revision restart --resource-group <group> --name <gatewayAppName output> --revision "$revision"
-```
-
-The restart replaces the revision's one replica; the gateway is unavailable meanwhile. How the audit lock passes from
-the old replica to the new one is part of the audit lock check (pending, TST-7). How a new revision takes over is part
-of the update procedure, which is also pending.
+Use `update.sh`, as for any change. The policy and the CA file are Container Apps secrets. A changed secret does not
+reach a replica that is already running
+([Manage secrets in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)),
+and a deployment that changes only `policyYaml` or `upstreamCaPem` makes no new revision. `update.sh` handles that:
+it stops the revision before the deployment and activates it again after (step 5 of Updating), so a new replica
+mounts the new files. Do not use `az containerapp revision restart` for this: it is not part of the update procedure,
+and how its new replica takes over the lock from the old one is not checked.
 
 ### Rotating the storage account key
 
@@ -187,19 +230,17 @@ The environment mounts the share with one of the account's two keys, chosen by `
 default, 1 for `key2`), read with `listKeys()` at deployment and never shown as a parameter or output. Renew a key
 only once nothing uses it. In this order:
 
-1. Set the other index in your parameter file (for example `param storageKeyIndex = 1` when it was 0) and deploy
-   again, which gives the environment the other key.
-2. Restart the active revision, as above, so that the gateway mounts the share with that key.
-3. Renew the key no longer used (`key1` for index 0, `key2` for index 1):
+1. Set the other index in your parameter file (for example `param storageKeyIndex = 1` when it was 0) and run
+   `update.sh` with it, which gives the environment the other key and starts the gateway again with a new replica,
+   which mounts the share with that key.
+2. Renew the key no longer used (`key1` for index 0, `key2` for index 1):
 
 ```sh
-az deployment group create --resource-group <group> --parameters <your>.bicepparam   # with storageKeyIndex = 1
-# restart the revision (above)
+deploy/azure/update.sh --resource-group <group> --parameters <your>.bicepparam   # with storageKeyIndex = 1
 az storage account keys renew --resource-group <group> --account-name <auditStorageAccountName output> --key primary
 ```
 
-Next time, go back to index 0 the same way and renew `secondary`. Whether a running replica keeps its mount, with
-the old key, until it restarts is a TST-7 check.
+Next time, go back to index 0 the same way and renew `secondary`.
 
 ### Handles left open after a crash
 
@@ -230,16 +271,26 @@ az group delete --name <group>
 ```
 
 Before that, copy the audit folder and export the anchors if you keep them: deleting the group deletes the share,
-and, unless you brought your own, the workspace with the anchors. With `enableStorageDeleteLock`, the lock stops the
-deletion until you remove it (`az lock delete`). The Key Vault is soft-deleted and its name stays taken for 90 days;
-without purge protection you can purge it (`az keyvault purge`), with it you cannot before the 90 days end. The vault
-name comes from the resource group's ID, so a new deployment into a group of the same name needs the old vault purged
-or recovered, or another `baseName`.
+and, unless you brought your own, the workspace with the anchors. With `enableStorageDeleteLock` on, the lock stops
+the deletion; remove it first:
+
+```sh
+az lock delete --name gravenward-audit-no-delete --resource-group <group> \
+  --resource <auditStorageAccountName output> --resource-type Microsoft.Storage/storageAccounts
+```
+
+The Key Vault is soft-deleted. With purge protection on (the default), it cannot be purged: it stays soft-deleted
+and its name stays taken for the 90 days of retention. (With `enableKeyVaultPurgeProtection = false` you can purge it
+with `az keyvault purge`.) The vault name comes from the resource group's ID, so a new deployment into a group of the
+same name within those 90 days needs the old vault recovered (`az keyvault recover`) or another `baseName`. **TST-7
+runs therefore use a new resource group name each time** (or another `baseName`), so that each gets a new vault
+name.
 
 ## TST-7 checklist
 
-Deploy an example to a test subscription, run the demo requests against `gatewayFqdn`, then tear down. Everything
-marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
+Deploy an example to a test subscription, in a resource group with a name not used before (purge protection keeps a
+deleted vault's name for 90 days, see Teardown), run the demo requests against `gatewayFqdn`, then tear down.
+Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 
 - [ ] An anchor (a log record with an empty body, ANC-3, section 7.9) lands in `AppTraces`, and the VER-3 query above
       returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs to an OTLP
@@ -252,14 +303,24 @@ marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.
 - [ ] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
-- [ ] After a deployment that changes only the policy, the running revision still has the old
-      `/etc/gravenward/policy.yaml`; after `az containerapp revision restart` it has the new one (the same for the CA).
+- [ ] Single revision mode lets `az containerapp revision deactivate` deactivate the only active revision, the
+      platform does not start it again by itself, and its replica is gone within the 60 s grace period, with
+      `gateway_stop` as the last entry of the chain.
+- [ ] `update.sh` end to end, with the timings of its outage: an image change (a new revision); a change to the
+      policy only (no new revision: the reactivated revision's replica has the new `/etc/gravenward/policy.yaml`;
+      the same for the CA); `storageKeyIndex` switched (the share mounted with the other key, then the old key
+      renewed); and a failed deployment (the printed `az containerapp revision activate` starts the previous revision
+      again). Check too that `az deployment group validate` takes the `.bicepparam` file, that the app name is found
+      from the deployment list's `gatewayAppName` output, and the `runningState` and replica `ready` values the
+      script waits for (`Running` or `RunningAtMaxScale`, `Healthy`, one replica ready).
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
 - [ ] The audit lock: a second app on the same share, or a second process, never becomes ready while the gateway runs
       (see "Audit lock on Azure Files").
-- [ ] A new revision (an update) takes over without two writers on the chain.
-- [ ] Key rotation in the order above (other index, restart, renew the old key) keeps the share mounted, and handle
-      cleanup works as described, with the temporary IP rule and the data role.
+- [ ] After `update.sh`, the chain has one writer at a time: the new revision's `gateway_start` follows the old one's
+      `gateway_stop`, and `gravenward verify` passes on a copy of the folder.
+- [ ] Handle cleanup works as described, with the temporary IP rule and the data role.
+- [ ] With `enableStorageDeleteLock = true`, `az group delete` is refused until `az lock delete` (as in Teardown)
+      removes the lock.
 - [ ] Each `fail()` check (image without a well-formed digest or with the all-zero placeholder, empty or malformed
       `upstreamUrl`, `{{upstream_url}}` left, placeholder CA, bad subnet ID, new subnet /28 or smaller, metrics
       endpoint without headers) fails the deployment, and whether it does so before any resource is created.

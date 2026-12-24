@@ -16,9 +16,10 @@ settings of docs/azure-secure-defaults.md (the storage account and the Key Vault
 network rule, for the infrastructure subnet), GRAVENWARD_TRUSTED_PROXIES traced to the network module's subnet range,
 the share key from listKeys() and in no output of any template, the fail() checks on the image digest (64 lowercase
 hex digits, not all zeros), upstreamUrl (http or https, URL characters only), the subnet ID's shape, a new subnet of
-at least a /27 and OTLP metrics headers, and stable API versions only, diagnosticSettings excepted. For each example:
-the all-zero placeholder digest (which the template refuses, so an example deployed unchanged fails), both pending
-decisions stated, and an upstream URL the template accepts.
+at least a /27 and OTLP metrics headers, stable API versions only, diagnosticSettings excepted, and Key Vault purge
+protection on by default and the storage CanNotDelete lock off by default and optional, each passed unchanged to the
+vault and the lock. For each example: the all-zero placeholder digest (which the template refuses, so an example deployed unchanged
+fails), the protection parameters bools when set, and an upstream URL the template accepts.
 
 Prints one line per failed check, then a count; exit 0 all passed, 1 some failed, 2 usage or input error.
 """
@@ -34,6 +35,7 @@ STORAGE = "Microsoft.Storage/storageAccounts"
 FILE_SERVICE = "Microsoft.Storage/storageAccounts/fileServices"
 SHARE = "Microsoft.Storage/storageAccounts/fileServices/shares"
 VAULT = "Microsoft.KeyVault/vaults"
+LOCK = "Microsoft.Authorization/locks"
 WORKSPACE = "Microsoft.OperationalInsights/workspaces"
 DEPLOYMENT = "Microsoft.Resources/deployments"
 # No stable version of this type takes a resource scope or categoryGroup (README.md).
@@ -311,10 +313,13 @@ def check_main(checks, template, text):
         checks.check(option not in text, f"the template holds {option}")
 
     check_wiring(checks, template)
-    for name in ("enableStorageDeleteLock", "enableKeyVaultPurgeProtection"):
+    # Decided defaults: purge protection on, the storage delete lock off and optional (README.md).
+    for name, default in (("enableKeyVaultPurgeProtection", True), ("enableStorageDeleteLock", False)):
         parameter = template.get("parameters", {}).get(name)
-        checks.check(isinstance(parameter, dict) and "defaultValue" not in parameter,
-                     f"{name} must be a parameter with no default (decision pending)")
+        if checks.check(isinstance(parameter, dict), f"main has no parameter {name}"):
+            checks.equal(parameter.get("type"), "bool", f"{name} type")
+            checks.equal(parameter.get("defaultValue"), default, f"{name} defaultValue")
+    check_protection_wiring(checks, template)
 
     for _, resource, path in walk(template):
         resource_type, _, version = str(resource.get("type", "")).partition("@")
@@ -387,6 +392,27 @@ def check_wiring(checks, template):
                      "the environment module's storageKeyIndex")
 
 
+def check_protection_wiring(checks, template):
+    """The two protection parameters reach the vault's enablePurgeProtection and the lock's condition unchanged."""
+    vault_module = module_with(template, VAULT)[1]
+    if vault_module is not None:
+        checks.equal(module_parameter(vault_module, "enablePurgeProtection"),
+                     "[parameters('enableKeyVaultPurgeProtection')]", "the Key Vault module's enablePurgeProtection")
+        vaults = [r for r in resources_of(vault_module.get("properties", {}).get("template", {})) if r.get("type") == VAULT]
+        if checks.check(len(vaults) == 1, "the Key Vault module deploys no single vault"):
+            checks.equal(vaults[0].get("properties", {}).get("enablePurgeProtection"),
+                         "[if(parameters('enablePurgeProtection'), true(), null())]", "Key Vault enablePurgeProtection")
+    storage_module = module_with(template, STORAGE)[1]
+    if storage_module is not None:
+        checks.equal(module_parameter(storage_module, "enableDeleteLock"), "[parameters('enableStorageDeleteLock')]",
+                     "the storage module's enableDeleteLock")
+        locks = [r for r in resources_of(storage_module.get("properties", {}).get("template", {}))
+                 if r.get("type") == LOCK]
+        if checks.check(len(locks) == 1, "the storage module has no single lock"):
+            checks.equal(locks[0].get("condition"), "[parameters('enableDeleteLock')]", "storage lock condition")
+            checks.equal(locks[0].get("properties", {}).get("level"), "CanNotDelete", "storage lock level")
+
+
 def check_params(checks, name, document):
     text = json.dumps(document)
     try:
@@ -404,8 +430,9 @@ def check_params(checks, name, document):
     checks.check(isinstance(url, str) and url.lower().startswith(("https://", "http://")) and set(url) <= URL_CHARACTERS,
                  f"{name}: upstreamUrl is not one the template accepts: {url!r}")
     checks.check("{{upstream_url}}" in str(value("policyYaml")), f"{name}: policyYaml has no {{{{upstream_url}}}}")
+    # Both are optional; an example that sets one sets a bool.
     for key in ("enableStorageDeleteLock", "enableKeyVaultPurgeProtection"):
-        checks.check(isinstance(value(key), bool), f"{name}: {key} is not set")
+        checks.check(key not in params or isinstance(value(key), bool), f"{name}: {key} is not a bool")
     checks.check("GRAVENWARD_ALLOW_HTTP_ISSUERS" not in text, f"{name}: holds GRAVENWARD_ALLOW_HTTP_ISSUERS")
     if value("upstreamCaPem"):
         checks.check("upstream_ca_file: /etc/gravenward/upstream-ca.pem" in re.sub(r"#.*", "", str(value("policyYaml"))),
