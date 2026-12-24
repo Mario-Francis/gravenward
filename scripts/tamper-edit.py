@@ -10,6 +10,10 @@ Run with python3 -I. The script calls it as:
     tamper-edit.py cut-end <folder> <count> <anchors>       remove the last <count> entries of the newest file
     tamper-edit.py replace-file <folder> <other> <anchors>  put the second file of another chain in place of file 2
     tamper-edit.py rewrite-target <folder> <anchors>        choose the entry and the change for Gravenward.ChainRewrite
+    tamper-edit.py set-member <folder> seq <seq> <member> <json>
+    tamper-edit.py set-member <folder> request <id> <member> <json>
+                                                            set one member of one entry (by seq, or the decision entry
+                                                            of a request ID) to a string, integer or boolean (T19)
     tamper-edit.py judge <case> <exit> <json> <expect>      read what verify reported; print one result line
     tamper-edit.py snapshot <folder> <out>                  record the size and SHA-256 of each file in the folder
     tamper-edit.py unchanged <folder> <snapshot>            exit 1, naming them, if any of those files was changed
@@ -17,7 +21,8 @@ Run with python3 -I. The script calls it as:
 An edit changes the folder in place and prints what verify should report, as one JSON object; rewrite-target prints
 that, then the seq, member and JSON value to pass to the rewrite tool, one per line. An edit that the folder or the
 anchors give no way to check exits 3 and prints why. judge exits 0 when verify reported what was expected, else 1; for
-the control, 3 when it passed but no anchor matched, so that the anchor cases cannot be checked.
+the control, 3 when it passed but no anchor matched, so that the anchor cases cannot be checked. scripts/demo.sh
+(T19) uses set-member.
 Lines are kept as bytes, so every line not edited stays exactly as written, and bytes after the last LF stay too, except
 where the end is cut off. Each step reads whole only the log file it edits: of the others, at most the first or last
 line, or a scan line by line. Hashes are never computed here: the rewrite tool uses the C# hash rules (section 7.3).
@@ -37,6 +42,9 @@ INSTANCE_ID_FILE = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 DIGITS = re.compile(r"[0-9]+", re.ASCII)
 TS_MILLISECONDS = re.compile(rb'"ts":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{2})([0-9])Z"')
 REWRITE_FROM_END = 50
+# The members that place an entry in the chain.
+CHAIN_MEMBERS = ("seq", "prev_hash", "hash", "instance_id")
+MAX_INTEGER = 2 ** 53 - 1
 NOT_CHECKABLE = 3
 CHUNK = 1 << 20
 
@@ -470,6 +478,84 @@ def rewrite_target(folder, anchors_path):
     print(json.dumps(new))
 
 
+def canonical_member(name, value):
+    """The bytes of `"name":value` in canonical form (section 7.3), for a string, integer or boolean value. Python's
+    json.dumps with ensure_ascii off escapes a string exactly as RFC 8785 does."""
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, int):
+        if not -MAX_INTEGER <= value <= MAX_INTEGER:
+            raise SystemExit("tamper-edit: %d is outside the integers an entry may hold" % value)
+        text = str(value)
+    elif isinstance(value, str):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        raise SystemExit("tamper-edit: set-member sets only a string, integer or boolean value")
+    try:
+        return (json.dumps(name, ensure_ascii=False) + ":" + text).encode("utf-8")
+    except UnicodeEncodeError:
+        raise SystemExit("tamper-edit: a lone surrogate cannot be written to an entry") from None
+
+
+def shown_value(value):
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def find_decision(files, request_id):
+    """The file and 1-based line of the request's decision entry; exactly one must exist."""
+    needle = canonical_member("request_id", request_id)
+    found = []
+    for log in files:
+        for number, line in enumerate(log.scan(), 1):
+            if needle in line and b'"type":"decision"' in line:
+                entry = json.loads(line)
+                if entry.get("type") == "decision" and entry.get("request_id") == request_id:
+                    found.append((log, number))
+    if len(found) != 1:
+        raise SystemExit("tamper-edit: %d decision entries for request %s, not 1" % (len(found), request_id))
+    return found[0]
+
+
+def set_member(folder, selector, key, member, value):
+    """Sets one top-level member of one entry to a new value of a type section 7.3 allows, keeping the line in
+    canonical form: the member keeps its place, so only its hash no longer matches. The members that place an entry in
+    the chain are refused, since verify would report a change to one of them as another problem."""
+    files = log_files(folder)
+    if selector == "seq" and DIGITS.fullmatch(key):
+        found = locate(files, int(key))
+        if found is None:
+            raise SystemExit("tamper-edit: no entry with seq %s" % key)
+    elif selector == "request":
+        found = find_decision(files, key)
+    else:
+        raise SystemExit("tamper-edit: set-member takes seq <seq> or request <id>, not %s %s" % (selector, key))
+    log, line = found
+    if member in CHAIN_MEMBERS:
+        raise SystemExit("tamper-edit: set-member does not change %s" % member)
+    try:
+        new = json.loads(value)
+    except ValueError:
+        raise SystemExit("tamper-edit: %s is not a JSON value" % value) from None
+    text = log.lines[line - 1]
+    entry = json.loads(text)
+    if member not in entry:
+        raise SystemExit("tamper-edit: the entry at seq %d has no member %s" % (entry["seq"], member))
+    old = entry[member]
+    if type(old) is type(new) and old == new:
+        raise SystemExit("tamper-edit: %s is already %s" % (member, value))
+    old_bytes, new_bytes = canonical_member(member, old), canonical_member(member, new)
+    edited = text.replace(old_bytes, new_bytes)
+    expected = dict(entry)
+    expected[member] = new
+    # Count and comparison together: an integer's bytes can also start a longer number, as 1 does 12.
+    if text.count(old_bytes) != 1 or json.loads(edited) != expected:
+        raise SystemExit("tamper-edit: cannot change %s in place at seq %d" % (member, entry["seq"]))
+    log.lines[line - 1] = edited
+    log.write(log.lines, log.tail)
+    print_expect({"problem": "changed_entry", "file": log.name, "line": line, "seq": entry["seq"],
+                  "edit": "%s %s to %s at seq %d" % (member, shown_value(old), shown_value(new), entry["seq"])})
+
+
 def count(number, one, many):
     return "%d %s" % (number, one if number == 1 else many)
 
@@ -625,6 +711,7 @@ def main(args):
         "cut-end": (3, lambda folder, count, anchors: cut_end(folder, int(count), anchors)),
         "replace-file": (3, replace_file),
         "rewrite-target": (2, rewrite_target),
+        "set-member": (5, set_member),
         "snapshot": (2, snapshot),
     }
     if args and args[0] == "judge" and len(args) == 5:

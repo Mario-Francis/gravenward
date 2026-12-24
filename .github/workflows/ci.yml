@@ -28,6 +28,16 @@ jobs:
         # T17: every script in scripts/; shellcheck is preinstalled on the runner.
         run: shellcheck scripts/*.sh
 
+      - name: Scripts keep to bash 3.2 (macOS)
+        # T19: a grep for the bash 4 features most likely to slip in (see the top of scripts/demo.sh), outside
+        # comments. Not a full check: an empty "${array[@]}" under set -u, for one, it cannot see.
+        run: |
+          if grep -HnE '(declare|local|typeset) +-[a-zA-Z]*[An]|\b(mapfile|readarray|coproc)\b|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)[^}]*\}|&>>|\|&|\[-[0-9]+\]|;;&|\bwait -n\b' \
+            scripts/*.sh | grep -vE '^[^:]+:[0-9]+: *#'; then
+            echo 'scripts/*.sh use a feature that bash 3.2, the bash of macOS, does not have'
+            exit 1
+          fi
+
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
@@ -519,6 +529,13 @@ jobs:
 
       - name: Tamper test on the Compose audit log (TST-5)
         run: bash scripts/tamper-test.sh --audit-dir "$RUNNER_TEMP/compose-audit" --no-build
+
+      - name: Demo (DEMO-1)
+        # T19: on a clean stack of its own, with the images built above. The stack the steps above used is removed
+        # with its volumes first; the demo removes its own at the end, and fails on any outcome it does not expect.
+        run: |
+          docker compose -f "$COMPOSE_FILE_PATH" down -v
+          bash scripts/demo.sh --no-build
 
       - name: Image sizes
         if: always()
