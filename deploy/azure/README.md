@@ -173,7 +173,7 @@ opened or locked just now (an SMB reconnect can answer `EIO`, `ENOLCK` or `ENOTC
 ready and is tried again every second for as long as it takes, as a lock held elsewhere is; it logs
 `audit_lock_failed` once after 30 failures in a row and `audit_lock_recovered` once the lock can be tried again.
 TST-7 saw the lock at work on Azure (29 Dec 2026, `0.1.0-rc.1`): at one revision start, two processes came up 1 s
-apart, and the second logged `audit_lock_held_elsewhere`, as the lock is designed to do.
+apart, and the second logged `audit_lock_held_elsewhere`.
 
 What guards the chain across hosts is the **owner record**, `gravenward.owner` in the audit folder (AUD-13, section
 7.5). The gateway that holds the folder writes its boot ID (new at each start) and a counter that goes up every 5
@@ -489,7 +489,7 @@ Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, t
         was refused by what-if (exit 2); a change to the policy only made no new revision (212 s); an image change made
         a new revision (an outage of about 2 min 50 s, seen from outside); `storageKeyIndex` 0 to 1 made no new
         revision, then key 1 was renewed with the gateway still writing. Not run in this pass: the failure paths (a
-        failed deployment, with or without a new revision) and Ctrl-C.
+        failed deployment, with or without a new revision) and Ctrl-C. The item's other parts were not recorded.
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
       - 29 Dec 2026: no metrics table without `otlpMetricsEndpoint`.
 - [ ] The owner record on the real share (see "Audit lock on Azure Files"): with two replicas forced for the test
@@ -500,9 +500,8 @@ Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, t
       restart each take to become ready.
       - 29 Dec 2026: with two replicas, both stayed not ready with 0 restarts while the old revision held the folder.
         After a clean stop of the holder, exactly one was ready within about 13 s, and the other stayed out for 5
-        minutes. At one revision start, two processes came up 1 s apart and the second logged
-        `audit_lock_held_elsewhere` (see "Audit lock on Azure Files"). Not run in this pass: a kill of the holder
-        (Container Apps cannot kill one replica), and the crash restart timing on Azure.
+        minutes. Not run in this pass: a kill of the holder (Container Apps cannot kill one replica), and the crash
+        restart timing on Azure.
 - [ ] After `update.sh`, the chain has one writer at a time: the new revision's `gateway_start` follows the old one's
       `gateway_stop`, and `gravenward verify` passes on a copy of the folder.
       - 29 Dec 2026: after 6 restarts the chain held 44 entries, `gateway_start` and `gateway_stop` alternating, and
