@@ -96,7 +96,7 @@ The template sets `GRAVENWARD_TRUSTED_PROXIES` to the infrastructure subnet's ra
 On a workload profiles environment the ingress's last hop reaches the gateway's container over loopback, not from
 the subnet: with the subnet alone, the gateway treated the ingress as an untrusted peer, replaced `X-Forwarded-For`
 and logged `127.0.0.1` as every `source_ip`. With loopback trusted, `source_ip` is the last `X-Forwarded-For` entry
-the ingress sends, which Container Apps sets to the caller's address (RTE-19).
+the ingress sends (RTE-19). Container Apps documents that entry as the caller's address; the TST-7 rerun checks it.
 
 Trusting loopback is safe only while nothing else in the replica can connect to port 8080. The template runs the
 gateway as the replica's one container (CI checks this), with no init containers, no Dapr and no built-in
