@@ -119,7 +119,7 @@ An anchor is a checkpoint, the `seq`, `hash` and `ts` of one entry with the inst
 - anchors only the newest entry already forced to disk, so a crash cannot make a real anchor look like tampering (ANC-6);
 - sends an anchor at startup once `gateway_start` is on disk, every `GRAVENWARD_ANCHOR_INTERVAL_S` seconds (1 to 300, default 300), once 10,000 entries have been synced since the last one, and at a clean stop, where the last anchor names `gateway_stop` (ANC-1, OPS-3);
 - records each new anchor in an `anchor_emitted` entry (ANC-4); an interval with nothing new sends the last anchor again without a new entry (ANC-5);
-- sends anchors as OpenTelemetry log records with the event name `gravenward.audit.anchor`, an empty body, and the attributes `instance_id`, `seq`, `hash`, `ts` and `gateway_version` (ANC-3, section 7.9);
+- sends anchors as OpenTelemetry log records with the event name `gravenward.audit.anchor`, the fixed body `gravenward.audit.anchor`, and the attributes `instance_id`, `seq`, `hash`, `ts` and `gateway_version` (ANC-3, section 7.9);
 - uses a bounded export queue of 2,048 anchors off the request path; export failures and dropped anchors are counted in a metric and never block traffic (ANC-5).
 
 With no `OTEL_EXPORTER_OTLP_ENDPOINT`, or with `OTEL_SDK_DISABLED=true`, no anchors are sent and the gateway logs a warning at startup that anchoring is off. Anchors are not signed in v1 (ANC-7); the [threat model](threat-model.md#anchors-are-not-signed) explains what that means.

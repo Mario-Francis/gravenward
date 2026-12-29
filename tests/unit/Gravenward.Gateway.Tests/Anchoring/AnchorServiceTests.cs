@@ -86,7 +86,7 @@ public sealed class AnchorServiceTests
         Assert.Equal("Gravenward.Audit.Anchor", record.Category);
         Assert.Equal("gravenward.audit.anchor", record.EventId.Name);
         Assert.Equal(LogLevel.Information, record.Level);
-        Assert.True(string.IsNullOrEmpty(record.Body), $"the body is '{record.Body}'");
+        Assert.Equal("gravenward.audit.anchor", record.Body);
         string[] names = ["gateway_version", "hash", "instance_id", "seq", "ts"];
         Assert.Equal(names, record.Attributes.Keys.Order(StringComparer.Ordinal).ToArray());
         Assert.IsType<long>(record.Attributes["seq"]);
