@@ -6,7 +6,7 @@
 | Status | Draft 35, December 2026 |
 | Owner | Mario-Francis Ezeobele |
 | Project name | Gravenward. Called "the gateway" below. |
-| License | Apache 2.0 (pending owner confirmation) |
+| License | Apache 2.0 |
 
 How to read this: "Must" = required for v1. "Should" = wanted, but v1 can ship without it. Items marked **(v1.1)** are deliberately postponed to keep v1 realistic.
 

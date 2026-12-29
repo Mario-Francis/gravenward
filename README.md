@@ -4,7 +4,7 @@
 
 Gravenward is a gateway that sits in front of older HTTP and SOAP systems. For each request it checks the caller's sign-in token, applies per-operation access rules from a YAML policy file (deny by default), and writes the decision to a hash-linked audit log before it forwards anything.
 
-**Status:** early development toward v0.1.0. Nothing here is ready for production use yet. There is no release and no published image.
+**Status:** early development toward v0.1.0. Nothing here is ready for production use yet. The first release candidate, [v0.1.0-rc.1](https://github.com/Mario-Francis/gravenward/releases/tag/v0.1.0-rc.1), is a pre-release: its image, `ghcr.io/mario-francis/gravenward:0.1.0-rc.1` for linux/amd64 and linux/arm64, is signed and has attested SBOMs.
 
 ## The problem
 
