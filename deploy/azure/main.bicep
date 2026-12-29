@@ -160,16 +160,14 @@ var urlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 var urlCharacters = map(range(0, length(urlAlphabet)), index => substring(urlAlphabet, index, 1))
 @description('What is left of upstreamUrl once every allowed character is taken out: empty for a URL the policy can hold.')
 var upstreamUrlRest = reduce(urlCharacters, upstreamUrl, (rest, character) => replace(rest, character, ''))
-@description('The policy, once upstreamUrl is known to be an http or https URL with only allowed characters and no placeholder is left.')
+@description('The policy, once upstreamUrl is known to be an http or https URL with only allowed characters. No {{upstream_url}} can be left: replace() replaces every one, and upstreamUrl cannot hold a brace.')
 var checkedPolicy = empty(trim(upstreamUrl))
   ? fail('upstreamUrl must not be empty')
   : !startsWith(upstreamUrl, 'https://') && !startsWith(upstreamUrl, 'http://')
       ? fail('upstreamUrl must start with https:// or http://')
       : !empty(upstreamUrlRest)
           ? fail('upstreamUrl holds a character a URL does not allow (such as a quote, a space or a line break)')
-          : contains(resolvedPolicy, '{{upstream_url}}')
-              ? fail('policyYaml still holds {{upstream_url}} after the substitution')
-              : resolvedPolicy
+          : resolvedPolicy
 
 @description('The CA file, if any, once it holds a certificate: anything else, such as the example placeholder, would leave the gateway unable to start.')
 var checkedCaPem = empty(upstreamCaPem) || contains(upstreamCaPem, '-----BEGIN CERTIFICATE-----')

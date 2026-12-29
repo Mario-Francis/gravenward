@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json.Nodes;
 using Gravenward.Gateway.IntegrationTests.Support;
 using Gravenward.Gateway.Tests.Support;
 using Gravenward.Testing;
@@ -6,13 +7,15 @@ using Gravenward.Testing;
 namespace Gravenward.Gateway.CollectorTests;
 
 // T16, TEL-1 to TEL-3 with a real OpenTelemetry Collector: the built gateway, as its own process with the default
-// protocol (gRPC), exports traces, metrics and operating logs, anchors among them, to the collector; the trace of a
-// valid traceparent is the one exported; and no token checked by a real issuer, query value, cookie or request path is
-// in what the collector received or on the console (IDN-8, AUD-11, LeakProbe).
+// protocol (gRPC), exports traces, metrics and operating logs, anchors among them, to the collector; each anchor has
+// the body gravenward.audit.anchor (ANC-3); the trace of a valid traceparent is the one exported; and no token checked
+// by a real issuer, query value, cookie or request path is in what the collector received or on the console (IDN-8,
+// AUD-11, LeakProbe).
 public sealed class CollectorExportTests(CollectorFixture collector) : IClassFixture<CollectorFixture>, IAsyncLifetime
 {
     private const string _queryValue = "collector-leak-query-4c2e71";
     private const string _traceId = "5b8efff798038103d269b633813fc60c";
+    private const string _anchorEventName = "gravenward.audit.anchor";
 
     private static readonly TimeSpan _exportTimeout = TimeSpan.FromSeconds(60);
 
@@ -90,6 +93,9 @@ public sealed class CollectorExportTests(CollectorFixture collector) : IClassFix
         Assert.Contains(_traceId, output, StringComparison.Ordinal);
         Assert.Contains("gravenward.requests", output, StringComparison.Ordinal);
         Assert.Contains("gravenward.audit.anchor", output, StringComparison.Ordinal);
+        var anchorBodies = AnchorBodies(output);
+        Assert.NotEmpty(anchorBodies);
+        Assert.All(anchorBodies, body => Assert.Equal("gravenward.audit.anchor", body));
         Assert.Contains("\"gravenward\"", output, StringComparison.Ordinal);
         Leaks.AssertNoLeak(output, "the collector's output");
         Assert.NotEmpty(ConsoleLog.Records(gateway.Output));
@@ -97,6 +103,55 @@ public sealed class CollectorExportTests(CollectorFixture collector) : IClassFix
     }
 
     private static Uri Path(string pathAndQuery) => new(pathAndQuery, UriKind.Relative);
+
+    // The body text of each anchor record (event name gravenward.audit.anchor) in the file exporter's output, one OTLP
+    // JSON export a line; null for a record whose body is not a string. The last line is left out until it ends, as
+    // the collector may still be writing it.
+    private static List<string?> AnchorBodies(string output)
+    {
+        var lines = output.Split('\n');
+        var bodies = new List<string?>();
+        foreach (var line in lines[..^1])
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            foreach (var resourceLogs in Items(JsonNode.Parse(line), "resourceLogs"))
+            {
+                foreach (var scopeLogs in Items(resourceLogs, "scopeLogs"))
+                {
+                    foreach (var record in Items(scopeLogs, "logRecords"))
+                    {
+                        if (record["eventName"]?.GetValue<string>() == _anchorEventName)
+                        {
+                            bodies.Add(record["body"]?["stringValue"]?.GetValue<string>());
+                        }
+                    }
+                }
+            }
+        }
+
+        return bodies;
+    }
+
+    // The objects of the array member name of node, none when it has no such member.
+    private static IEnumerable<JsonNode> Items(JsonNode? node, string name)
+    {
+        if (node?[name] is not JsonArray items)
+        {
+            yield break;
+        }
+
+        foreach (var item in items)
+        {
+            if (item is not null)
+            {
+                yield return item;
+            }
+        }
+    }
 
     // The file exporter writes about once a second; the gateway's last export was its stop's flush.
     private async Task<string> WaitForOutputAsync(CancellationToken cancellationToken)
@@ -107,7 +162,7 @@ public sealed class CollectorExportTests(CollectorFixture collector) : IClassFix
             var output = await collector.ReadOutputAsync(cancellationToken);
             if ((output.Contains(_traceId, StringComparison.Ordinal)
                     && output.Contains("\"resourceMetrics\"", StringComparison.Ordinal)
-                    && output.Contains("gravenward.audit.anchor", StringComparison.Ordinal))
+                    && AnchorBodies(output).Count > 0)
                 || DateTime.UtcNow > deadline)
             {
                 return output;

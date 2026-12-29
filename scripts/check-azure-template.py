@@ -11,7 +11,7 @@ DEP-2 (Single revision mode, exactly one replica, no scale rules, termination gr
 (external, HTTPS only, port 8080, no other port), the probes on the health port 8081 (OPS-2), the audit share (SMB,
 mounted read-write for the image's user, never nobrl or nostrictsync), GRAVENWARD_TRUSTED_PROXIES set and
 GRAVENWARD_ALLOW_HTTP_ISSUERS set nowhere (DEP-3), the image refused without a digest and the policy refused with an
-empty upstreamUrl or a {{upstream_url}} left (DEP-4), the storage account, file service, Key Vault and workspace
+empty upstreamUrl and its {{upstream_url}} replaced (DEP-4), the storage account, file service, Key Vault and workspace
 settings of docs/azure-secure-defaults.md (the storage account and the Key Vault with bypass None and exactly one
 network rule, for the infrastructure subnet), GRAVENWARD_TRUSTED_PROXIES traced to the network module's subnet range
 and then exactly loopback, the share key from listKeys() and in no output of any template, the fail() checks on the

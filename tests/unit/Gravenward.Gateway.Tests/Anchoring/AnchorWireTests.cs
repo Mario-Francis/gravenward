@@ -9,9 +9,9 @@ using OpenTelemetry.Exporter;
 namespace Gravenward.Gateway.Tests.Anchoring;
 
 // T15, ANC-3 on the wire: the real OTLP exporter sends an anchor over OTLP/HTTP (http/protobuf) to the logs path, with
-// the event name gravenward.audit.anchor in the LogRecord event_name field, severity INFO, seq as an integer and the
-// other anchor attributes as strings, and the resource service.name gravenward. The request is read by walking the
-// protobuf by hand, so the test needs no OTLP package of its own.
+// the event name gravenward.audit.anchor in the LogRecord event_name field, the body gravenward.audit.anchor as a
+// string, severity INFO, seq as an integer and the other anchor attributes as strings, and the resource service.name
+// gravenward. The request is read by walking the protobuf by hand, so the test needs no OTLP package of its own.
 public sealed class AnchorWireTests
 {
     // Field numbers of opentelemetry-proto, opentelemetry/proto/collector/logs/v1 and logs/v1, resource/v1, common/v1.
@@ -21,6 +21,7 @@ public sealed class AnchorWireTests
     private const int _resourceAttributes = 1;
     private const int _scopeLogsLogRecords = 2;
     private const int _logRecordSeverityNumber = 2;
+    private const int _logRecordBody = 5;
     private const int _logRecordAttributes = 6;
     private const int _logRecordEventName = 12;
     private const int _keyValueKey = 1;
@@ -35,7 +36,7 @@ public sealed class AnchorWireTests
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(15);
 
     [Fact]
-    public async Task AnchorGoesOverOtlpHttpWithTheEventNameAndAnIntegerSeq()
+    public async Task AnchorGoesOverOtlpHttpWithTheEventNameTheBodyAndAnIntegerSeq()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         await using var collector = await FakeOtlpCollector.StartAsync(cancellationToken);
@@ -63,6 +64,7 @@ public sealed class AnchorWireTests
         Assert.Equal(_lengthDelimited, eventName.WireType);
         Assert.Equal(AnchorExport.EventName, Encoding.UTF8.GetString(eventName.Bytes.Span));
         Assert.Equal(_severityInfo, Single(record, _logRecordSeverityNumber).Varint);
+        Assert.Equal("gravenward.audit.anchor", Text(Fields(Single(record, _logRecordBody).Bytes)));
 
         var attributes = Attributes(record, _logRecordAttributes);
         var seq = Assert.Single(attributes["seq"]);
