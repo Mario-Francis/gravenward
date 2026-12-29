@@ -16,7 +16,7 @@ Small local governments and credit unions run older software, such as a permit s
 
 Gravenward does not change the older system. It sits in front of it, and every request goes through it first. For each request it:
 
-1. checks who the caller is, from an OpenID Connect bearer token (built for Microsoft Entra ID and Keycloak; tested with Keycloak, while the Entra test, TST-3, is still to be run);
+1. checks who the caller is, from an OpenID Connect bearer token (built for Microsoft Entra ID and Keycloak; tested with Keycloak and with Entra ID, TST-3 on 29 Dec 2026);
 2. checks whether that caller may perform that one operation (an HTTP method and path, or a SOAP operation), and blocks anything the policy does not allow;
 3. writes the decision to an audit log in which each entry holds the hash of the one before it, so that a changed, deleted or reordered entry can be found later (the limits are in the [threat model](docs/threat-model.md));
 4. forwards the request only if it is allowed, and only once its decision entry is written.

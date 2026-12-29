@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- Docs (TST-3, TST-7): the Entra ID test and the Azure template test of 29 Dec 2026 on `0.1.0-rc.1` are recorded. `docs/entra.md` says it was tested against a live tenant and records both token versions' claims, the checks and the decision entries' `caller`; `README.md` says the gateway is tested with Keycloak and Entra ID; each item of the TST-7 checklist in `deploy/azure/README.md` has its result or why it was not run, apart from the `source_ip` item and the two anchor items (ANC-3, VER-3), which wait for a rerun. "Audit lock on Azure Files" notes the `audit_lock_held_elsewhere` seen at one revision start, and "Handles left open after a crash" says that every `update.sh` run removes the temporary IP rule, so add it again after an update, and that an operator whose outgoing address changes may need a small range. `main.bicep` no longer has the `fail()` for a `{{upstream_url}}` left in the policy after the substitution, which could never fire: `replace()` replaces every one and `upstreamUrl` cannot hold a brace; the docs, the example policy and `scripts/check-azure-template.py`'s description no longer name it.
 - Docs after 0.1.0-rc.1: the requirements' License row reads Apache 2.0, now confirmed by the owner; the README Status line names the 0.1.0-rc.1 pre-release and its image; this file links each version.
 
 ### Fixed

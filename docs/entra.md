@@ -1,6 +1,6 @@
 # Microsoft Entra ID setup (IDN-9)
 
-**Not yet tested against a live tenant; TST-3 records that run.** The settings below follow Microsoft's documentation, linked in each section, and the gateway's code. Portal labels are quoted from Microsoft's pages as they read when this was written; the portal may change them.
+**Tested against a live tenant on 29 Dec 2026 (TST-3), with gateway `0.1.0-rc.1`: both token versions passed** (see "TST-3: what the Entra run records", at the end). The settings below follow Microsoft's documentation, linked in each section, and the gateway's code. Portal labels are quoted from Microsoft's pages as they read when this was written; the portal may change them, and that run did not check them (its registrations were made through Microsoft Graph).
 
 This page shows how to register the gateway in Microsoft Entra ID and what to put in the policy file's `issuers` list, for both access token versions:
 
@@ -166,3 +166,35 @@ TST-3 is run by hand once per release with a free Entra ID tenant, following thi
 - a token for another audience: 401 `wrong_audience`; a token of the other version against this issuer block: 401 `wrong_issuer`;
 - the decision entries' `caller` (issuer, sub, client, roles, scopes) for each allowed request;
 - any portal label on this page that no longer matches, so this page can be corrected.
+
+### Run of 29 Dec 2026 (gateway `0.1.0-rc.1`)
+
+Both token versions passed. The app registrations were made through Microsoft Graph, not in the admin center, so this run did not check the portal labels on this page. Switching the API's `api.requestedAccessTokenVersion` from `2` to `1` took effect on the next token.
+
+The tokens carried these claims (`<tenant-id>` and `<api-client-id>` stand for the test tenant's and API app's IDs):
+
+v2.0 tokens:
+
+| Token | `iss` | `aud` | `ver` | Also carried |
+|---|---|---|---|---|
+| Service | `https://login.microsoftonline.com/<tenant-id>/v2.0` | The API app's client ID | `2.0` | `roles`, `azp` |
+| User | The same | The same | `2.0` | `roles`, `azp`, `scp` |
+
+v1.0 tokens:
+
+| Token | `iss` | `aud` | `ver` | Also carried |
+|---|---|---|---|---|
+| Service | `https://sts.windows.net/<tenant-id>/` | `api://<api-client-id>` | `1.0` | `roles`, `appid` (no `azp`) |
+| User | The same | The same | `1.0` | `roles`, `appid`, `scp` (no `azp`) |
+
+The discovery documents' `issuer` values matched the table at the top of this page exactly.
+
+With each version's issuer block, the gateway answered:
+
+- a `require.roles` rule: 200, with the service token and with the user token;
+- a `require.client` rule: 200;
+- a `require.scopes` rule: 200, with the user token;
+- a token for another audience: 401 `wrong_audience`;
+- a token of the other version: 401 `wrong_issuer`.
+
+The decision entries' `caller` held `issuer`, `sub`, `client` and `roles`, and `scopes` as well for user tokens.
