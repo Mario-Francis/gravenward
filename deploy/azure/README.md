@@ -456,6 +456,7 @@ Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.
 - [ ] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
+      Rerun pending (after the fixes for source_ip and anchors).
 - [ ] Single revision mode lets `az containerapp revision deactivate` deactivate the only active revision, the
       platform does not start it again by itself, and its replica is gone within the 60 s grace period, with
       `gateway_stop` as the last entry of the chain.
