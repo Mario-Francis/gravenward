@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-29
+
 ### Added
 
 - Project files (T27): `SECURITY.md` (REL-4: vulnerabilities reported only through GitHub private vulnerability reporting, a target to acknowledge within 7 days, what to include, the supported versions and how to verify a release), `SUPPORT.md` (REL-7: security fixes for the latest v0 minor release, monthly Dependabot updates with security updates as they come, questions and bugs in GitHub issues), `CONTRIBUTING.md` (REL-8: building and testing as CI does, an issue before a large change, one pull request per change, signed commits, the licence and logging rules of `AGENTS.md`, tests and a changelog line for every change, requirement IDs, no CLA and no DCO) and `CODE_OF_CONDUCT.md` (REL-8: the Contributor Covenant 2.1, unchanged but for the enforcement contact, which the maintainer is still to set), linked from the README.
@@ -67,5 +69,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Forwarded query string (T20, RTE-3): the query reaches the older system as the caller sent it. YARP builds the upstream address as a `System.Uri`, whose canonicalization decoded escaped unreserved characters in the query, so `?a=%2e%2e` arrived as `?a=..` and `%41` as `A`; the gateway now sets the address itself and escapes only what a request line cannot carry (control characters, space, non-ASCII and `#`).
 - Audit lock on Azure Files and other cifs mounts (T21, AUD-13): the gateway can now start with its audit folder on an SMB mount. On Linux the lock file is opened and locked through libc (`open` with `O_RDWR | O_CREAT | O_CLOEXEC` and mode 0600, then `flock(LOCK_EX | LOCK_NB)`), and a refused `flock` is read by its errno: `EWOULDBLOCK` and `EACCES` (how cifs refuses a lock held elsewhere) mean the lock is held elsewhere, and any other errno fails closed with an error that names it. .NET's `FileShare.None` read only `EWOULDBLOCK` as a refusal and opened the file unlocked on any other errno, so on cifs the writer's own check of the lock got a second open and the writer, failing closed, reported that the file system does not enforce the audit lock and never became ready. That check is kept. macOS and Windows still take the lock through .NET, and on Linux `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` no longer turns the audit lock off.
 
-[Unreleased]: https://github.com/Mario-Francis/gravenward/compare/v0.1.0-rc.1...HEAD
+[Unreleased]: https://github.com/Mario-Francis/gravenward/compare/v0.1.0-rc.2...HEAD
+[0.1.0-rc.2]: https://github.com/Mario-Francis/gravenward/compare/v0.1.0-rc.1...v0.1.0-rc.2
 [0.1.0-rc.1]: https://github.com/Mario-Francis/gravenward/releases/tag/v0.1.0-rc.1
