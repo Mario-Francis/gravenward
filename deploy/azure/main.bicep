@@ -284,7 +284,7 @@ module environment 'modules/environment.bicep' = {
   ]
 }
 
-@description('DEP-3: the infrastructure subnet\'s range, from which the environment\'s ingress connects.')
+@description('DEP-3: the infrastructure subnet\'s range (the gateway module adds loopback).')
 var trustedProxies = network.outputs.subnetCidrs
 
 module gateway 'modules/gateway.bicep' = {

@@ -12,6 +12,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Docs after 0.1.0-rc.1: the requirements' License row reads Apache 2.0, now confirmed by the owner; the README Status line names the 0.1.0-rc.1 pre-release and its image; this file links each version.
 
+### Fixed
+
+- Azure template: every decision entry logged `source_ip` `127.0.0.1` (RTE-6, RTE-19). On a workload profiles environment the ingress reaches the gateway's container over loopback, not from the infrastructure subnet, so the gateway did not trust it and replaced `X-Forwarded-For`. `GRAVENWARD_TRUSTED_PROXIES` is now the subnet's range followed by `127.0.0.1/32,::1/128`; `scripts/check-azure-template.py` expects exactly that, `deploy/azure/README.md` has a "Trusted proxies" section on why loopback is safe to trust only while the gateway is the replica's one container (no sidecar, Dapr or built-in authentication), and the TST-7 item checks that `source_ip` is the caller's public address.
+
 ## [0.1.0-rc.1] - 2026-12-24
 
 ### Added

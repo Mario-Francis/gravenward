@@ -90,6 +90,22 @@ the `upstreamCaPem` parameter, which it loads with `loadTextContent('upstream-ca
 placeholder with no certificate in it, and the template refuses it: replace its content with the CA's PEM, or point
 `loadTextContent()` at your own file.
 
+## Trusted proxies (DEP-3, RTE-6)
+
+The template sets `GRAVENWARD_TRUSTED_PROXIES` to the infrastructure subnet's range followed by `127.0.0.1/32,::1/128`.
+On a workload profiles environment the ingress's last hop reaches the gateway's container over loopback, not from
+the subnet: with the subnet alone, the gateway treated the ingress as an untrusted peer, replaced `X-Forwarded-For`
+and logged `127.0.0.1` as every `source_ip`. With loopback trusted, `source_ip` is the last `X-Forwarded-For` entry
+the ingress sends, which Container Apps sets to the caller's address (RTE-19).
+
+Trusting loopback is safe only while nothing else in the replica can connect to port 8080. The template runs the
+gateway as the replica's one container (CI checks this), with no init containers, no Dapr and no built-in
+authentication. The managed OpenTelemetry agent runs as its own component of the environment, not in the replica.
+If you add a sidecar, turn on Dapr (another app in the environment could then call the gateway through the Dapr
+sidecar over loopback and set `X-Forwarded-For` to any address) or turn on built-in authentication, that component
+is trusted as a proxy too. Then check that it cannot pass on an `X-Forwarded-For` a caller chose, or remove loopback
+from `GRAVENWARD_TRUSTED_PROXIES` (and `source_ip` is `127.0.0.1` again).
+
 ## Why one revision and one replica (DEP-2)
 
 Each audit folder holds one hash chain, named by its `instance_id` (AUD-6), and only one process may append to it:
@@ -447,8 +463,11 @@ Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
       destination of `openTelemetryConfiguration` instead of `appInsights`.
 - [ ] The ingress refuses TLS 1.1 and accepts TLS 1.2 (`openssl s_client -connect <fqdn>:443 -tls1_1`, then
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
-- [ ] `source_ip` in the audit log's decision entries is the caller's address, with `GRAVENWARD_TRUSTED_PROXIES` set
-      to the infrastructure subnet (RTE-6, RTE-19).
+- [ ] `source_ip` in the audit log's decision entries is the caller's public address (the address the caller's
+      network uses on the internet), never `127.0.0.1`, `::1` or an address in the
+      infrastructure subnet, with `GRAVENWARD_TRUSTED_PROXIES` set to the subnet's range and
+      `127.0.0.1/32,::1/128` (`az containerapp show`, `properties.template.containers[0].env`). A request sent with
+      `X-Forwarded-For: 203.0.113.7` is logged with the caller's address, not `203.0.113.7` (RTE-6, RTE-19).
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.

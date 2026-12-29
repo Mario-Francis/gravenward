@@ -200,6 +200,22 @@ public sealed class GatewaySettingsTests
         Assert.Equal(expected, settings.IsTrustedProxy(IPAddress.Parse(peer)));
     }
 
+    // The value deploy/azure/modules/gateway.bicep sets with the template's default subnet.
+    [Theory]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("::ffff:127.0.0.1", true)]
+    [InlineData("::1", true)]
+    [InlineData("10.0.0.4", true)]
+    [InlineData("127.0.0.2", false)]
+    [InlineData("10.0.0.32", false)]
+    public void AzureTemplateTrustedProxiesTrustTheSubnetAndLoopback(string peer, bool expected)
+    {
+        var settings = GatewaySettings.Read(
+            Only(GatewaySettings.TrustedProxiesVariable, "10.0.0.0/27,127.0.0.1/32,::1/128"));
+
+        Assert.Equal(expected, settings.IsTrustedProxy(IPAddress.Parse(peer)));
+    }
+
     [Fact]
     public void NoTrustedProxiesTrustsNoPeer()
     {

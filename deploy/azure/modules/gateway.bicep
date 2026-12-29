@@ -29,7 +29,7 @@ param policyYaml string
 @secure()
 param upstreamCaPem string
 
-@description('Address range or ranges of the infrastructure subnet, comma separated.')
+@description('Address range or ranges of the infrastructure subnet, comma separated; loopback is added here.')
 param trustedProxies string
 
 @description('Address ranges allowed to reach the ingress. Empty: no restriction.')
@@ -165,10 +165,12 @@ resource app 'Microsoft.App/containerApps@2026-07-01' = {
             memory: memory
           }
           env: [
-            // DEP-3, RTE-6: the environment's ingress connects from the infrastructure subnet.
+            // DEP-3, RTE-6: on a workload profiles environment the ingress's last hop reaches the container over
+            // loopback, not from the subnet. Loopback is safe to trust only while this is the replica's one container,
+            // with no Dapr and no built-in auth (deploy/azure/README.md, "Trusted proxies").
             {
               name: 'GRAVENWARD_TRUSTED_PROXIES'
-              value: trustedProxies
+              value: '${trustedProxies},127.0.0.1/32,::1/128'
             }
           ]
           volumeMounts: [
