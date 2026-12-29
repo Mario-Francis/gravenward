@@ -1,7 +1,7 @@
 // The infrastructure subnet of the Container Apps environment (DEP-1): a new virtual network with one /27 subnet
 // delegated to Microsoft.App/environments, or a subnet brought by the caller (infrastructureSubnetId). The subnet's
-// address range is what the gateway trusts as its proxy (DEP-3, GRAVENWARD_TRUSTED_PROXIES): the environment's
-// ingress runs inside it.
+// address range is what the gateway trusts as its proxy (DEP-3, GRAVENWARD_TRUSTED_PROXIES), and gateway.bicep adds
+// loopback, the address the ingress's last hop comes from.
 
 @description('Region of the new virtual network.')
 param location string

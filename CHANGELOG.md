@@ -16,6 +16,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Fixed
 
 - Anchors never reached Log Analytics on Azure (ANC-3, found in TST-7): the anchor log record now has the fixed body `gravenward.audit.anchor`, the same as its event name and holding no anchor field or secret, rather than an empty body, which Application Insights may drop; the event name and attributes are unchanged. Section 7.9 of the requirements says so, and the VER-3 export query in `deploy/azure/README.md` now selects anchor records by that text in `Message` or by the event name as well as by their attributes.
+- Azure template: every decision entry logged `source_ip` `127.0.0.1` (RTE-6, RTE-19). On a workload profiles environment the ingress reaches the gateway's container over loopback, not from the infrastructure subnet, so the gateway did not trust it and replaced `X-Forwarded-For`. `GRAVENWARD_TRUSTED_PROXIES` is now the subnet's range followed by `127.0.0.1/32,::1/128`; `scripts/check-azure-template.py` expects exactly that, `deploy/azure/README.md` has a "Trusted proxies" section on why loopback is safe to trust only while the gateway is the replica's one container (no sidecar, Dapr or built-in authentication), and the TST-7 item checks that `source_ip` is the caller's public address.
 
 ## [0.1.0-rc.1] - 2026-12-24
 

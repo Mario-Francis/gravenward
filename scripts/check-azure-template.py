@@ -13,14 +13,15 @@ mounted read-write for the image's user, never nobrl or nostrictsync), GRAVENWAR
 GRAVENWARD_ALLOW_HTTP_ISSUERS set nowhere (DEP-3), the image refused without a digest and the policy refused with an
 empty upstreamUrl and its {{upstream_url}} replaced (DEP-4), the storage account, file service, Key Vault and workspace
 settings of docs/azure-secure-defaults.md (the storage account and the Key Vault with bypass None and exactly one
-network rule, for the infrastructure subnet), GRAVENWARD_TRUSTED_PROXIES traced to the network module's subnet range,
-the share key from listKeys() and in no output of any template, the fail() checks on the image digest (64 lowercase
-hex digits, not all zeros), upstreamUrl (http or https, URL characters only), the subnet ID's shape, a new subnet of
-at least a /27 and OTLP metrics headers, stable API versions only, diagnosticSettings excepted, and Key Vault purge
-protection on by default and the storage CanNotDelete lock off by default and optional, each passed unchanged to the
-vault and the lock, and the lock named gravenward-audit-no-delete on the module's own storage account. For each
-example: the all-zero placeholder digest (which the template refuses, so an example deployed unchanged fails), each
-protection parameter a bool when the example sets it, and an upstream URL the template accepts.
+network rule, for the infrastructure subnet), GRAVENWARD_TRUSTED_PROXIES traced to the network module's subnet range
+and then exactly loopback, the share key from listKeys() and in no output of any template, the fail() checks on the
+image digest (64 lowercase hex digits, not all zeros), upstreamUrl (http or https, URL characters only), the subnet
+ID's shape, a new subnet of at least a /27 and OTLP metrics headers, stable API versions only, diagnosticSettings
+excepted, and Key Vault purge protection on by default and the storage CanNotDelete lock off by default and
+optional, each passed unchanged to the vault and the lock, and the lock named gravenward-audit-no-delete on the
+module's own storage account. For each example: the all-zero placeholder digest (which the template refuses, so an
+example deployed unchanged fails), each protection parameter a bool when the example sets it, and an upstream URL
+the template accepts.
 
 Prints one line per failed check, then a count; exit 0 all passed, 1 some failed, 2 usage or input error.
 """
@@ -38,6 +39,8 @@ SHARE = "Microsoft.Storage/storageAccounts/fileServices/shares"
 VAULT = "Microsoft.KeyVault/vaults"
 LOCK = "Microsoft.Authorization/locks"
 WORKSPACE = "Microsoft.OperationalInsights/workspaces"
+# The ingress's last hop reaches the container over loopback on a workload profiles environment (RTE-6).
+LOOPBACK_PROXIES = "127.0.0.1/32,::1/128"
 DEPLOYMENT = "Microsoft.Resources/deployments"
 # No stable version of this type takes a resource scope or categoryGroup (README.md).
 PREVIEW_ALLOWED = {"Microsoft.Insights/diagnosticSettings"}
@@ -207,8 +210,8 @@ def check_app(checks, template):
 
     env = {e.get("name"): e for e in container.get("env", [])} if isinstance(container.get("env"), list) else {}
     proxies = env.get("GRAVENWARD_TRUSTED_PROXIES", {}).get("value")
-    checks.equal(proxies, "[parameters('trustedProxies')]",
-                 "DEP-3: GRAVENWARD_TRUSTED_PROXIES must be the gateway module's trustedProxies")
+    checks.equal(proxies, f"[format('{{0}},{LOOPBACK_PROXIES}', parameters('trustedProxies'))]",
+                 f"DEP-3: GRAVENWARD_TRUSTED_PROXIES must be the module's trustedProxies, then {LOOPBACK_PROXIES}")
 
     # The audit share and the config secrets
     volumes = {v.get("name"): v for v in spec.get("volumes", [])} if isinstance(spec.get("volumes"), list) else {}
@@ -360,7 +363,8 @@ def check_wiring(checks, template):
         alphabet = variables.get("urlAlphabet")
         checks.check(isinstance(alphabet, str) and alphabet != "" and set(alphabet) <= URL_CHARACTERS,
                      f"DEP-4: urlAlphabet allows a character a URL does not, such as a quote or a space: {alphabet!r}")
-        # DEP-3: the gateway's trusted proxies are the network module's subnet range, and nothing else.
+        # DEP-3: the gateway module's trustedProxies is the network module's subnet range, and nothing else; the
+        # module adds loopback (checked above).
         # Either the output itself, or the output behind a fail() for an empty range.
         output = f"{network_ref}.subnetCidrs.value"
         proxies = module_parameter(gateway, "trustedProxies")

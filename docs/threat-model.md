@@ -88,7 +88,7 @@ Each case below says how the protection works and where it stops. The automated 
 
 **Limits.**
 
-- `GRAVENWARD_TRUSTED_PROXIES` must list only proxies you run. A wrong entry lets anyone behind it set `X-Forwarded-For` and so the logged `source_ip`. The Azure template sets it to the infrastructure subnet's range ([azure-secure-defaults.md](azure-secure-defaults.md)).
+- `GRAVENWARD_TRUSTED_PROXIES` must list only proxies you run. A wrong entry lets anyone behind it set `X-Forwarded-For` and so the logged `source_ip`. The Azure template sets it to the infrastructure subnet's range and loopback, since the platform's ingress reaches the container over loopback; anything else you add to the replica that connects over loopback (a sidecar, Dapr, built-in authentication) is then trusted too ([azure-secure-defaults.md](azure-secure-defaults.md)).
 - When the incoming `Connection` header also holds `close` or `keep-alive`, the web server passes on only that token, so other header names in it are not seen and those headers are forwarded. This cannot affect the gateway's own headers, which are always removed and set again (RTE-3).
 - The older system must take identity only from the `X-Gravenward-*` headers, never from a header the caller can set, and only when the request came from the gateway.
 

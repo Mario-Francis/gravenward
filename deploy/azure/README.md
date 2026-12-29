@@ -89,6 +89,22 @@ the `upstreamCaPem` parameter, which it loads with `loadTextContent('upstream-ca
 placeholder with no certificate in it, and the template refuses it: replace its content with the CA's PEM, or point
 `loadTextContent()` at your own file.
 
+## Trusted proxies (DEP-3, RTE-6)
+
+The template sets `GRAVENWARD_TRUSTED_PROXIES` to the infrastructure subnet's range followed by `127.0.0.1/32,::1/128`.
+On a workload profiles environment the ingress's last hop reaches the gateway's container over loopback, not from
+the subnet: with the subnet alone, the gateway treated the ingress as an untrusted peer, replaced `X-Forwarded-For`
+and logged `127.0.0.1` as every `source_ip`. With loopback trusted, `source_ip` is the last `X-Forwarded-For` entry
+the ingress sends (RTE-19). Container Apps documents that entry as the caller's address; the TST-7 rerun checks it.
+
+Trusting loopback is safe only while nothing else in the replica can connect to port 8080. The template runs the
+gateway as the replica's one container (CI checks this), with no init containers, no Dapr and no built-in
+authentication. The managed OpenTelemetry agent runs as its own component of the environment, not in the replica.
+If you add a sidecar, turn on Dapr (another app in the environment could then call the gateway through the Dapr
+sidecar over loopback and set `X-Forwarded-For` to any address) or turn on built-in authentication, that component
+is trusted as a proxy too. Then check that it cannot pass on an `X-Forwarded-For` a caller chose, or remove loopback
+from `GRAVENWARD_TRUSTED_PROXIES` (and `source_ip` is `127.0.0.1` again).
+
 ## Why one revision and one replica (DEP-2)
 
 Each audit folder holds one hash chain, named by its `instance_id` (AUD-6), and only one process may append to it:
@@ -458,8 +474,12 @@ Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, t
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
       - 29 Dec 2026: TLS 1.1 refused (alert 70) and TLS 1.2 accepted; a plain-HTTP GET got 301, and a HEAD got a 404
         from the platform, never the gateway.
-- [ ] `source_ip` in the audit log's decision entries is the caller's address, with `GRAVENWARD_TRUSTED_PROXIES` set
-      to the infrastructure subnet (RTE-6, RTE-19). Rerun pending (after the fixes for source_ip and anchors).
+- [ ] `source_ip` in the audit log's decision entries is the caller's public address (the address the caller's
+      network uses on the internet), never `127.0.0.1`, `::1` or an address in the
+      infrastructure subnet, with `GRAVENWARD_TRUSTED_PROXIES` set to the subnet's range and
+      `127.0.0.1/32,::1/128` (`az containerapp show`, `properties.template.containers[0].env`). A request sent with
+      `X-Forwarded-For: 203.0.113.7` is logged with the caller's address, not `203.0.113.7` (RTE-6, RTE-19).
+      Rerun pending (after the fixes for source_ip and anchors).
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
       - 29 Dec 2026: the file service's SMB settings are `SMB3.0;SMB3.1.1` and `AES-128-GCM;AES-256-GCM`. What a client
         actually negotiates is not visible from outside.
