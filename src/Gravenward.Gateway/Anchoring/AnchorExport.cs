@@ -16,15 +16,22 @@ namespace Gravenward.Gateway.Anchoring;
 /// </summary>
 /// <remarks>
 /// Each record has the event name <c>gravenward.audit.anchor</c> (the <see cref="EventId"/> name, which the OTLP
-/// exporter writes to the LogRecord <c>event_name</c> field of OTLP 1.5 and later), severity Information, an empty
-/// body, the attributes <c>instance_id</c>, <c>seq</c> (an integer), <c>hash</c>, <c>ts</c> and <c>gateway_version</c>,
-/// and the resource <c>service.name</c> <c>gravenward</c> and <c>service.version</c>. The attribute names are the
-/// anchor file's (section 7.8).
+/// exporter writes to the LogRecord <c>event_name</c> field of OTLP 1.5 and later), severity Information, the fixed
+/// body <c>gravenward.audit.anchor</c> (<see cref="Body"/>), the attributes <c>instance_id</c>, <c>seq</c> (an
+/// integer), <c>hash</c>, <c>ts</c> and <c>gateway_version</c>, and the resource <c>service.name</c>
+/// <c>gravenward</c> and <c>service.version</c>. The attribute names are the anchor file's (section 7.8).
 /// </remarks>
 internal sealed class AnchorExport : IDisposable
 {
     public const string CategoryName = "Gravenward.Audit.Anchor";
     public const string EventName = "gravenward.audit.anchor";
+
+    /// <summary>
+    /// ANC-3, section 7.9: the body of every anchor record, a fixed text, the same as the event name, and never an
+    /// anchor field or anything secret (AUD-11). A record with an empty body may never reach Log Analytics.
+    /// </summary>
+    public const string Body = EventName;
+
     public const string ServiceName = "gravenward";
     public const string InstanceIdAttribute = "instance_id";
     public const string SeqAttribute = "seq";
@@ -135,8 +142,9 @@ internal sealed class AnchorExport : IDisposable
 
         try
         {
-            // No message template, so no {OriginalFormat} attribute; the formatter's empty text is the body.
-            _logger.Log(LogLevel.Information, EventId, attributes, exception: null, static (_, _) => string.Empty);
+            // No message template, so no {OriginalFormat} attribute; the formatter's text is the body, which the OTLP
+            // exporter sends as the LogRecord body.
+            _logger.Log(LogLevel.Information, EventId, attributes, exception: null, static (_, _) => Body);
         }
         catch (Exception)
         {

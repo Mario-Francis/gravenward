@@ -12,6 +12,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Docs after 0.1.0-rc.1: the requirements' License row reads Apache 2.0, now confirmed by the owner; the README Status line names the 0.1.0-rc.1 pre-release and its image; this file links each version.
 
+### Fixed
+
+- Anchors never reached Log Analytics on Azure (ANC-3, found in TST-7): the anchor log record now has the fixed body `gravenward.audit.anchor`, the same as its event name and holding no anchor field or secret, rather than an empty body, which Application Insights may drop; the event name and attributes are unchanged. Section 7.9 of the requirements says so, and the VER-3 export query in `deploy/azure/README.md` now selects anchor records by that text in `Message` or by the event name as well as by their attributes.
+
 ## [0.1.0-rc.1] - 2026-12-24
 
 ### Added

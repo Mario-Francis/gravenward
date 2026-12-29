@@ -295,14 +295,16 @@ check:** an audit file older than the oldest anchor kept can no longer be checke
 
 ### Exporting anchors for `gravenward verify` (VER-3)
 
-Marked **tighten at TST-7**: the query below selects records by their anchor attributes; check at TST-7 how the
-agent stores the event name and attributes in `AppTraces`, and narrow the query to the event name
-`gravenward.audit.anchor`.
+The query below selects anchor records by their text and by their attributes. An anchor's body and its event name
+are the same text, `gravenward.audit.anchor` (ANC-3, section 7.9), so the record is found whichever of the two the
+agent puts in `Message`, and also when it keeps the event name only in `Properties`, as `event.name`. The OTLP
+attributes are in `Properties` under their own names.
 
 ```sh
 workspace=$(az monitor log-analytics workspace show --ids <workspaceId output> --query customerId --output tsv)
 az monitor log-analytics query --workspace "$workspace" --analytics-query '
 AppTraces
+| where Message == "gravenward.audit.anchor" or tostring(Properties["event.name"]) == "gravenward.audit.anchor"
 | where isnotempty(Properties.instance_id) and isnotempty(Properties.seq) and isnotempty(Properties.hash)
 | project instance_id = tostring(Properties.instance_id), seq = tostring(Properties.seq),
     hash = tostring(Properties.hash), ts = tostring(Properties.ts), gateway_version = tostring(Properties.gateway_version)
@@ -442,13 +444,14 @@ Deploy an example to a test subscription, in a resource group with a name not us
 deleted vault's name for 90 days, see Teardown), run the demo requests against `gatewayFqdn`, then tear down.
 Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 
-- [ ] An anchor (a log record with an empty body, ANC-3, section 7.9) lands in `AppTraces`, and the VER-3 query above
-      returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs to an OTLP
-      destination of `openTelemetryConfiguration` instead of `appInsights`.
+- [ ] An anchor (a log record with the body `gravenward.audit.anchor`, ANC-3, section 7.9) lands in `AppTraces`, and
+      the VER-3 query above returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs
+      to an OTLP destination of `openTelemetryConfiguration` instead of `appInsights`. Rerun pending (after the fixes
+      for source_ip and anchors).
 - [ ] The ingress refuses TLS 1.1 and accepts TLS 1.2 (`openssl s_client -connect <fqdn>:443 -tls1_1`, then
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
 - [ ] `source_ip` in the audit log's decision entries is the caller's address, with `GRAVENWARD_TRUSTED_PROXIES` set
-      to the infrastructure subnet (RTE-6, RTE-19).
+      to the infrastructure subnet (RTE-6, RTE-19). Rerun pending (after the fixes for source_ip and anchors).
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.
