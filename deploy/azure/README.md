@@ -51,10 +51,9 @@ a role on the Key Vault.
    `az containerapp` commands under Operations. The deployment fails if `image` has no well-formed digest or the
    all-zero placeholder; `upstreamUrl` is empty, does not start with `https://` or `http://`, or holds a character a
    URL does not allow (a quote, a space, a line break or any other that could end the policy's single-quoted
-   `upstream` scalar); a `{{upstream_url}}` is left in the policy after the substitution; `upstreamCaPem` is set but
-   holds no certificate; `infrastructureSubnetId` is not shaped like a subnet ID
-   (`/subscriptions/…/resourceGroups/…/providers/Microsoft.Network/virtualNetworks/…/subnets/…`); a new subnet's
-   `subnetAddressPrefix` is a /28 or smaller; or `otlpMetricsEndpoint` is set with empty `otlpMetricsHeaders`.
+   `upstream` scalar); `upstreamCaPem` is set but holds no certificate; `infrastructureSubnetId` is not shaped like a
+   subnet ID (`/subscriptions/…/resourceGroups/…/providers/Microsoft.Network/virtualNetworks/…/subnets/…`); a new
+   subnet's `subnetAddressPrefix` is a /28 or smaller; or `otlpMetricsEndpoint` is set with empty `otlpMetricsHeaders`.
 
 This is the first deployment only. Every later change, the policy and the CA file included, goes through `update.sh`
 (see Updating).
@@ -173,6 +172,8 @@ refuses to start where the file system does not enforce it at all. A folder or l
 opened or locked just now (an SMB reconnect can answer `EIO`, `ENOLCK` or `ENOTCONN` for a while) keeps the gateway not
 ready and is tried again every second for as long as it takes, as a lock held elsewhere is; it logs
 `audit_lock_failed` once after 30 failures in a row and `audit_lock_recovered` once the lock can be tried again.
+TST-7 saw the lock at work on Azure (29 Dec 2026, `0.1.0-rc.1`): at one revision start, two processes came up 1 s
+apart, and the second logged `audit_lock_held_elsewhere`, as the lock is designed to do.
 
 What guards the chain across hosts is the **owner record**, `gravenward.owner` in the audit folder (AUD-13, section
 7.5). The gateway that holds the folder writes its boot ID (new at each start) and a counter that goes up every 5
@@ -384,6 +385,10 @@ az storage account network-rule add --resource-group <group> --account-name <acc
 az storage account network-rule remove --resource-group <group> --account-name <account> --ip-address <your address>
 ```
 
+Every `update.sh` run sets the storage firewall back to the template's rules, which removes the temporary IP rule:
+add it again after an update. If your outgoing address changes, one address may not be enough: add a small range
+instead, in CIDR form (`--ip-address <your range>`), and remove it the same way.
+
 `--auth-mode login` with the backup intent needs a data role on the account or share for your sign-in, such as
 Storage File Data Privileged Contributor; Owner or Contributor alone gives no data access.
 
@@ -440,22 +445,30 @@ name.
 
 Deploy an example to a test subscription, in a resource group with a name not used before (purge protection keeps a
 deleted vault's name for 90 days, see Teardown), run the demo requests against `gatewayFqdn`, then tear down.
-Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
+Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, the Consumption profile at 0.5 vCPU /
+1 GiB), where that run recorded one. Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 
 - [ ] An anchor (a log record with an empty body, ANC-3, section 7.9) lands in `AppTraces`, and the VER-3 query above
       returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs to an OTLP
       destination of `openTelemetryConfiguration` instead of `appInsights`.
 - [ ] The ingress refuses TLS 1.1 and accepts TLS 1.2 (`openssl s_client -connect <fqdn>:443 -tls1_1`, then
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
+      - 29 Dec 2026: TLS 1.1 refused (alert 70) and TLS 1.2 accepted; a plain-HTTP GET got 301, and a HEAD got a 404
+        from the platform, never the gateway.
 - [ ] `source_ip` in the audit log's decision entries is the caller's address, with `GRAVENWARD_TRUSTED_PROXIES` set
       to the infrastructure subnet (RTE-6, RTE-19).
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
+      - 29 Dec 2026: the file service's SMB settings are `SMB3.0;SMB3.1.1` and `AES-128-GCM;AES-256-GCM`. What a client
+        actually negotiates is not visible from outside.
 - [ ] The files of the secret volume in `/etc/gravenward` have a mode the app user can read and no one else can
       change; the gateway starts with them.
+      - 29 Dec 2026: Not run in this pass: the chiseled image has no shell. The gateway started, so the files were
+        readable.
 - [ ] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
 - [ ] Single revision mode lets `az containerapp revision deactivate` deactivate the only active revision, the
       platform does not start it again by itself, and its replica is gone within the 60 s grace period, with
       `gateway_stop` as the last entry of the chain.
+      - 29 Dec 2026: deactivate left the revision stopped, with `gateway_stop` written.
 - [ ] `update.sh` end to end, with the timings of its outage: an image change (a new revision); a change to the
       policy only (no new revision: the reactivated revision's replica has the new `/etc/gravenward/policy.yaml`;
       the same for a changed CA file, while adding or removing `upstreamCaPem` makes a new revision);
@@ -472,20 +485,38 @@ Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
       or `RunningAtMaxScale`, `Healthy`, one replica ready); and those of a deactivated revision (`Stopped` once its
       replica is gone, and that `az containerapp replica list` of an inactive revision answers an empty list, not an
       error, or the stop wait never ends).
+      - 29 Dec 2026: a parameter file with the all-zero digest stopped at step 1 (exit 2); one with another `baseName`
+        was refused by what-if (exit 2); a change to the policy only made no new revision (212 s); an image change made
+        a new revision (an outage of about 2 min 50 s, seen from outside); `storageKeyIndex` 0 to 1 made no new
+        revision, then key 1 was renewed with the gateway still writing. Not run in this pass: the failure paths (a
+        failed deployment, with or without a new revision) and Ctrl-C.
 - [ ] Metrics: nothing reaches the workspace without `otlpMetricsEndpoint`, and the agent logs no noise about them.
+      - 29 Dec 2026: no metrics table without `otlpMetricsEndpoint`.
 - [ ] The owner record on the real share (see "Audit lock on Azure Files"): with two replicas forced for the test
       (`minReplicas` and `maxReplicas` 2, or a second app that mounts the same share), the second never becomes ready
       while the first runs, and logs `audit_owner_held_elsewhere` (or `audit_lock_held_elsewhere`, if the lock does
       reach across hosts on Azure Files). Once the first's replica is killed, the second becomes ready about 40 s
       later, and `gravenward verify` passes on a copy of the folder. Note how long a clean `update.sh` and a crash
       restart each take to become ready.
+      - 29 Dec 2026: with two replicas, both stayed not ready with 0 restarts while the old revision held the folder.
+        After a clean stop of the holder, exactly one was ready within about 13 s, and the other stayed out for 5
+        minutes. At one revision start, two processes came up 1 s apart and the second logged
+        `audit_lock_held_elsewhere` (see "Audit lock on Azure Files"). Not run in this pass: a kill of the holder
+        (Container Apps cannot kill one replica), and the crash restart timing on Azure.
 - [ ] After `update.sh`, the chain has one writer at a time: the new revision's `gateway_start` follows the old one's
       `gateway_stop`, and `gravenward verify` passes on a copy of the folder.
+      - 29 Dec 2026: after 6 restarts the chain held 44 entries, `gateway_start` and `gateway_stop` alternating, and
+        `gravenward verify` passed.
 - [ ] Handle cleanup works as described, with the temporary IP rule and the data role.
+      - 29 Dec 2026: listing the handles worked with the temporary IP rule and Storage File Data Privileged Reader. Not
+        run in this pass: close-handle.
 - [ ] With `enableStorageDeleteLock = true`, `az group delete` is refused until `az lock delete` (as in Teardown)
       removes the lock.
+      - 29 Dec 2026: `az group delete` failed with ScopeLocked, and teardown worked after `az lock delete`.
 - [ ] Each `fail()` check (image without a well-formed digest or with the all-zero placeholder, empty or malformed
-      `upstreamUrl`, `{{upstream_url}}` left, placeholder CA, bad subnet ID, new subnet /28 or smaller, metrics
-      endpoint without headers) fails the deployment, and whether it does so before any resource is created.
+      `upstreamUrl`, placeholder CA, bad subnet ID, new subnet /28 or smaller, metrics endpoint without headers)
+      fails the deployment, and whether it does so before any resource is created.
+      - 29 Dec 2026: every `fail()` check stopped validation before any resource was created.
 - [ ] The environment registers the audit share and mounts it with the storage firewall at `Deny` and
       `bypass: None`.
+      - 29 Dec 2026: the storage firewall at `Deny`, `bypass: None`, and the share mounted.

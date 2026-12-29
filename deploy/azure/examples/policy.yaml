@@ -1,7 +1,7 @@
 # The example policy of deploy/azure (DEP-4): the section 6.1 permits route, in front of one older system whose URL
 # the template puts in place of {{upstream_url}} (the upstreamUrl parameter). The deployment fails if upstreamUrl is
-# empty or a {{upstream_url}} is left. The issuer's tenant and audience are fake IDs: put in your own, and adjust the
-# rules, before deploying. Check the file with `gravenward policy test` once the placeholder is filled in.
+# empty. The issuer's tenant and audience are fake IDs: put in your own, and adjust the rules, before deploying.
+# Check the file with `gravenward policy test` once the placeholder is filled in.
 #
 # The file goes into a Container Apps secret and is mounted as /etc/gravenward/policy.yaml, the default
 # GRAVENWARD_POLICY_PATH. Issuers must use https:// here: the template never allows http:// issuers (IDN-12).
