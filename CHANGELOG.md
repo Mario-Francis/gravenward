@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- `CODE_OF_CONDUCT.md`: the enforcement contact is set to `support@gravenward.com` (REL-8).
+
 ## [0.1.0-rc.2] - 2026-12-29
 
 ### Added
