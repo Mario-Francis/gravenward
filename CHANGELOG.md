@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - `CODE_OF_CONDUCT.md`: the enforcement contact is set to `support@gravenward.com` (REL-8).
+- Docs (TST-7): the Azure rerun of 2 Jan 2027 on `0.1.0-rc.2` is recorded in `deploy/azure/README.md`: `source_ip`, anchors in `AppTraces` and `gravenward verify --anchors` passed and are ticked. The VER-3 section says the agent put the body in `Message`, and `docs/deploy.md` no longer says TST-7 has not been run.
 
 ## [0.1.0-rc.2] - 2026-12-29
 

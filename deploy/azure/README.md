@@ -315,7 +315,8 @@ check:** an audit file older than the oldest anchor kept can no longer be checke
 The query below selects anchor records by their text and by their attributes. An anchor's body and its event name
 are the same text, `gravenward.audit.anchor` (ANC-3, section 7.9), so the record is found whichever of the two the
 agent puts in `Message`, and also when it keeps the event name only in `Properties`, as `event.name`. The OTLP
-attributes are in `Properties` under their own names.
+attributes are in `Properties` under their own names. In the TST-7 run of 2 Jan 2027 the agent put the body in
+`Message`, and `Properties` had no `event.name`.
 
 ```sh
 workspace=$(az monitor log-analytics workspace show --ids <workspaceId output> --query customerId --output tsv)
@@ -464,22 +465,31 @@ name.
 Deploy an example to a test subscription, in a resource group with a name not used before (purge protection keeps a
 deleted vault's name for 90 days, see Teardown), run the demo requests against `gatewayFqdn`, then tear down.
 Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, the Consumption profile at 0.5 vCPU /
-1 GiB), where that run recorded one. Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
+1 GiB), where that run recorded one. Three items were run again on 2 Jan 2027, after the fixes for `source_ip` and
+anchors (image `0.1.0-rc.2` by its index digest, the same profile, purge protection and the storage lock off).
+Everything marked "verify at TST-7" here and in docs/azure-secure-defaults.md:
 
-- [ ] An anchor (a log record with the body `gravenward.audit.anchor`, ANC-3, section 7.9) lands in `AppTraces`, and
+- [x] An anchor (a log record with the body `gravenward.audit.anchor`, ANC-3, section 7.9) lands in `AppTraces`, and
       the VER-3 query above returns it. If it does not, the fallback to look at is an `otlpConfigurations` route: logs
-      to an OTLP destination of `openTelemetryConfiguration` instead of `appInsights`. Rerun pending (after the fixes
-      for source_ip and anchors).
+      to an OTLP destination of `openTelemetryConfiguration` instead of `appInsights`.
+      - 2 Jan 2027: passed. The VER-3 query, run unchanged, returned the anchors; the first showed about 5 minutes
+        after it was sent, in a new workspace. The record's `Message` was `gravenward.audit.anchor` and its
+        `Properties` had no `event.name`, so the `Message` half of the filter matched. The `otlpConfigurations`
+        fallback is not needed.
 - [ ] The ingress refuses TLS 1.1 and accepts TLS 1.2 (`openssl s_client -connect <fqdn>:443 -tls1_1`, then
       `-tls1_2`), and plain HTTP gets a redirect to HTTPS and never reaches the gateway.
       - 29 Dec 2026: TLS 1.1 refused (alert 70) and TLS 1.2 accepted; a plain-HTTP GET got 301, and a HEAD got a 404
         from the platform, never the gateway.
-- [ ] `source_ip` in the audit log's decision entries is the caller's public address (the address the caller's
+- [x] `source_ip` in the audit log's decision entries is the caller's public address (the address the caller's
       network uses on the internet), never `127.0.0.1`, `::1` or an address in the
       infrastructure subnet, with `GRAVENWARD_TRUSTED_PROXIES` set to the subnet's range and
       `127.0.0.1/32,::1/128` (`az containerapp show`, `properties.template.containers[0].env`). A request sent with
       `X-Forwarded-For: 203.0.113.7` is logged with the caller's address, not `203.0.113.7` (RTE-6, RTE-19).
-      Rerun pending (after the fixes for source_ip and anchors).
+      - 2 Jan 2027: passed. `GRAVENWARD_TRUSTED_PROXIES` was the subnet's range followed by `127.0.0.1/32,::1/128`.
+        All 5 decision entries held a public address in the test machine's outgoing range (it used a different
+        address per connection, so the range was compared, not one address); none was `127.0.0.1` or in the subnet.
+        A request with `X-Forwarded-For: 203.0.113.7` was logged with the caller's address, and so was one with
+        `X-Real-IP: 203.0.113.8`.
 - [ ] The SMB mount negotiates SMB 3.1.1 with AES-GCM channel encryption.
       - 29 Dec 2026: the file service's SMB settings are `SMB3.0;SMB3.1.1` and `AES-128-GCM;AES-256-GCM`. What a client
         actually negotiates is not visible from outside.
@@ -487,8 +497,12 @@ Below each item is its result from the run of 29 Dec 2026 (image `0.1.0-rc.1`, t
       change; the gateway starts with them.
       - 29 Dec 2026: Not run in this pass: the chiseled image has no shell. The gateway started, so the files were
         readable.
-- [ ] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
-      Rerun pending (after the fixes for source_ip and anchors).
+- [x] `gravenward verify --anchors` matches the anchors the VER-3 query returns; narrow the query.
+      - 2 Jan 2027: passed, with the CLI in the `0.1.0-rc.2` image. The real log (10 entries) matched both anchors the
+        query returned: result ok, exit 0. On a copy cut back to seq 5, it reported `missing_from_chain` for the
+        anchor at seq 8, exit 1; plain `verify` cannot see a cut tail, so this is what the anchors add. The query
+        needed no narrowing. The one allowed request got 502 after its decision entry, because the upstream was a
+        placeholder host; forwarding was not part of this run and passed on 29 Dec 2026.
 - [ ] Single revision mode lets `az containerapp revision deactivate` deactivate the only active revision, the
       platform does not start it again by itself, and its replica is gone within the 60 s grace period, with
       `gateway_stop` as the last entry of the chain.

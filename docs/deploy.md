@@ -121,7 +121,7 @@ Deploy the image by digest, as the Azure template requires. The package may be p
 - **Read-only root file system.** Container Apps offers none, so on Azure the root file system is writable; the gateway still writes only to the audit folder.
 - **Anchors.** The managed OpenTelemetry agent (preview) sends logs, anchors among them, and traces to Application Insights. The VER-3 export query is in the Azure guide.
 
-A deployment to a test subscription is TST-7, with its checklist in the Azure guide; it has not been run yet.
+A deployment to a test subscription is TST-7, with its checklist in the Azure guide; it was run on 29 Dec 2026 and, for three items after their fixes, on 2 Jan 2027, with the results under each item.
 
 ## Operator procedures
 
